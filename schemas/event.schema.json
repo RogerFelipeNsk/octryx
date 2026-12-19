@@ -1,0 +1,126 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Event",
+  "description": "Envelope comum de evento no event bus (§7).\n\nO campo `source` é preenchido exclusivamente pelo Core (via [`Event::stamp`] ou [`EventBuilder::build_with_source`]).",
+  "type": "object",
+  "required": [
+    "id",
+    "source",
+    "subject",
+    "ts",
+    "type"
+  ],
+  "properties": {
+    "causation_id": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/EventId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "correlation_id": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/EventId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "depth": {
+      "default": 0,
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "id": {
+      "$ref": "#/definitions/EventId"
+    },
+    "payload": {
+      "default": null
+    },
+    "round": {
+      "default": null,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "run_id": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "source": {
+      "$ref": "#/definitions/Participant"
+    },
+    "subject": {
+      "$ref": "#/definitions/Subject"
+    },
+    "task_id": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "type": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "EventId": {
+      "title": "EventId",
+      "description": "Identificador ULID de 26 caracteres em Crockford Base32.",
+      "type": "string",
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "Participant": {
+      "title": "Participant",
+      "description": "Participante do Octryx: 'core', 'human' ou identificador de agente.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "RunId": {
+      "title": "RunId",
+      "description": "Identificador único de uma run (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, sem ponto).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "Subject": {
+      "title": "Subject",
+      "description": "Endereço hierárquico de evento com tokens [A-Za-z0-9_-] separados por '.'.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
+    },
+    "TaskId": {
+      "title": "TaskId",
+      "description": "Identificador único de uma task (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, sem ponto).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    }
+  }
+}

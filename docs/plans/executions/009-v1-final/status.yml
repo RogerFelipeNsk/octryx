@@ -1,0 +1,442 @@
+# EXEC-009 — Estado da execução (ARQUIVO ÚNICO, no checkout principal)
+# Caminho: ~/Projects/RogerFelipe/Octryx/docs/plans/executions/009-v1-final/status.yml
+# Workers: releia antes de cada edição; só o bloco da sua tarefa; `questions` e `events` só com
+# acréscimos no fim, com seu id em `from`; status em minúsculas (open, answered); NÃO commitem este arquivo.
+# Datas reais (fuso -03:00). Caminhos de home fictícios usam o nome example (ex.: /Users/example/x)
+
+execution:
+  id: EXEC-009
+  title: "Fechamento da v1 — segurança e lacunas finais"
+  integration_branch: exec/009-v1-final
+  previous: EXEC-008
+  status: DONE
+  created_at: "2026-11-20T20:48:12-03:00"
+  updated_at: "2026-11-20T21:04:34-03:00"
+  supervision: "Workers subidos pelo lead em modo não interativo, com auto-aprovação autorizada pelo humano."
+  participants:
+    lead: {harness: claude-code}
+    agy-a: {harness: antigravity, model: gemini-4-hydrogen-high, track: A, worktree: "~/Projects/RogerFelipe/octryx-wt-a", branch: exec/009-a}
+    grok-b: {harness: cursor-agent, model: cursor-grok-4.6-high, track: B, worktree: "~/Projects/RogerFelipe/octryx-wt-b", branch: exec/009-b}
+  exit_criteria:
+    - {id: X1, text: "Processo dentro de uma sessão de agente não executa ações do humano pela Control API (com auditoria)", proved_by: "Caixa-preta do lead: task.cancel e stop --all recusados de dentro da sessão, inclusive após setsid, com auditoria"}
+    - {id: X2, text: "Comando ask espera a decisão humana (approve/deny) e expira em negação", proved_by: "Real: Claude lead esperou no hook até octryx approve; testes de deny e expiração"}
+    - {id: X3, text: "Worker não atualiza refs fora da própria branch; humano e checkpoint não são afetados", proved_by: "git_guard_tests + e2e_exec009 (8/8); git do humano preservado durante e depois da run"}
+    - {id: X4, text: "Atalhos Ctrl-] a, e e t funcionando", proved_by: "Lead num PTY real: Ctrl-] e (timeline), a (fila), t (take over) e volta ao lead"}
+    - {id: X5, text: "README descreve o uso real da v1; validação real feita pelo lead", proved_by: "README revisado pelo lead; validações reais: segurança (caixa-preta), fila de aprovação (Claude real), atalhos (PTY real)"}
+
+tasks:
+  - id: TASK-A1
+    track: A
+    title: "Identificação do processo que chama e classes de método"
+    assignee: agy-a
+    claimed_by: agy-a
+    claimed_at: null
+    status: APPROVED
+    depends_on: []
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 75
+    started_at: "2026-11-20T20:48:58-03:00"
+    submitted_at: "2026-11-20T20:57:19-03:00"
+    approved_at: "2026-11-20T21:06:10-03:00"
+    commit: e01cd11a851b335a8c9bf165f1ff030a9b6a73ac
+    worker_notes: "Implementados L1/D30 (identificação de UID/PID do peer no Unix socket via LocalPeerPid/PeerCredentials, getsid e cadeia de ppid até 64 níveis via ps com timeout) e L2 (method_class/effective_method_class em security.rs, bloqueio de HumanAction de dentro de sessão com ERR_FORBIDDEN e auditoria security.<sessão>.forbidden, e run.end via RunEndParams com kill adiado do próprio lead ao encerrar com token)."
+    deliverables_done:
+      - "crates/octryxd/src/security.rs: read_peer_identity, is_same_uid, resolve_caller_session, method_class, effective_method_class, check_caller_access"
+      - "crates/octryxd/src/rpc.rs: verificação de peer e classe de método em handle_connection, RunEndParams em run.end, stubs iniciais de approval.list/approval.decide e teste exaustivo every_dispatched_method_has_a_method_class"
+      - "crates/octryxd/src/sessions.rs: live_session_pids e record_security_forbidden"
+      - "crates/octryxd/src/runs.rs: end_run_with_params aceitando RunEndParams (run_id ou token do lead)"
+      - "crates/octryxd/tests/security_api_tests.rs: 3 testes cobrindo todos os critérios de aceite"
+    evidence:
+      - "every_dispatched_method_has_a_method_class (cargo test -p octryxd --lib): 7 passed"
+      - "security_api_tests (session_blocks_human_actions_with_audit_and_allows_reads_and_agent_methods, setsid_inside_session_is_still_recognized_via_ppid_chain, lead_can_end_own_run_with_token_while_worker_token_is_forbidden): 3 passed"
+    checks_output: "scripts/check.sh: fmt OK, clippy -D warnings OK, cargo test --workspace OK (todos os testes passando); scripts/check-sensitive.sh: ok (6 arquivos)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T21:06:10-03:00'
+      summary: 'Lead (caixa-preta): script dentro de uma sessão pty-generic teve task.cancel e stop --all recusados (-32014), inclusive após os.setsid(); leitura (sessions) liberada; 3 eventos security.<sessão>.forbidden; humano de fora cancelou e parou normalmente. Merge A1+B1: 274 testes, 0 falhas.'
+      items: []
+      previous_rounds: []
+
+  - id: TASK-A2
+    track: A
+    title: "Fila de aprovação humana"
+    assignee: agy-a
+    claimed_by: agy-a
+    claimed_at: null
+    status: APPROVED
+    depends_on: []
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 60
+    started_at: "2026-11-20T20:57:19-03:00"
+    submitted_at: "2026-11-20T21:08:37-03:00"
+    approved_at: "2026-11-20T21:25:51-03:00"
+    commit: e83d4725e24dcadf62715d05968642688fc3ecda
+    worker_notes: "Implementada fila de aprovação humana (L3) em approvals.rs: hook.report com HookAction::Ask abre ApprovalRequest (approvals.<id>.requested + notificação quando [notify] on inclui approval.requested) e aguarda approval.decide ou timeout (approval_timeout_seconds), expirando em Deny com approvals.<id>.expired. Pausa/fim da run, encerramento/kill de sessão, stop_all e shutdown negam pedidos pendentes. Atualizados os testes de policy_tests para resolver/validar casos ask pela fila."
+    deliverables_done:
+      - "crates/octryxd/src/approvals.rs: ApprovalQueue, approval_list, approval_decide, request_hook_approval e negação em cascata"
+      - "crates/octryxd/src/sessions.rs: integração de HookAction::Ask com request_hook_approval e limpeza em shutdown/stop_all/supervisor"
+      - "crates/octryxd/src/runs.rs: negação de aprovações pendentes em pause_run e end_run"
+      - "crates/octryxd/src/rpc.rs e crates/octryxd/src/lib.rs: handlers de approval.list e approval.decide"
+      - "crates/octryxd/tests/approval_queue_tests.rs: 3 testes cobrindo approve, deny com nota, timeout, não-bloqueio, pause_run, session.kill e erro NOT_FOUND"
+      - "crates/octryxd/tests/policy_tests.rs: resolução de casos ask pela fila de aprovação e [notify] command = []"
+    evidence:
+      - "cargo test -p octryxd --test approval_queue_tests: 3 passed"
+      - "cargo test -p octryxd --test policy_tests: 3 passed"
+    checks_output: "scripts/check.sh: fmt OK, clippy -D warnings OK, cargo test --workspace OK; scripts/check-sensitive.sh: ok (7 arquivos, modo staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T21:25:51-03:00'
+      summary: 'Lead (real): Claude lead real rodando um comando que casa ask_patterns ficou em ''Waiting…'' no PreToolUse; o pedido apareceu em octryx approvals; octryx approve liberou e o comando rodou (approvals.<id>.requested → decided, decided_by human). Testes de negação, expiração e pausa passam.'
+      items: []
+      previous_rounds: []
+
+  - id: TASK-A3
+    track: A
+    title: "Guarda de git e pendências da EXEC-008"
+    assignee: agy-a
+    claimed_by: agy-a
+    claimed_at: null
+    status: APPROVED
+    depends_on: []
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 60
+    started_at: "2026-11-20T21:08:37-03:00"
+    submitted_at: "2026-11-20T21:19:56-03:00"
+    approved_at: "2026-11-20T21:25:51-03:00"
+    commit: 1cbcee94c8a2df082bc85149eabd60a3cd15b542
+    worker_notes: "Implementada guarda de git L4 (OCTRYX_ALLOWED_REF no spawn de workers em worktree gerenciado, inclusive na retomada, e hook reference-transaction em cycle.rs com marcador, encadeamento com preservação de stdin e remoção na limpeza quando o último worker do repositório sai); corrigido runs.<run>.paused para usar o horário do fim da pausa; corrigida a intermitência do teste guardrails_round_timeout_and_total_time_with_injectable_clock_and_timer (aguardar Idle + eco do prompt inicial antes de avançar o ManualClock); suíte completa `cargo test --workspace` passou 3 vezes seguidas."
+    deliverables_done:
+      - "crates/octryxd/src/cycle.rs: install_reference_transaction_hook, remove_reference_transaction_hook e helpers compartilhados de hook"
+      - "crates/octryxd/src/sessions.rs: resolve_managed_allowed_ref, injeção/bloqueio de spoof de OCTRYX_ALLOWED_REF e limpeza do hook na saída/rollback"
+      - "crates/octryxd/src/runs.rs: pausing_at no início e paused_at no fim da pausa em execute_pause, e remoção defensiva de OCTRYX_ALLOWED_REF em git_cmd_clean"
+      - "crates/octryxd/tests/git_guard_tests.rs: 2 testes cobrindo guarda de refs, humano/checkpoint sem variável, encadeamento e remoção apenas quando último worker encerra"
+      - "crates/octryxd/tests/run_pause_tests.rs: paused_event_records_end_of_pause_timestamp"
+      - "crates/octryxd/tests/guardrails_and_stop_tests.rs: sincronização determinística de Idle antes de clock.advance em T-WATCHDOG"
+    evidence:
+      - "cargo test -p octryxd --test git_guard_tests: 2 passed"
+      - "cargo test -p octryxd --test run_pause_tests: 5 passed"
+      - "cargo test -p octryxd --test guardrails_and_stop_tests: 3 passed"
+      - "cargo test --workspace passou 3 vezes seguidas (run 1 via scripts/check.sh, run 2, run 3)"
+    checks_output: "scripts/check.sh + 2x cargo test --workspace (3 rodadas seguidas): fmt OK, clippy -D warnings OK, todos os testes passando; scripts/check-sensitive.sh: ok (6 arquivos, modo staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T21:25:51-03:00'
+      summary: Guarda reference-transaction com OCTRYX_ALLOWED_REF, encadeamento e horário do evento paused cobertos por testes; suíte completa 280/0 duas vezes seguidas no merge das trilhas.
+      items: []
+      previous_rounds: []
+
+  - id: TASK-B1
+    track: B
+    title: "Aprovações, atalhos e end_run"
+    assignee: grok-b
+    claimed_by: grok-b
+    claimed_at: "2026-11-20T20:51:02-03:00"
+    status: APPROVED
+    depends_on: []
+    round: 0
+    max_rounds: 3
+    suggested_minutes: 75
+    started_at: "2026-11-20T20:51:02-03:00"
+    submitted_at: "2026-11-20T20:58:43-03:00"
+    approved_at: "2026-11-20T21:06:10-03:00"
+    commit: 96488bc
+    worker_notes: |
+      CLI: `octryx approvals` → approval.list; `octryx approve <id> [--note]` e `octryx deny <id> [--note]` → approval.decide.
+      Launcher: Ctrl-] a mostra o pedido mais antigo e lê y/n; Ctrl-] e mostra os últimos 30 eventos (qualquer tecla volta); Ctrl-] t lista sessões e anexa pelo número, e de novo volta ao lead. Overlay restaura o PTY por detach/reattach; a sessão do lead não recebe as teclas.
+      MCP end_run chama run.end só com token (sem run.list). octryx end humano continua com run_id (RunRef), compatível com o daemon desta worktree até a Trilha A passar a RunEndParams.
+      Hooks de pré-execução (Claude PreToolUse; agy PreToolUse e PreInvocation): timeout = approval_timeout_seconds + 15 (lê octryx.toml do worktree, padrão 120+15=135). octryx hook PreToolUse/PreInvocation espera o mesmo prazo.
+      e2e_fase4b do crash recovery passou a encerrar a run via `octryx end` (o daemon local ainda rejeita o campo token em RunRef).
+    deliverables_done:
+      - crates/octryx-cli/src/main.rs
+      - crates/octryx-cli/src/prefix.rs
+      - crates/octryx-cli/src/launcher.rs
+      - crates/octryx-cli/src/mcp.rs
+      - crates/octryx-cli/src/attach.rs
+      - crates/octryx-cli/tests/approvals.rs
+      - crates/octryx-cli/tests/mcp.rs
+      - crates/octryx-adapters/src/spec.rs
+      - crates/octryx-adapters/src/claude.rs
+      - crates/octryx-adapters/src/antigravity.rs
+    evidence:
+      - "cargo test -p octryx-cli --test approvals: 2 passed (approval.list / approval.decide com daemon falso)"
+      - "prefix unit: Ctrl-] a y/n, e qualquer tecla, t + dígito"
+      - "mcp::tests::end_run_sends_token_without_listing_runs e pause_end_and_handoff_call_the_right_daemon_methods: token, sem run.list"
+      - "pretool_hook_timeout_follows_approval_timeout (claude + agy): 30s + 15 = 45 no plano"
+    checks_output: "scripts/check.sh exit 0 (fmt, clippy -D warnings, cargo test --workspace); scripts/check-sensitive.sh ok (14 arquivo(s), modo staged)."
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T21:06:10-03:00'
+      summary: approvals/approve/deny, Ctrl-] a/e/t, end_run com token e timeout dos hooks de pré-execução; testes contra daemon falso. Checks verdes no merge com A1.
+      items: []
+      previous_rounds: []
+
+  - id: TASK-B2
+    track: B
+    title: "README da v1"
+    assignee: grok-b
+    claimed_by: grok-b
+    claimed_at: "2026-11-20T21:00:03-03:00"
+    status: APPROVED
+    depends_on: []
+    round: 0
+    max_rounds: 3
+    suggested_minutes: 40
+    started_at: "2026-11-20T21:00:03-03:00"
+    submitted_at: "2026-11-20T21:04:34-03:00"
+    approved_at: "2026-11-20T21:06:10-03:00"
+    commit: 360e68b
+    worker_notes: |
+      README.md reescrito em inglês (tom Command the swarm; assets/capa.png, logo.png, icon.png).
+      Comandos citados conferidos em `octryx --help` / subcomando `--help`:
+      init; status; spawn; attach; sessions [--all]; sessions show; pause; end; runs [--all];
+      stop --all; approvals; approve [--note]; deny [--note]; task create -f / assign / cancel / status / show;
+      events list --filter --limit; events tail --filter; mcp; shell-init; --json (global).
+      `octryx claude` / `octryx <perfil> --resume` são clap external_subcommand (não aparecem em Commands);
+      `octryx shell-init --help` documenta `claude --octryx` → `octryx claude`.
+      Slash `/dispatch` `/pause` `/end` e MCP create_task/spawn_agent/pause_run/end_run/submit existem nos adapters/mcp, não no `--help` da CLI.
+      Caminhos de exemplo: example/task.json e /Users/example/project.
+    deliverables_done:
+      - README.md
+    evidence:
+      - "octryx --help lista init, status, task, events, spawn, sessions, attach, shell-init, mcp, stop, runs, pause, end, approvals, approve, deny"
+      - "subcomandos --help conferidos um a um (task create -f, events list --filter/--limit, stop --all, approve/deny --note, sessions show, runs --all)"
+      - "scripts/check-sensitive.sh ok (1 arquivo staged)"
+    checks_output: "scripts/check.sh exit 0 (fmt, clippy -D warnings, cargo test --workspace); scripts/check-sensitive.sh ok (1 arquivo(s), modo staged)."
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T21:06:10-03:00'
+      summary: README da v1 em inglês, coerente com o binário; modelo de segurança honesto sobre o limite do mesmo usuário do SO. Menção 'in progress' será atualizada pelo lead no fechamento.
+      items: []
+      previous_rounds: []
+
+  - id: TASK-C1
+    track: pool
+    title: "Ponta a ponta da EXEC-009 (determinístico)"
+    assignee: any
+    claimed_by: agy-a
+    claimed_at: "2026-11-20T21:19:56-03:00"
+    status: APPROVED
+    depends_on: [TASK-A1, TASK-A2, TASK-A3, TASK-B1, TASK-B2]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 45
+    started_at: "2026-11-20T21:19:56-03:00"
+    submitted_at: "2026-11-20T21:29:51-03:00"
+    approved_at: "2026-11-20T21:44:59-03:00"
+    commit: 88c2a361637a30f000af71e9f7de0627a099c87d
+    worker_notes: "Teste ponta a ponta determinístico na branch exec/009-a-c1 (após merge de exec/009-b e da correção 1a67be1 de exec/009-a). Usa o binário real octryx + octryxd com harnesses falsos em PTY: dentro da sessão do worker (e após os.setsid()), `octryx task cancel`, `octryx stop --all` e `octryx attach` são recusados (-32014 + 4 eventos security.<sessão>.forbidden), `octryx sessions` e `octryx runs` passam; `octryx hook` com comando `ask` bloqueia até `octryx approvals` + `octryx approve` (exit 0) e `octryx deny --note` (exit 2 com nota no stderr); worker em worktree gerenciado não consegue `git branch -f main HEAD` nem `git update-ref refs/heads/main HEAD`, mas commita na própria branch; humano atualiza `main`, encerra com `octryx end` (removendo reference-transaction) e encerra o daemon sem órfãos. Durante a integração C1, detectamos corrida entre `create_managed_worktree` e `remove_reference_transaction_hook` no `e2e_fase4a` e corrigimos em `exec/009-a` (1a67be1)."
+    deliverables_done:
+      - "crates/octryx-cli/tests/e2e_exec009.rs: e2e_exec009_security_approvals_and_git_guard_with_real_octryx_cli"
+    evidence:
+      - "cargo test -p octryx-cli --test e2e_exec009: 1 passed"
+      - "scripts/check.sh na branch exec/009-a-c1: toda a suíte do workspace verde"
+    checks_output: "scripts/check.sh: fmt OK, clippy -D warnings OK, cargo test --workspace OK; scripts/check-sensitive.sh: ok (1 arquivo, modo staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T21:44:59-03:00'
+      summary: 'e2e_exec009 com o binário real e harness falso. Intermitente na entrega (humano abortado pelo hook removido em paralelo): bug de produção corrigido pelo lead (hook fica instalado e inerte); depois 8/8 execuções seguidas.'
+      items: []
+      previous_rounds: []
+
+  - id: TASK-C2
+    track: pool
+    title: "Relatório e arquitetura"
+    assignee: any
+    claimed_by: agy-a
+    claimed_at: "2026-11-20T21:29:51-03:00"
+    status: APPROVED
+    depends_on: [TASK-A1, TASK-A2, TASK-A3, TASK-B1, TASK-B2, TASK-C1]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 30
+    started_at: "2026-11-20T21:29:51-03:00"
+    submitted_at: "2026-11-20T21:32:07-03:00"
+    approved_at: "2026-11-20T21:44:59-03:00"
+    commit: 450688dd3337f95d5254215018bc96bcaa28df96
+    worker_notes: "Escrito docs/reports/v1-fechamento.md cobrindo as entregas da EXEC-009, o modelo de segurança de usuário único e seus limites explícitos, o uso de aprovações (CLI e Ctrl-] a) e atalhos (Ctrl-] a/e/t), e o quadro dos critérios de saída X1–X5. Atualizada docs/architecture.md com §15 refletindo o estado implementado na v1 (e seus limites) e D30 (identificação do processo chamador na Control API) na §20."
+    deliverables_done:
+      - "docs/reports/v1-fechamento.md"
+      - "docs/architecture.md (§15 e D30 na §20)"
+    evidence:
+      - "docs/reports/v1-fechamento.md e docs/architecture.md validados por scripts/check-sensitive.sh"
+      - "scripts/check.sh completo verde na branch exec/009-a-c1"
+    checks_output: "scripts/check.sh: fmt OK, clippy -D warnings OK, cargo test --workspace OK; scripts/check-sensitive.sh: ok (2 arquivos, modo staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T21:44:59-03:00'
+      summary: Relatório v1-fechamento.md, §15 e D30 na arquitetura; lead completou a tabela de evidências e a correção final.
+      items: []
+      previous_rounds: []
+
+questions: []
+
+events:
+  - ts: "2026-11-20T20:48:12-03:00"
+    from: lead
+    task: null
+    type: execution.created
+    note: "EXEC-009 criada: Trilha A (agy-a, 3), Trilha B (grok-b, 2), pool (2). Contrato de segurança, aprovação e guarda de git commitado pelo lead."
+  - ts: "2026-11-20T20:48:58-03:00"
+    from: agy-a
+    task: TASK-A1
+    type: task.started
+    note: "Iniciando TASK-A1: identificação do processo que chama (L1) e classes de método (L2)."
+  - ts: "2026-11-20T20:51:02-03:00"
+    from: grok-b
+    task: TASK-B1
+    type: task.started
+    note: "Iniciando TASK-B1: CLI approvals/approve/deny, atalhos Ctrl-] a/e/t, end_run com token e timeout dos hooks de pré-execução."
+  - ts: "2026-11-20T20:57:19-03:00"
+    from: agy-a
+    task: TASK-A1
+    type: task.submitted
+    note: "TASK-A1 entregue no commit e01cd11: L1/D30, L2, RunEndParams e testes em security_api_tests."
+  - ts: "2026-11-20T20:57:19-03:00"
+    from: agy-a
+    task: TASK-A2
+    type: task.started
+    note: "Iniciando TASK-A2: fila de aprovação humana (L3), approval.list/approval.decide e notificação approval.requested."
+  - ts: "2026-11-20T20:58:43-03:00"
+    from: grok-b
+    task: TASK-B1
+    type: task.submitted
+    note: "TASK-B1 entregue no commit 96488bc: CLI approvals/approve/deny, atalhos Ctrl-] a/e/t, end_run com token, timeout dos hooks de pré-execução."
+  - ts: "2026-11-20T21:00:03-03:00"
+    from: grok-b
+    task: TASK-B2
+    type: task.started
+    note: "Iniciando TASK-B2: README da v1 em inglês, só o que existe de fato."
+  - ts: "2026-11-20T21:04:34-03:00"
+    from: grok-b
+    task: TASK-B2
+    type: task.submitted
+    note: "TASK-B2 entregue no commit 360e68b: README da v1 em inglês, só comandos que existem no --help."
+  - ts: "2026-11-20T21:06:10-03:00"
+    from: lead
+    task: TASK-A1
+    type: task.approved
+    note: "Revisado pelo lead."
+  - ts: "2026-11-20T21:06:10-03:00"
+    from: lead
+    task: TASK-B1
+    type: task.approved
+    note: "Revisado pelo lead."
+  - ts: "2026-11-20T21:06:10-03:00"
+    from: lead
+    task: TASK-B2
+    type: task.approved
+    note: "Revisado pelo lead."
+  - ts: "2026-11-20T21:06:10-03:00"
+    from: lead
+    task: TASK-A2
+    type: note
+    note: "agy-a terminou sozinho no meio da A2; relançado pelo lead para continuar do estado não commitado."
+  - ts: "2026-11-20T21:08:37-03:00"
+    from: agy-a
+    task: TASK-A2
+    type: task.submitted
+    note: "TASK-A2 entregue no commit e83d472: fila de aprovação humana (L3), approval.list/approval.decide, expiração em negação, notificação approval.requested e ajuste de policy_tests."
+  - ts: "2026-11-20T21:08:37-03:00"
+    from: agy-a
+    task: TASK-A3
+    type: task.started
+    note: "Iniciando TASK-A3: guarda de git (L4), horário do evento runs.<run>.paused e intermitência do watchdog de guardrails."
+  - ts: "2026-11-20T21:19:56-03:00"
+    from: agy-a
+    task: TASK-A3
+    type: task.submitted
+    note: "TASK-A3 entregue no commit 1cbcee9: guarda de git L4, timestamp do fim da pausa em runs.<run>.paused, correção do watchdog de guardrails e 3x suíte verde."
+  - ts: "2026-11-20T21:19:56-03:00"
+    from: agy-a
+    task: TASK-C1
+    type: task.claimed
+    note: "Reivindicando TASK-C1 do pool na branch exec/009-a-c1 (após merge de exec/009-b)."
+  - ts: "2026-11-20T21:19:56-03:00"
+    from: agy-a
+    task: TASK-C1
+    type: task.started
+    note: "Iniciando TASK-C1: ponta a ponta determinístico da EXEC-009 com binário octryx real e harness falso."
+  - ts: "2026-11-20T21:25:51-03:00"
+    from: lead
+    task: TASK-A2
+    type: task.approved
+    note: "Revisado pelo lead."
+  - ts: "2026-11-20T21:25:51-03:00"
+    from: lead
+    task: TASK-A3
+    type: task.approved
+    note: "Revisado pelo lead."
+  - ts: "2026-11-20T21:27:59-03:00"
+    from: agy-a
+    task: TASK-A3
+    type: note
+    note: "Correção adicional na exec/009-a (commit 1a67be1): corrida detectada em e2e_fase4a entre create_managed_worktree e remove_reference_transaction_hook; serializado com hook_lock e escrita atômica de hooks."
+  - ts: "2026-11-20T21:29:51-03:00"
+    from: agy-a
+    task: TASK-C1
+    type: task.submitted
+    note: "TASK-C1 entregue no commit 88c2a36 na branch exec/009-a-c1: e2e_exec009 determinístico com binário octryx real e harnesses falsos."
+  - ts: "2026-11-20T21:29:51-03:00"
+    from: agy-a
+    task: TASK-C2
+    type: task.claimed
+    note: "Reivindicando TASK-C2 do pool na branch exec/009-a-c1."
+  - ts: "2026-11-20T21:29:51-03:00"
+    from: agy-a
+    task: TASK-C2
+    type: task.started
+    note: "Iniciando TASK-C2: docs/reports/v1-fechamento.md e atualização da §15 e D30 (§20) em docs/architecture.md."
+  - ts: "2026-11-20T21:32:07-03:00"
+    from: agy-a
+    task: TASK-C2
+    type: task.submitted
+    note: "TASK-C2 entregue no commit 450688d na branch exec/009-a-c1: docs/reports/v1-fechamento.md e atualização da §15 + D30 em docs/architecture.md."
+  - ts: "2026-11-20T21:44:59-03:00"
+    from: lead
+    task: null
+    type: execution.done
+    note: "EXEC-009 concluída: 7/7 tarefas, X1–X5 comprovados. v1 fechada."
+
+handoff:
+  agy-a:
+    updated_at: "2026-11-20T21:32:07-03:00"
+    done:
+      - TASK-A1
+      - TASK-A2
+      - TASK-A3
+      - TASK-C1
+      - TASK-C2
+    in_progress: []
+    next:
+      - "Revisão final do lead sobre TASK-C1 e TASK-C2 (branch exec/009-a-c1) e validação real dos critérios X3, X4 e X5."
+      - "Incluir o commit 1a67be1 da exec/009-a (correção de corrida no create_managed_worktree + hook_lock) no merge final."
+    pending_decisions: []
+    protocol_learnings:
+      - "Modo não interativo: não há humano no terminal; toda coordenação acontece pelo status.yml no checkout principal, sem esperar revisão entre tarefas elegíveis."
+      - "Testes que usam HookAction::Ask (como policy_tests) precisam considerar que hook.report agora segura a resposta até approval.decide ou timeout; além disso, testes E2E sem harness real devem configurar [roles.reviewer] com perfil falso para que um post-commit não acione o revisor padrão `claude`."
+      - "Ao adicionar cleanup automático de hooks globais do repositório (reference-transaction), é essencial serializar `git worktree add` com o mesmo lock do hook e fazer escrita atômica via rename."
+    notes: "Trilha A concluída e aprovada (A1 e01cd11, A2 e83d472, A3 1cbcee9 + correção de corrida 1a67be1 em exec/009-a). Pool concluído na branch exec/009-a-c1 (C1 88c2a36, C2 450688d, após merge de exec/009-b e exec/009-a). Sem push."
+  grok-b:
+    updated_at: "2026-11-20T21:04:34-03:00"
+    done:
+      - TASK-B1
+      - TASK-B2
+    in_progress: []
+    next:
+      - "TASK-C1 quando A2 e A3 estiverem SUBMITTED/APPROVED (A2 ainda IN_PROGRESS, A3 ASSIGNED)"
+    pending_decisions: []
+    protocol_learnings:
+      - "Modo não interativo: o lead (Claude Code) é o Core; não há humano no terminal. Toda coordenação é o status.yml absoluto fora do worktree. Não esperar revisão — seguir para a próxima elegível; sem elegível, handoff e encerrar."
+      - "`octryx <perfil> --help` NÃO é clap help: perfil é external_subcommand e sobe o launcher de verdade. Não usar isso para conferir flags. Conferir só `octryx --help` e subcomandos nomeados."
+      - "Encerrar qualquer octryxd iniciado, inclusive o que o launcher sobe no data-dir padrão. Não deixar run/checkpoint no repositório de trabalho."
+    notes: "Trilha B entregue (B1 96488bc, B2 360e68b). Pool C1 bloqueado nas deps da Trilha A. Sem push."

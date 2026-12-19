@@ -1,0 +1,390 @@
+//! TASK-B2: `octryx runs/pause/end` e `octryx <perfil> --resume` contra um daemon falso.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use octryx_core::api::{METHOD_RUN_END, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::sync::watch;
+
+fn octryx_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_octryx"))
+}
+
+type RpcHandler = Arc<dyn Fn(&str, &Value) -> Value + Send + Sync>;
+
+struct FakeDaemon {
+    dir: TempDir,
+    received: Arc<Mutex<Vec<(String, Value)>>>,
+    handle: Option<JoinHandle<()>>,
+    stop: Option<watch::Sender<bool>>,
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(true);
+        }
+        let sock = self.dir.path().join("octryxd.sock");
+        let _ = std::os::unix::net::UnixStream::connect(&sock);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl FakeDaemon {
+    fn start(handler: impl Fn(&str, &Value) -> Value + Send + Sync + 'static) -> Self {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("octryxd.sock");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_bg = Arc::clone(&received);
+        let handler: RpcHandler = Arc::new(handler);
+        let (stop, stop_rx) = watch::channel(false);
+        let handle = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = UnixListener::bind(&sock).unwrap();
+                loop {
+                    let mut stop_rx = stop_rx.clone();
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else { break };
+                            if *stop_rx.borrow() {
+                                break;
+                            }
+                            let received_bg = Arc::clone(&received_bg);
+                            let handler = Arc::clone(&handler);
+                            tokio::spawn(async move {
+                                handle_conn(stream, received_bg, handler).await;
+                            });
+                        }
+                    }
+                }
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let sock_path = dir.path().join("octryxd.sock");
+        while !sock_path.exists() {
+            assert!(Instant::now() < deadline, "socket falso ausente");
+            thread::sleep(Duration::from_millis(5));
+        }
+        Self {
+            dir,
+            received,
+            handle: Some(handle),
+            stop: Some(stop),
+        }
+    }
+
+    fn data_dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn calls(&self) -> Vec<(String, Value)> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+async fn handle_conn(
+    stream: tokio::net::UnixStream,
+    received: Arc<Mutex<Vec<(String, Value)>>>,
+    handler: RpcHandler,
+) {
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let method = req["method"].as_str().unwrap_or("").to_string();
+        let params = req.get("params").cloned().unwrap_or(Value::Null);
+        received
+            .lock()
+            .unwrap()
+            .push((method.clone(), params.clone()));
+        let result = handler(&method, &params);
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": result,
+        });
+        let mut out = serde_json::to_string(&resp).unwrap();
+        out.push('\n');
+        if writer.write_all(out.as_bytes()).await.is_err() {
+            return;
+        }
+        let _ = writer.flush().await;
+    }
+}
+
+fn wait_output(child: Child, timeout: Duration) -> Output {
+    let pid = child.id();
+    let handle = thread::spawn(move || child.wait_with_output());
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if handle.is_finished() {
+            return handle.join().expect("join octryx").expect("wait octryx");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    panic!("octryx não terminou em {:?}", timeout);
+}
+
+fn run_octryx(data_dir: &Path, args: &[&str]) -> Output {
+    run_octryx_in(data_dir, args, None)
+}
+
+fn run_octryx_in(data_dir: &Path, args: &[&str], cwd: Option<&Path>) -> Output {
+    let mut cmd = Command::new(octryx_bin());
+    cmd.arg("--data-dir").arg(data_dir).args(args);
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().expect("spawn octryx");
+    wait_output(child, Duration::from_secs(10))
+}
+
+fn sample_session(id: &str) -> Value {
+    json!({
+        "session_id": id,
+        "profile": "claude",
+        "adapter": "claude-code",
+        "role": "lead",
+        "state": {"state": "idle"},
+        "pid": 7,
+        "workdir": "/tmp/work",
+        "task_id": null,
+        "native_session_id": null,
+        "started_at": "2026-11-20T15:00:00Z",
+        "ended_at": null,
+        "end_reason": null,
+        "attached_clients": 1
+    })
+}
+
+fn run_json(id: &str, status: &str, workdir: &Path, paused_at: Option<&str>) -> Value {
+    let manifest = paused_at.map(|ts| {
+        json!({
+            "run_id": id,
+            "paused_at": ts,
+            "reason": "user_pause",
+            "clean": true,
+            "lead": {
+                "session_id": "sess-lead",
+                "profile": "claude",
+                "role": "lead",
+                "task_id": null,
+                "round": null,
+                "workdir": workdir,
+                "checkpoint_ref": null,
+                "native_session_id": null,
+                "handoff": null,
+                "last_state": {"state": "idle"}
+            },
+            "sessions": [],
+            "pending_inbox": {},
+            "elapsed_minutes": {}
+        })
+    });
+    json!({
+        "run_id": id,
+        "status": status,
+        "lead_session_id": "sess-lead",
+        "workdir": workdir,
+        "sessions": ["sess-lead"],
+        "manifest": manifest
+    })
+}
+
+fn resume_result(run_id: &str) -> Value {
+    json!({
+        "run_id": run_id,
+        "lead_session_id": "sess-lead-new",
+        "sessions": ["sess-lead-new"],
+        "divergences": []
+    })
+}
+
+#[test]
+fn runs_pause_and_end_call_the_right_methods() {
+    let daemon = FakeDaemon::start(|method, _params| match method {
+        METHOD_RUN_LIST => json!([
+            run_json("run-live", "ACTIVE", Path::new("/tmp/work"), None),
+            run_json(
+                "run-old",
+                "ENDED",
+                Path::new("/tmp/work"),
+                Some("2026-11-20T12:00:00Z")
+            ),
+        ]),
+        METHOD_RUN_PAUSE | METHOD_RUN_END => json!({}),
+        _ => json!({}),
+    });
+
+    let listed = run_octryx(daemon.data_dir(), &["runs"]);
+    assert!(
+        listed.status.success(),
+        "runs: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(stdout.contains("run-live"), "{stdout}");
+    assert!(!stdout.contains("run-old"), "{stdout}");
+
+    let listed_all = run_octryx(daemon.data_dir(), &["runs", "--all"]);
+    assert!(listed_all.status.success());
+    let all_out = String::from_utf8_lossy(&listed_all.stdout);
+    assert!(all_out.contains("run-old"), "{all_out}");
+
+    let paused = run_octryx(daemon.data_dir(), &["pause", "run-live"]);
+    assert!(
+        paused.status.success(),
+        "pause: {}",
+        String::from_utf8_lossy(&paused.stderr)
+    );
+
+    let ended = run_octryx(daemon.data_dir(), &["end", "run-live"]);
+    assert!(
+        ended.status.success(),
+        "end: {}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+
+    let methods: Vec<String> = daemon.calls().iter().map(|(m, _)| m.clone()).collect();
+    assert!(
+        methods.contains(&METHOD_RUN_LIST.to_string()),
+        "{methods:?}"
+    );
+    let pause = daemon
+        .calls()
+        .into_iter()
+        .find(|(m, _)| m == METHOD_RUN_PAUSE)
+        .expect("run.pause");
+    assert_eq!(pause.1["run_id"], "run-live");
+    assert_eq!(pause.1["reason"], "user_pause");
+    let end = daemon
+        .calls()
+        .into_iter()
+        .find(|(m, _)| m == METHOD_RUN_END)
+        .expect("run.end");
+    assert_eq!(end.1["run_id"], "run-live");
+}
+
+#[test]
+fn resume_without_id_picks_the_most_recent_paused_run() {
+    let cwd = TempDir::new().unwrap();
+    let workdir = cwd.path().canonicalize().unwrap();
+    let older = run_json("run-old", "PAUSED", &workdir, Some("2026-11-20T12:00:00Z"));
+    let newer = run_json("run-new", "PAUSED", &workdir, Some("2026-11-20T15:00:00Z"));
+    let daemon = FakeDaemon::start(move |method, params| match method {
+        METHOD_RUN_LIST => json!([older.clone(), newer.clone()]),
+        METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap_or("")),
+        "session.attach" => sample_session("sess-lead-new"),
+        "session.list" => json!([sample_session("sess-lead-new")]),
+        _ => json!({}),
+    });
+
+    let out = run_octryx_in(daemon.data_dir(), &["claude", "--resume"], Some(cwd.path()));
+    assert!(
+        out.status.success(),
+        "resume: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let resume = daemon
+        .calls()
+        .into_iter()
+        .find(|(m, _)| m == METHOD_RUN_RESUME)
+        .expect("run.resume");
+    assert_eq!(resume.1["run_id"], "run-new");
+    assert_eq!(resume.1["lead_profile"], "claude");
+}
+
+#[test]
+fn resume_without_id_refuses_ambiguous_paused_runs() {
+    let cwd = TempDir::new().unwrap();
+    let workdir = cwd.path().canonicalize().unwrap();
+    let a = run_json("run-a", "PAUSED", &workdir, Some("2026-11-20T15:00:00Z"));
+    let b = run_json("run-b", "PAUSED", &workdir, Some("2026-11-20T15:00:00Z"));
+    let daemon = FakeDaemon::start(move |method, _params| match method {
+        METHOD_RUN_LIST => json!([a.clone(), b.clone()]),
+        METHOD_RUN_RESUME => panic!("não deveria retomar quando ambíguo"),
+        _ => json!({}),
+    });
+
+    let out = run_octryx_in(daemon.data_dir(), &["claude", "--resume"], Some(cwd.path()));
+    assert!(
+        !out.status.success(),
+        "ambíguo deveria falhar: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(err.contains("informe o id"), "{err}");
+    assert!(err.contains("run-a"), "{err}");
+    assert!(err.contains("run-b"), "{err}");
+    assert!(
+        !daemon.calls().iter().any(|(m, _)| m == METHOD_RUN_RESUME),
+        "run.resume não deveria ter sido chamado: {:?}",
+        daemon.calls()
+    );
+}
+
+#[test]
+fn resume_with_explicit_id_skips_list() {
+    let cwd = TempDir::new().unwrap();
+    let daemon = FakeDaemon::start(|method, params| match method {
+        METHOD_RUN_LIST => panic!("--resume com id não lista"),
+        METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap_or("")),
+        "session.attach" => sample_session("sess-lead-new"),
+        "session.list" => json!([sample_session("sess-lead-new")]),
+        _ => json!({}),
+    });
+
+    let out = run_octryx_in(
+        daemon.data_dir(),
+        &["claude", "--resume", "run-chosen"],
+        Some(cwd.path()),
+    );
+    assert!(
+        out.status.success(),
+        "resume explícito: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let resume = daemon
+        .calls()
+        .into_iter()
+        .find(|(m, _)| m == METHOD_RUN_RESUME)
+        .expect("run.resume");
+    assert_eq!(resume.1["run_id"], "run-chosen");
+}

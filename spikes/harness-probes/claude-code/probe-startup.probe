@@ -1,0 +1,7 @@
+# Probe inicial de startup interativo do Claude Code
+wait_idle 1500 15000
+snapshot startup
+key C-c
+sleep 200
+key C-c
+expect_exit 5000

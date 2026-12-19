@@ -1,0 +1,428 @@
+# EXEC-006 — Estado da execução (ARQUIVO ÚNICO, no checkout principal)
+# Caminho: ~/Projects/RogerFelipe/Octryx/docs/plans/executions/006-fase-3-comunicacao/status.yml
+# Workers: releia antes de cada edição; só o bloco da sua tarefa; `questions` e `events` só com
+# acréscimos no fim, com seu id em `from`; status em minúsculas (open, answered); NÃO commitem este arquivo.
+# Datas reais (fuso -03:00). Caminhos de home fictícios usam o nome example (ex.: /Users/example/x)
+
+execution:
+  id: EXEC-006
+  title: "Fase 3 — Comunicação reativa"
+  integration_branch: exec/006-fase-3
+  previous: EXEC-005
+  status: COMPLETED
+  created_at: "2026-11-20T14:29:19-03:00"
+  updated_at: "2026-11-20T15:23:03-03:00"
+  supervision: "Workers subidos pelo lead em modo não interativo, com auto-aprovação autorizada pelo humano."
+  participants:
+    lead: {harness: claude-code}
+    agy-a: {harness: antigravity, model: gemini-4-hydrogen-high, track: A, worktree: "~/Projects/RogerFelipe/octryx-wt-a", branch: exec/006-a}
+    grok-b: {harness: cursor-agent, model: cursor-grok-4.6-high, track: B, worktree: "~/Projects/RogerFelipe/octryx-wt-b", branch: exec/006-b}
+  exit_criteria:
+    - {id: X1, text: "/dispatch (ou spawn_agent) num lead real cria task válida e sobe o worker num worktree gerenciado", proved_by: "Lead: teste real na versão integrada; Claude lead criou a task e subiu um worker agy num worktree gerenciado"}
+    - {id: X2, text: "Worker real faz ask ao lead, o lead é acordado por injeção, responde com reply e o worker continua", proved_by: "Lead: mesmo teste, 1ª tentativa, 43 s: ask do worker, lead acordado por injeção, reply, worker recebeu a resposta"}
+    - {id: X3, text: "Worker não lista nem consegue chamar tools de lead", proved_by: "TASK-C1 (determinístico) + teste do lead no octryx mcp: worker não lista e não chama tools de lead (ERR_FORBIDDEN)"}
+    - {id: X4, text: "Cadeia de mensagens em loop é interrompida pelo guardrail", proved_by: "TASK-C1 (determinístico): loop entre duas sessões interrompido com ERR_GUARDRAIL e evento agents.<id>.guardrail"}
+    - {id: X5, text: "Configs globais dos harnesses idênticas antes e depois dos testes reais (D27/I8)", proved_by: "Lead: shasum de ~/.claude.json, settings do agy e ~/.codex/config.toml idênticos antes e depois do teste real"}
+
+tasks:
+  - id: TASK-A1
+    track: A
+    title: "Mensagens, inbox e espera"
+    assignee: agy-a
+    claimed_by: agy-a
+    claimed_at: null
+    status: APPROVED
+    depends_on: []
+    round: 0
+    max_rounds: 3
+    suggested_minutes: 75
+    started_at: "2026-11-20T14:31:40-03:00"
+    submitted_at: "2026-11-20T14:39:44-03:00"
+    approved_at: "2026-11-20T15:23:03-03:00"
+    commit: "7aefe5f"
+    worker_notes: "Implementados agent.whoami, msg.send, msg.reply, inbox.read, inbox.ack, events.wait e checagens de permissão para agent.spawn/task_create/status em octryxd (sessions.rs, rpc.rs, daemon.rs). Adicionados fetch_correlated (com tabela inbox_deferred no schema v3 para preservar mensagens não correlacionadas em ordem), count_unread e get_event_by_id em octryx-bus."
+    deliverables_done:
+      - "agent.whoami, msg.send, msg.reply, inbox.read, inbox.ack e events.wait com carona unread e validação I1-I4"
+      - "events.wait com filtro opcional correlation_id sem polling e limitado a [mcp] wait_for_events_timeout_seconds"
+      - "Guardrails I6 (max_causal_depth e max_messages_per_minute) com ERR_GUARDRAIL e evento agents.<id>.guardrail"
+      - "Consumer durável inbox-<sessão> criado por sessão com reentrega após ack_wait"
+    evidence:
+      - "fetch_correlated_skips_unrelated_and_preserves_them_in_order (octryx-bus): resposta correlacionada retornada, msgs não relacionadas preservadas em ordem no unread"
+      - "ask_and_reply_flow_preserves_correlation_causation_depth_and_source: fluxo ask->reply com correlation_id, causation_id, depth=0/1 e source correto"
+      - "permissions_and_invalid_tokens_are_enforced_by_daemon: worker em agent.spawn/task_create -> ERR_FORBIDDEN; reviewer sem tools; token inválido -> ERR_INVALID_TOKEN"
+      - "events_wait_wakes_on_correlated_reply_and_respects_timeout_cap: acorda imediato na resposta, ignora msg paralela e respeita teto de 1s"
+      - "guardrails_block_excess_causal_depth_and_message_rate_with_events: depth>2 e >3 msgs/min -> ERR_GUARDRAIL + agents.<id>.guardrail"
+      - "unacked_message_returns_to_inbox_after_ack_wait: sem ack volta após 30s (ManualClock); com ack não volta"
+    checks_output: "scripts/check.sh ok (cargo fmt --check, clippy -D warnings, cargo test --workspace com 5/5 em messaging_tests e 8/8 em consumer_tests). scripts/check-sensitive.sh ok (9 arquivos)."
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T15:23:03-03:00'
+      summary: Mensagens, inbox e espera validados nos testes determinísticos e na ponta a ponta real conduzida pelo lead (ask do worker, reply do lead, correlação e entrega).
+      items: []
+      previous_rounds: []
+
+  - id: TASK-A2
+    track: A
+    title: "Entrega reativa"
+    assignee: agy-a
+    claimed_by: agy-a
+    claimed_at: null
+    status: APPROVED
+    depends_on: [TASK-A1]
+    round: 0
+    max_rounds: 3
+    suggested_minutes: 75
+    started_at: "2026-11-20T14:39:44-03:00"
+    submitted_at: "2026-11-20T14:45:58-03:00"
+    approved_at: "2026-11-20T15:23:03-03:00"
+    commit: "c5fd1f7"
+    worker_notes: "Supervisão reativa em octryxd (sessions.rs) assinando msgs.<id> sem polling; injeção via bracketed paste + Enter (PtySession::paste) em Idle com janela de coalescência para rajadas e respeito à arbitragem humana; enfileiramento em Busy/NeedsAttention; entrega única do prompt inicial na primeira chegada a Idle; eventos agents.<id>.message_delivered para os canais inject, piggyback, wait e read; unread_event_ids em octryx-bus."
+    deliverables_done:
+      - "Injeção reativa I5 sem corpo da mensagem em Idle e enfileiramento em Busy/NeedsAttention/arbitragem humana"
+      - "Coalescência de rajada em uma única notificação com contagem"
+      - "Injeção única do prompt inicial na primeira transição para Idle"
+      - "Evento agents.<id>.message_delivered para inject, piggyback, wait e read"
+    evidence:
+      - "reactive_delivery_handles_idle_busy_needs_attention_burst_and_all_channels: testa Idle (sem corpo no log/pty.raw.log), Busy/NeedsAttention (não injeta), volta a Idle (1 notificação para 2 msgs pendentes), events.wait (sem injeção redundante) e presença dos 4 canais em message_delivered"
+      - "human_typing_arbitration_defers_notification_injection: digitação via attach adia injeção por 2s"
+      - "initial_prompt_is_injected_once_on_first_idle: prompt inicial não injeta em Starting, injeta 1x no primeiro Idle e não reinjeta em Idle subsequente"
+    checks_output: "scripts/check.sh ok (cargo fmt --check, clippy -D warnings, cargo test --workspace com 3/3 em reactive_delivery_tests). scripts/check-sensitive.sh ok (6 arquivos)."
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T15:23:03-03:00'
+      summary: 'Entrega reativa confirmada no teste real do lead: o Claude lead ocioso foi acordado pela notificação injetada (inject_lead=true) e respondeu.'
+      items: []
+      previous_rounds: []
+
+  - id: TASK-A3
+    track: A
+    title: "Worktrees, agent.spawn, agent.task_create e agent.status"
+    assignee: agy-a
+    claimed_by: agy-a
+    claimed_at: null
+    status: APPROVED
+    depends_on: [TASK-A1]
+    round: 0
+    max_rounds: 3
+    suggested_minutes: 75
+    started_at: "2026-11-20T14:45:58-03:00"
+    submitted_at: "2026-11-20T14:50:54-03:00"
+    approved_at: "2026-11-20T15:23:03-03:00"
+    commit: "c823c3a"
+    worker_notes: "Implementados worktrees gerenciados I7 (<data_dir>/worktrees/<sessão>, branch octryx/<sessão>, mantidos após exit), agent.spawn (com managed_worktree: true, pai lead I3, fallback de octryx.toml e atribuição de task_id), agent.task_create (source=lead em requests.task.create, D22), agent.status (sessões da run) e limpeza de confiança I8 em toda sessão (sob trust_lock)."
+    deliverables_done:
+      - "agent.spawn: git worktree add I7, managed_worktree: true, lead_session_id I3, atribuição de task_id"
+      - "agent.task_create: cria task via CoreService::create_task_from com source=lead"
+      - "agent.status: lista sessões da run (lead + workers) com estado"
+      - "Limpeza de confiança I8 antes do spawn e forget_trust no fim da sessão para entradas novas"
+    evidence:
+      - "agent_spawn_creates_managed_worktree_assigns_task_resolves_lead_and_keeps_worktree: cria worktree/branch, atribui TASK-WT-1 (ASSIGNED), auto-responde FolderTrust (managed_worktree=true), resolve to=lead no worker, agent.status lista run e worktree permanece após kill"
+      - "trust_cleanup_i8_removes_only_entries_created_during_session: FakeTrustAdapter em arquivo temporário preserva entrada pré-existente e remove entrada gravada durante a sessão"
+    checks_output: "scripts/check.sh ok (cargo fmt --check, clippy -D warnings, cargo test --workspace com 2/2 em worktree_and_agent_tests). scripts/check-sensitive.sh ok (3 arquivos)."
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T15:23:03-03:00'
+      summary: Worktree gerenciado e agent.spawn confirmados na ponta a ponta real (worker agy subiu num worktree novo). Limpeza da confiança coerente com as impressões digitais idênticas das configs globais antes e depois do teste real do lead.
+      items: []
+      previous_rounds: []
+
+  - id: TASK-B1
+    track: B
+    title: "Servidor MCP octryx mcp (D28)"
+    assignee: grok-b
+    claimed_by: grok-b
+    claimed_at: null
+    status: APPROVED
+    depends_on: []
+    round: 0
+    max_rounds: 3
+    suggested_minutes: 75
+    started_at: "2026-11-20T14:33:31-03:00"
+    submitted_at: "2026-11-20T14:39:09-03:00"
+    approved_at: "2026-11-20T14:50:58-03:00"
+    commit: "93abd05b911ad9c5a54b43670b79826d4893b183"
+    worker_notes: "Shim JSON-RPC NDJSON em crates/octryx-cli/src/mcp.rs; não sobe octryxd. Teste real usou daemon falso (whoami ainda é Trilha A) + claude -p com --mcp-config/--strict-mcp-config do plano do adapter. Token e data_dir via env do servidor MCP."
+    deliverables_done:
+      - "octryx mcp: initialize, notifications/initialized, ping, tools/list, tools/call"
+      - "tools/list filtra pelo catálogo de agent.whoami (lead vê spawn_agent, worker não)"
+      - "tools/call repassa à Control API; erros do daemon viram isError (ERR_FORBIDDEN, ERR_GUARDRAIL)"
+      - "daemon fora: initialize ok, lista vazia, call explica o motivo"
+      - "teste Claude Code real (permissões normais) listou as tools do Octryx"
+    evidence:
+      - "handshake_list_call_and_errors_by_role: lead lista spawn_agent/create_task; worker não; spawn_agent no worker → isError ERR_FORBIDDEN; ask to=loop-peer → ERR_GUARDRAIL; send devolve unread=2"
+      - "daemon_down_still_handshakes_and_explains_on_call: lista vazia; call menciona daemon indisponível; sem octryxd.sock"
+      - "mcp_and_unknown_profile_do_not_start_octryxd: stdin EOF sai 0, nenhum octryxd"
+      - "real_claude_lists_octryx_tools_via_mcp_config (#[ignore], executado): claude -p --output-format json --mcp-config --strict-mcp-config listou send, ask, reply, spawn_agent, create_task; ~5s; ~/.claude.json restaurado, shasum idêntico ao pré-teste"
+    checks_output: "scripts/check.sh ok (fmt, clippy -D warnings, cargo test --workspace). Teste #[ignore] real_claude_lists_octryx_tools_via_mcp_config executado à parte: ok. check-sensitive.sh ok (4 arquivos)."
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T14:50:58-03:00'
+      summary: 'Lead testou o octryx mcp por stdio contra um daemon falso: handshake com a versão de protocolo e a capacidade tools; lead vê as 9 tools com schema, worker vê 7 (sem spawn_agent e create_task); worker forçando spawn_agent recebe ERR_FORBIDDEN; tool inexistente e daemon fora do ar dão erro claro sem subir daemon; token repassado em todas as chamadas; carona de não lidas presente.'
+      items: []
+      previous_rounds: []
+
+  - id: TASK-B2
+    track: B
+    title: "Slash commands e ajustes nos adapters"
+    assignee: grok-b
+    claimed_by: grok-b
+    claimed_at: null
+    status: APPROVED
+    depends_on: []
+    round: 0
+    max_rounds: 3
+    suggested_minutes: 60
+    started_at: "2026-11-20T14:40:04-03:00"
+    submitted_at: "2026-11-20T14:48:13-03:00"
+    approved_at: "2026-11-20T14:50:58-03:00"
+    commit: "3a68d15393d54b9d549148e2be0ef40921499658"
+    worker_notes: "Comandos /dispatch /ask /status em commands.rs. Claude: deny só Edit(~/...), plugin/commands/<slug>.md. Codex: .agents/skills/octryx-{dispatch,ask,status}/; skill octryx-ping mantida para o teste da Trilha A em octryxd (session_service_tests) — crate fora da Trilha B. agy: .agents/plugins/octryx/skills/{slug}/. trust_* em cópias temporárias; TOML do Codex editado à mão (sem crate toml). Chaves empíricas: cwd lógico + canônico (+ principal se worktree ligado). Teste real Claude TUI com Edit deny: aviso Write never matches ausente; ~/.claude.json restaurado via ConfigGuard."
+    deliverables_done:
+      - "/dispatch, /ask e /status nos três adapters (plugin Claude; skills Codex e agy)"
+      - "Claude: Write(...) removido do deny; Edit(~/.claude/**) e equivalentes"
+      - "trust_entries / trust_entry_exists / forget_trust: Claude ~/.claude.json, Codex ~/.codex/config.toml, agy ~/.gemini/antigravity-cli/settings.json"
+      - "forget_trust remove só a entrada da sessão; testes em cópias temporárias"
+      - "teste real: aviso Write never matches não aparece com Edit deny"
+    evidence:
+      - "tests/claude.rs: plugin/commands/{dispatch,ask,status}.md; deny sem Write("
+      - "tests/codex.rs: skills octryx-dispatch/ask/status (+ ping compat); trust_on_temp_toml_preserves_other_sections"
+      - "tests/antigravity.rs: .agents/plugins/octryx/skills/{dispatch,ask,status}/SKILL.md; trust_on_temp_settings_preserves_other_keys"
+      - "trust.rs unit: claude_forget_removes_only_trust_flag; agy_forget_keeps_other_workspaces; codex_forget_strips_trust_and_empty_section"
+      - "real_claude_edit_deny_has_no_write_never_matches_warning (#[ignore], executado): PTY ~20s, sem 'never matches'; ConfigGuard restaurou ~/.claude.json"
+    checks_output: "scripts/check.sh ok (fmt, clippy -D warnings, cargo test --workspace). Teste #[ignore] real_claude_edit_deny_has_no_write_never_matches_warning executado à parte: ok. check-sensitive.sh ok (10 arquivos staged)."
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T14:50:58-03:00'
+      summary: 'Comandos /dispatch, /ask e /status gerados nos três adapters; regras de negação do Claude com Edit (aviso ''never matches'' some, teste real); trust_* testados em cópias temporárias. Configs globais conferidas pelo lead depois dos testes reais: nenhuma entrada temporária.'
+      items: []
+      previous_rounds: []
+
+  - id: TASK-C1
+    track: pool
+    title: "Ponta a ponta da Fase 3 com harnesses reais"
+    assignee: any
+    claimed_by: agy-a
+    claimed_at: "2026-11-20T14:50:54-03:00"
+    status: APPROVED
+    depends_on: [TASK-A1, TASK-A2, TASK-A3, TASK-B1, TASK-B2]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 90
+    started_at: "2026-11-20T14:51:56-03:00"
+    submitted_at: "2026-11-20T15:18:13-03:00"
+    approved_at: "2026-11-20T15:23:03-03:00"
+    commit: 39239b8
+    worker_notes: "Branch exec/006-a-c1 criada a partir de exec/006-a com merge --no-ff de exec/006-b (sem conflitos). Criado crates/octryx-cli/tests/e2e_fase3.rs com 2 testes determinísticos (worker bloqueado nas tools do lead via octryx mcp e loop interrompido por guardrail ERR_GUARDRAIL + evento agents.<id>.guardrail) e 1 teste real #[ignore] Claude Code lead + Antigravity (agy) worker com permissões normais (sem auto-aprovação). No teste real, agy solicitou confirmação interativa de MCP (octryx_octryx/ask e octryx_octryx/wait_for_events) no PTY; o teste simulou a confirmação humana seletiva via attach exclusivamente para octryx_octryx/*. Tentativa 1 falhou por prompt de File access do agy em /private/var/.../.agents/plugins/octryx/mcp_config.json; tentativa 2 completou o ciclo completo (task criada, worktree gerenciado, ask do worker, injeção reativa no lead, reply do lead, entrega ao worker)."
+    deliverables_done:
+      - "crates/octryx-cli/tests/e2e_fase3.rs (2 determinísticos + 1 real #[ignore])"
+    evidence:
+      - "Determinístico: worker_cannot_list_or_call_lead_tools_via_octryx_mcp passou (octryx mcp list_tools e call_tool create_task/spawn_agent com ERR_FORBIDDEN)"
+      - "Determinístico: message_loop_between_two_sessions_is_stopped_by_guardrail passou (ERR_GUARDRAIL e evento agents.<id>.guardrail)"
+      - "Real (#[ignore], run pré-rustfmt): attempt 1 timeout por File access em mcp_config.json; attempt 2 passou (task=true, mcp_approvals=2, ask=true, inject_lead=true, reply=true, worker_rx=true, worktree gerenciado presente, 18 eventos)"
+      - "shasum idêntico antes/depois: ~/.claude.json (09faebc36be4c42e8d1b11146a59c8cd3bfe6b3c), ~/.codex/config.toml (0c3d578fd24656b053437c023444e14e47899c3c), ~/.gemini/antigravity-cli/settings.json (4d9b0db7fee0f44b99edaa2846e4def8fbf71d72)"
+    checks_output: "cargo fmt --all && ./scripts/check.sh -> exit 0; ./scripts/check-sensitive.sh -> ok (1 arquivo, staged); real test (#[ignore]) -> 1 passed em 151.56s na tentativa 2 (seguido de quebra de linha via rustfmt e check.sh)."
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T15:23:03-03:00'
+      summary: 'Ponta a ponta real reexecutada pelo lead na versão integrada: passou na primeira tentativa em 43 s (task, worker, ask, injeção no lead, reply, entrega ao worker), configs globais com shasum idêntico. Testes determinísticos de permissão (X3) e guardrail (X4) passam.'
+      items:
+      - acceptance_ref: 0
+        file: crates/octryx-adapters/src/antigravity.rs
+        issue: O agy pede confirmação a cada chamada de tool do Octryx (octryx_octryx/ask, wait_for_events). O teste contorna aprovando esses diálogos pelo attach, só para tools do Octryx (mcp_approvals=2). No uso real, o humano teria de aprovar cada mensagem do worker.
+        severity: medium
+        suggestion: Adapter do agy liberar as tools do servidor octryx por sessão via --settings permissions.allow (confirmado na Fase 0) e o teste deixar de aprovar diálogos.
+      - acceptance_ref: 0
+        file: crates/octryx-adapters/src/codex.rs
+        issue: O plano do Codex declara só o token em mcp_servers.octryx.env_vars; sem OCTRYX_DATA_DIR, o MCP do Codex não acha um daemon com data_dir fora do padrão. Por isso o teste real usou agy como worker.
+        severity: medium
+        suggestion: Incluir OCTRYX_DATA_DIR em env_vars e cobrir o Codex como worker na ponta a ponta real.
+      previous_rounds: []
+
+  - id: TASK-C2
+    track: pool
+    title: "Relatório da EXEC-006"
+    assignee: any
+    claimed_by: agy-a
+    claimed_at: "2026-11-20T15:18:13-03:00"
+    status: APPROVED
+    depends_on: [TASK-A1, TASK-A2, TASK-A3, TASK-B1, TASK-B2, TASK-C1]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 30
+    started_at: "2026-11-20T15:18:44-03:00"
+    submitted_at: "2026-11-20T15:19:42-03:00"
+    approved_at: "2026-11-20T15:23:03-03:00"
+    commit: debe379
+    worker_notes: "Escrito docs/reports/fase-3-comunicacao.md seguindo o padrão de fase-2c-fechamento.md: resumo técnico das Trilhas A, B e Pool C1 com commits/arquivos, guia de uso, tabela de evidências para os critérios de saída X1–X5, comportamento observado dos modelos reais (Claude Code + Antigravity), limitações encontradas (ex.: Codex env_vars sem OCTRYX_DATA_DIR, MCP prompt no agy, /var vs /private/var no macOS, skill legada octryx-ping) e próximos passos."
+    deliverables_done:
+      - "docs/reports/fase-3-comunicacao.md"
+    evidence:
+      - "Critérios X1–X5 mapeados para testes determinísticos e teste real da TASK-C1, com shasums globais verificados antes/depois"
+      - "Limitações empíricas de C1 (tentativa 1 vs tentativa 2, confirmação seletiva de octryx_octryx/* no agy) e CodexAdapter registradas para próximas fases"
+    checks_output: "./scripts/check.sh -> exit 0; ./scripts/check-sensitive.sh -> ok (1 arquivo, staged)."
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T15:23:03-03:00'
+      summary: Relatório completo, inclusive as limitações encontradas com os modelos reais.
+      items: []
+      previous_rounds: []
+
+questions: []
+
+events:
+  - ts: "2026-11-20T14:29:19-03:00"
+    from: lead
+    task: null
+    type: execution.created
+    note: "EXEC-006 criada: Trilha A (agy-a, 3), Trilha B (grok-b, 2), pool (2). Preparação do lead commitada (contrato da Fase 3)."
+  - ts: "2026-11-20T14:31:40-03:00"
+    from: agy-a
+    task: TASK-A1
+    type: task.started
+    note: "Iniciando TASK-A1 (mensagens, inbox e espera)."
+  - ts: "2026-11-20T14:33:31-03:00"
+    from: grok-b
+    task: TASK-B1
+    type: task.started
+    note: "Iniciando TASK-B1 (servidor MCP octryx mcp em JSON-RPC stdio)."
+  - ts: "2026-11-20T14:39:09-03:00"
+    from: grok-b
+    task: TASK-B1
+    type: task.submitted
+    note: "TASK-B1 submetida (93abd05). Servidor MCP stdio + testes com daemon falso e Claude Code real."
+  - ts: "2026-11-20T14:39:44-03:00"
+    from: agy-a
+    task: TASK-A1
+    type: task.submitted
+    note: "TASK-A1 submetida (7aefe5f). Mensagens, inbox durável, events.wait correlacionado e guardrails I6."
+  - ts: "2026-11-20T14:39:44-03:00"
+    from: agy-a
+    task: TASK-A2
+    type: task.started
+    note: "Iniciando TASK-A2 (entrega reativa)."
+  - ts: "2026-11-20T14:40:04-03:00"
+    from: grok-b
+    task: TASK-B2
+    type: task.started
+    note: "Iniciando TASK-B2 (slash commands, Edit no Claude, trust_* nos adapters)."
+  - ts: "2026-11-20T14:45:58-03:00"
+    from: agy-a
+    task: TASK-A2
+    type: task.submitted
+    note: "TASK-A2 submetida (c5fd1f7). Entrega reativa, coalescência, prompt inicial e canais message_delivered."
+  - ts: "2026-11-20T14:45:58-03:00"
+    from: agy-a
+    task: TASK-A3
+    type: task.started
+    note: "Iniciando TASK-A3 (worktrees gerenciados, agent.spawn, agent.task_create, agent.status e limpeza I8)."
+  - ts: "2026-11-20T14:48:13-03:00"
+    from: grok-b
+    task: TASK-B2
+    type: task.submitted
+    note: "TASK-B2 submetida (3a68d15). Slash commands, Edit no Claude, trust_* nos três adapters."
+  - ts: "2026-11-20T14:50:58-03:00"
+    from: lead
+    task: TASK-B1
+    type: task.approved
+    note: "Trilha B revisada e mergeada na exec/006-fase-3."
+  - ts: "2026-11-20T14:50:58-03:00"
+    from: lead
+    task: TASK-B2
+    type: task.approved
+    note: "Trilha B revisada e mergeada na exec/006-fase-3."
+  - ts: "2026-11-20T14:50:54-03:00"
+    from: agy-a
+    task: TASK-A3
+    type: task.submitted
+    note: "TASK-A3 submetida (c823c3a). Worktrees gerenciados I7, agent.spawn, agent.task_create, agent.status e limpeza I8."
+  - ts: "2026-11-20T14:51:56-03:00"
+    from: agy-a
+    task: TASK-C1
+    type: task.started
+    note: "Reivindicação de TASK-C1 confirmada após 5s; iniciando na branch exec/006-a-c1 com merge de exec/006-b."
+  - ts: "2026-11-20T15:18:13-03:00"
+    from: agy-a
+    task: TASK-C1
+    type: task.submitted
+    note: "TASK-C1 submetida (39239b8). E2E determinístico (role + guardrail) e real (Claude lead + agy worker com ask -> inject -> reply -> worker_rx) passando; shasum global preservado."
+  - ts: "2026-11-20T15:18:44-03:00"
+    from: agy-a
+    task: TASK-C2
+    type: task.started
+    note: "Reivindicação de TASK-C2 confirmada após 5s; escrevendo docs/reports/fase-3-comunicacao.md."
+  - ts: "2026-11-20T15:19:42-03:00"
+    from: agy-a
+    task: TASK-C2
+    type: task.submitted
+    note: "TASK-C2 submetida (debe379). Relatório docs/reports/fase-3-comunicacao.md com X1–X5, comportamento real e limitações."
+  - ts: "2026-11-20T15:23:03-03:00"
+    from: lead
+    task: TASK-A1
+    type: task.approved
+    note: "Revisão final."
+  - ts: "2026-11-20T15:23:03-03:00"
+    from: lead
+    task: TASK-A2
+    type: task.approved
+    note: "Revisão final."
+  - ts: "2026-11-20T15:23:03-03:00"
+    from: lead
+    task: TASK-A3
+    type: task.approved
+    note: "Revisão final."
+  - ts: "2026-11-20T15:23:03-03:00"
+    from: lead
+    task: TASK-C1
+    type: task.approved
+    note: "Revisão final."
+  - ts: "2026-11-20T15:23:03-03:00"
+    from: lead
+    task: TASK-C2
+    type: task.approved
+    note: "Revisão final."
+  - ts: "2026-11-20T15:23:03-03:00"
+    from: lead
+    task: null
+    type: execution.completed
+    note: "EXEC-006 concluída: 7/7 aprovadas, X1–X5 provados. Fase 3 entregue: um Claude lead e um agy worker conversando pelo Octryx com modelos reais. Pendências: liberar tools do Octryx no agy por sessão; OCTRYX_DATA_DIR no MCP do Codex."
+
+handoff:
+  agy-a:
+    updated_at: "2026-11-20T15:19:42-03:00"
+    done:
+      - "TASK-A1 SUBMITTED 7aefe5f — Mensagens, inbox durável, events.wait correlacionado, permissões e guardrails I6"
+      - "TASK-A2 SUBMITTED c5fd1f7 — Entrega reativa (Idle inject, coalescência, arbitragem humana, prompt inicial único, message_delivered)"
+      - "TASK-A3 SUBMITTED c823c3a — Worktrees gerenciados I7, agent.spawn, agent.task_create, agent.status e limpeza I8"
+      - "TASK-C1 SUBMITTED 39239b8 (branch exec/006-a-c1 com merge 1f9ce00 de exec/006-b) — E2E determinístico (role + guardrail) e real (Claude lead + agy worker)"
+      - "TASK-C2 SUBMITTED debe379 — Relatório docs/reports/fase-3-comunicacao.md"
+    in_progress: []
+    next:
+      - "Revisão do lead sobre TASK-A1, TASK-A2, TASK-A3, TASK-C1 e TASK-C2 e merge de exec/006-a-c1 em exec/006-fase-3."
+    pending_decisions: []
+    protocol_learnings:
+      - "Modo não interativo: usar schedule (5s) em vez de sleep para confirmar reivindicações no pool sem bloquear sessões."
+      - "Releitura de status.yml no checkout principal antes de cada edição evitou conflitos com a Trilha B e com revisões do lead."
+      - "Testes reais com harnesses sem auto-aprovação: CodexAdapter não exporta OCTRYX_DATA_DIR em env_vars (inviável para --data-dir temporário); Antigravity (agy) exige confirmação interativa para MCP octryx_octryx/* no PTY (tratável seletivamente via attach apenas quando o prompt exibe octryx_octryx/)."
+    notes: "Todas as tarefas da Trilha A (A1–A3) e Pool (C1–C2) submetidas; worktree octryx-wt-a na branch exec/006-a-c1 limpo e sem processos octryxd residuais."
+  grok-b:
+    updated_at: "2026-11-20T14:48:13-03:00"
+    done:
+      - "TASK-B1 SUBMITTED 93abd05 — octryx mcp JSON-RPC stdio"
+      - "TASK-B2 SUBMITTED 3a68d15 — slash commands, Edit no Claude, trust_*"
+    in_progress: []
+    next:
+      - "Nada elegível na Trilha B. TASK-C1 só depois de TASK-A3 em SUBMITTED/APPROVED (A1/A2/B1/B2 já submetidas)."
+    pending_decisions: []
+    protocol_learnings:
+      - "Modo não interativo: nunca perguntar; avançar para a próxima elegível ou handoff. status.yml absoluto no checkout principal; não commitar."
+      - "Editar status.yml com strings únicas do bloco da tarefa (IDs + timestamps) para não colidir com A1/A2 no mesmo arquivo."
+      - "Harness real com permissões normais; ConfigGuard + shasum em ~/.claude.json. Nunca confirmar update/login. Teste TUI do Claude pode não emitir needles de idle em 20s; assertar ausência de 'never matches' depois de tela não vazia."
+      - "octryxd/tests ainda espera .agents/skills/octryx-ping/; crate fora da Trilha B. Mantive a skill ping no Codex além de dispatch/ask/status para o workspace test passar."
+    notes: "Worktree octryx-wt-b / exec/006-b. Sem processos octryxd deixados. C1 não reivindicada: A3 ainda IN_PROGRESS com agy-a."

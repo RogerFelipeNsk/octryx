@@ -1,0 +1,1447 @@
+//! CLI `octryx` para inspecionar e operar o daemon `octryxd`.
+
+mod attach;
+mod client;
+mod doctor;
+mod launcher;
+mod mcp;
+mod prefix;
+mod raw;
+mod shell_init;
+mod term;
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use octryx_adapters::{HookOutput, adapter_for_harness};
+use octryx_core::api::{
+    ApprovalDecideParams, ApprovalListResult, ApprovalRequest, HookReportParams, HookReportResult,
+    METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_HOOK_REPORT, METHOD_RUN_END,
+    METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_SESSION_GET, METHOD_SESSION_KILL,
+    METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_SIGNAL,
+    PauseReason, RunInfo, RunPauseParams, RunRef, RunStatus, SESSION_TOKEN_ENV, SessionInfo,
+    SessionKillParams, SessionListParams, SessionRef, SessionSandboxKind, SessionSpawnParams,
+    SessionSpawnResult, SystemPingResult, TaskChecksPayload, TaskSignal, TaskSignalParams,
+    TaskSignalResult, TaskVerdictPayload,
+};
+use octryx_core::{
+    Event, OctryxConfig, RunId, SessionId, SessionRole, Task, TaskId, TaskState, TaskStatus,
+};
+use serde_json::Value;
+
+use crate::client::{ControlClient, resolve_data_dir};
+
+const HOOK_DEADLINE: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "octryx",
+    version,
+    about = "CLI do runtime Octryx para controlar tasks e acompanhar eventos",
+    allow_external_subcommands = true
+)]
+struct Cli {
+    /// Diretório de dados do daemon octryxd.
+    #[arg(long, global = true, env = "OCTRYX_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// Emite saída estruturada em JSON (ou NDJSON no `events tail`).
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Cria `octryx.toml` no diretório atual com a configuração padrão (§17).
+    Init {
+        /// Sobrescreve `octryx.toml` caso já exista.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Verifica a saúde do daemon `octryxd`.
+    Status,
+    /// Diagnostica harnesses, hooks, notificações e o daemon sem alterar configurações.
+    Doctor {
+        /// Inclui verificações `ok` de hooks e binários duplicados na tabela.
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Operações sobre tasks.
+    Task(TaskCmd),
+    /// Consulta e assinatura do log de eventos.
+    Events(EventsCmd),
+    /// Sobe uma sessão de agente.
+    Spawn {
+        /// Perfil (`claude`, `codex`, `agy`, `cursor` ou outro do `octryx.toml`).
+        profile: String,
+        /// Papel da sessão.
+        #[arg(long, value_parser = parse_role, default_value = "worker")]
+        role: SessionRole,
+        /// Diretório de trabalho (padrão: diretório atual).
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+        /// Task atendida, quando houver.
+        #[arg(long)]
+        task: Option<String>,
+        /// Worktree gerenciado pelo Octryx (D27 / H2).
+        #[arg(long)]
+        managed_worktree: bool,
+        /// Argumentos extras repassados ao harness (depois de `--`).
+        #[arg(last = true)]
+        extra_args: Vec<String>,
+    },
+    /// Lista sessões, ou `show <id>` para detalhes.
+    Sessions {
+        /// Incluir sessões encerradas.
+        #[arg(long)]
+        all: bool,
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
+    },
+    /// Encerra uma sessão.
+    Kill {
+        /// Id da sessão.
+        id: String,
+        /// Prazo entre SIGTERM e SIGKILL, em ms.
+        #[arg(long)]
+        grace_ms: Option<u64>,
+    },
+    /// Conecta este terminal ao PTY de uma sessão.
+    Attach {
+        /// Id da sessão.
+        id: String,
+    },
+    /// Imprime funções de shell que transformam `claude --octryx` em `octryx claude`.
+    ShellInit {
+        /// zsh, bash ou fish (padrão: o basename de `$SHELL`).
+        shell: Option<String>,
+    },
+    /// Servidor MCP do Octryx (JSON-RPC 2.0 sobre stdio). Não sobe o daemon.
+    Mcp {
+        /// Argumentos ignorados (o harness pode passar extras).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        rest: Vec<String>,
+    },
+    /// `octryx <perfil> [args do harness…]` (launcher).
+    #[command(external_subcommand)]
+    Launch(Vec<String>),
+    /// Repassa um evento de hook do harness. Pré-execução aplica H4; sem daemon sai 0.
+    Hook {
+        /// Harness (`claude-code`, `codex`, `antigravity`).
+        harness: String,
+        /// Nome do evento (`Stop`, `notify`…).
+        event: String,
+        /// JSON do `notify` do Codex, quando for o caso.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Sinaliza entrega/progresso/bloqueio da task da sessão (hook `post-commit`). Sempre sai 0.
+    Signal {
+        /// submitted, progress ou blocked.
+        kind: SignalKind,
+        /// Hash do commit (`submitted`). Sem este flag, usa `git rev-parse HEAD`.
+        #[arg(long)]
+        commit: Option<String>,
+        /// Nota (`progress`), motivo (`blocked`) ou resumo (`submitted`).
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Kill switch: encerra todas as sessões do daemon.
+    Stop {
+        /// Encerra todas as sessões (obrigatório).
+        #[arg(long)]
+        all: bool,
+    },
+    /// Lista as runs conhecidas.
+    Runs {
+        /// Inclui runs encerradas.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Pausa uma run (`UserPause`).
+    Pause {
+        /// Id da run. Sem id, a run ativa deste diretório.
+        run: Option<String>,
+    },
+    /// Encerra uma run sem intenção de retomar.
+    End {
+        /// Id da run.
+        run: String,
+    },
+    /// Lista os pedidos de aprovação pendentes.
+    Approvals,
+    /// Aprova um pedido pendente.
+    Approve {
+        /// Id do pedido.
+        id: String,
+        /// Observação repassada ao agente.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Nega um pedido pendente.
+    Deny {
+        /// Id do pedido.
+        id: String,
+        /// Motivo da negação, repassado ao agente.
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SignalKind {
+    Submitted,
+    Progress,
+    Blocked,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsAction {
+    /// Detalhes de uma sessão.
+    Show {
+        /// Id da sessão.
+        id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+struct TaskCmd {
+    #[command(subcommand)]
+    action: TaskSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskSubcommand {
+    /// Cria uma task a partir de um arquivo JSON de contrato.
+    Create {
+        /// Caminho do arquivo JSON da task.
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+    },
+    /// Atribui uma task existente a um agente.
+    Assign {
+        /// Identificador da task.
+        id: String,
+        /// Identificador do agente responsável.
+        agent: String,
+    },
+    /// Cancela uma task (como ator `human`).
+    Cancel {
+        /// Identificador da task.
+        id: String,
+        /// Motivo opcional do cancelamento.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Reabre uma task escalada ou bloqueada (como ator `human`).
+    Resume {
+        /// Identificador da task.
+        id: String,
+        /// Motivo da retomada.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Exibe o estado atual projetado de uma task.
+    Status {
+        /// Identificador da task.
+        id: String,
+    },
+    /// Exibe rodada, últimos checks e vereditos de uma task.
+    Show {
+        /// Identificador da task.
+        id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+struct EventsCmd {
+    #[command(subcommand)]
+    action: EventsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum EventsSubcommand {
+    /// Acompanha eventos ao vivo via assinatura (uma linha por evento).
+    Tail {
+        /// Filtro de subject (`*` e `>`).
+        #[arg(long, default_value = ">")]
+        filter: String,
+        /// Sequência inicial para backfill opcional.
+        #[arg(long)]
+        from: Option<u64>,
+    },
+    /// Lista eventos persistidos no log de forma paginada.
+    List {
+        /// Filtro de subject (`*` e `>`).
+        #[arg(long, default_value = ">")]
+        filter: String,
+        /// Sequência inicial (padrão: início do log).
+        #[arg(long)]
+        from: Option<u64>,
+        /// Quantidade máxima de eventos retornados.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Init { force } => return run_init(force, cli.json),
+        Commands::Hook {
+            harness,
+            event,
+            rest,
+        } => return run_hook(cli.data_dir, cli.json, harness, event, rest).await,
+        Commands::Signal { kind, commit, note } => {
+            return run_signal(cli.data_dir, cli.json, kind, commit, note).await;
+        }
+        Commands::ShellInit { shell } => return crate::shell_init::run(shell),
+        Commands::Mcp { .. } => return run_mcp(cli.data_dir).await,
+        Commands::Doctor { verbose } => {
+            let exit_code = doctor::run(cli.data_dir, cli.json, verbose).await?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            return Ok(());
+        }
+        Commands::Launch(args) => return crate::launcher::run(cli.data_dir, args).await,
+        _ => {}
+    }
+
+    let data_dir = resolve_data_dir(cli.data_dir)?;
+    let mut client = ControlClient::connect(&data_dir).await?;
+
+    match cli.command {
+        Commands::Init { .. }
+        | Commands::Hook { .. }
+        | Commands::Signal { .. }
+        | Commands::ShellInit { .. }
+        | Commands::Mcp { .. }
+        | Commands::Doctor { .. }
+        | Commands::Launch(_) => {
+            unreachable!("tratado antes da conexão com o daemon")
+        }
+        Commands::Status => {
+            let res = client.call("system.ping", Value::Null).await?;
+            let status: SystemPingResult = serde_json::from_value(res)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "octryxd v{} ativo (pid: {}, uptime: {}ms, data_dir: {})",
+                    status.version,
+                    status.pid,
+                    status.uptime_ms,
+                    status.data_dir.display()
+                );
+            }
+        }
+        Commands::Task(task_cmd) => match task_cmd.action {
+            TaskSubcommand::Create { file } => {
+                let raw = fs::read_to_string(&file).with_context(|| {
+                    format!("falha ao ler arquivo de task '{}'", file.display())
+                })?;
+                let task: Task = serde_json::from_str(&raw)
+                    .with_context(|| format!("JSON inválido em '{}'", file.display()))?;
+                let res = client
+                    .call("task.create", serde_json::json!({ "task": task }))
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let id = res.get("task_id").and_then(Value::as_str).unwrap_or("?");
+                    let seq = res.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                    println!("task {id} criada (seq={seq})");
+                }
+            }
+            TaskSubcommand::Assign { id, agent } => {
+                let res = client
+                    .call(
+                        "task.assign",
+                        serde_json::json!({ "task_id": id, "assignee": agent }),
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let rev = res.get("revision").and_then(Value::as_u64).unwrap_or(0);
+                    let seq = res.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                    println!("task {id} atribuída a {agent} (revision={rev}, seq={seq})");
+                }
+            }
+            TaskSubcommand::Cancel { id, reason } => {
+                let res = client
+                    .call(
+                        "task.cancel",
+                        serde_json::json!({ "task_id": id, "reason": reason }),
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let rev = res.get("revision").and_then(Value::as_u64).unwrap_or(0);
+                    let seq = res.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                    println!("task {id} cancelada (revision={rev}, seq={seq})");
+                }
+            }
+            TaskSubcommand::Resume { id, reason } => {
+                let res = client
+                    .call(
+                        "task.resume",
+                        serde_json::json!({"task_id": id, "reason": reason}),
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let rev = res.get("revision").and_then(Value::as_u64).unwrap_or(0);
+                    let seq = res.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                    println!("task {id} reaberta (revision={rev}, seq={seq})");
+                }
+            }
+            TaskSubcommand::Status { id } => {
+                let res = client
+                    .call("task.get", serde_json::json!({ "task_id": id }))
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let st: TaskState = serde_json::from_value(res)?;
+                    let assignee = st
+                        .assignee
+                        .as_ref()
+                        .map_or("-".to_string(), ToString::to_string);
+                    println!(
+                        "task: {}\nstatus: {:?}\nrodada: {} (total: {})\nresponsável: {}\nrevisão: {}",
+                        st.task_id, st.status, st.round, st.rounds_total, assignee, st.revision
+                    );
+                }
+            }
+            TaskSubcommand::Show { id } => {
+                let state_val = client
+                    .call("task.get", serde_json::json!({ "task_id": id }))
+                    .await?;
+                let events_val = client
+                    .call(
+                        "events.list",
+                        serde_json::json!({
+                            "filter": format!("tasks.{id}.>"),
+                            "from_seq": Value::Null,
+                            "limit": 200,
+                        }),
+                    )
+                    .await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "state": state_val,
+                            "events": events_val,
+                        }))?
+                    );
+                } else {
+                    let st: TaskState = serde_json::from_value(state_val)?;
+                    let events: Vec<Event> = serde_json::from_value(events_val)?;
+                    print!("{}", format_task_show(&st, &events));
+                }
+            }
+        },
+        Commands::Events(ev_cmd) => match ev_cmd.action {
+            EventsSubcommand::List {
+                filter,
+                from,
+                limit,
+            } => {
+                let res = client
+                    .call(
+                        "events.list",
+                        serde_json::json!({
+                            "filter": filter,
+                            "from_seq": from,
+                            "limit": limit,
+                        }),
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let events: Vec<Event> = serde_json::from_value(res)?;
+                    let use_color = io::stdout().is_terminal();
+                    for ev in &events {
+                        println!("{}", format_event_line(ev, use_color));
+                    }
+                }
+            }
+            EventsSubcommand::Tail { filter, from } => {
+                let use_color = !cli.json && io::stdout().is_terminal();
+                let mut stdout = io::stdout().lock();
+                client
+                    .subscribe_events(&filter, from, |ev| {
+                        if cli.json {
+                            let line = serde_json::to_string(&ev)?;
+                            writeln!(stdout, "{line}")?;
+                        } else {
+                            writeln!(stdout, "{}", format_event_line(&ev, use_color))?;
+                        }
+                        stdout.flush()?;
+                        Ok(())
+                    })
+                    .await?;
+            }
+        },
+        Commands::Spawn {
+            profile,
+            role,
+            workdir,
+            task,
+            managed_worktree,
+            extra_args,
+        } => {
+            let workdir = match workdir {
+                Some(dir) => dir,
+                None => std::env::current_dir().context("falha ao obter diretório atual")?,
+            };
+            let task_id = task.map(TaskId::new).transpose()?;
+            let (cols, rows) = term::size();
+            let params = SessionSpawnParams {
+                profile,
+                role,
+                workdir,
+                session_id: None,
+                task_id,
+                extra_args,
+                env: current_env(),
+                cols,
+                rows,
+                managed_worktree,
+            };
+            let res = client
+                .call(METHOD_SESSION_SPAWN, serde_json::to_value(&params)?)
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                let spawned: SessionSpawnResult = serde_json::from_value(res)?;
+                println!("sessão {} criada (pid={})", spawned.session_id, spawned.pid);
+                for warning in spawned.warnings {
+                    eprintln!("aviso: {warning}");
+                }
+            }
+        }
+        Commands::Sessions { all, action } => match action {
+            Some(SessionsAction::Show { id }) => {
+                let session_id = SessionId::new(id)?;
+                let params = SessionRef { session_id };
+                let res = client
+                    .call(METHOD_SESSION_GET, serde_json::to_value(&params)?)
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let info: SessionInfo = serde_json::from_value(res)?;
+                    print_session_details(&info);
+                }
+            }
+            None => {
+                let params = SessionListParams {
+                    include_exited: all,
+                };
+                let res = client
+                    .call(METHOD_SESSION_LIST, serde_json::to_value(&params)?)
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let sessions: Vec<SessionInfo> = serde_json::from_value(res)?;
+                    if sessions.is_empty() {
+                        println!("nenhuma sessão");
+                    } else {
+                        for info in &sessions {
+                            println!("{}", format_session_line(info));
+                        }
+                    }
+                }
+            }
+        },
+        Commands::Attach { id } => match crate::attach::run(client, id).await? {
+            crate::attach::AttachOutcome::Detached => {}
+            crate::attach::AttachOutcome::Exited(Some(code)) if code != 0 => {
+                std::process::exit(code);
+            }
+            crate::attach::AttachOutcome::Exited(_) => {}
+        },
+        Commands::Kill { id, grace_ms } => {
+            let session_id = SessionId::new(id)?;
+            let params = SessionKillParams {
+                session_id: session_id.clone(),
+                grace_ms,
+            };
+            let res = client
+                .call(METHOD_SESSION_KILL, serde_json::to_value(&params)?)
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("sessão {session_id} encerrada");
+            }
+        }
+        Commands::Stop { all } => {
+            if !all {
+                bail!("octryx stop exige --all (kill switch de todas as sessões)");
+            }
+            let res = client.call(METHOD_SYSTEM_STOP_ALL, Value::Null).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                let n = res.get("killed").and_then(Value::as_u64);
+                match n {
+                    Some(count) => println!("{count} sessão(ões) encerrada(s)"),
+                    None => println!("todas as sessões encerradas"),
+                }
+            }
+        }
+        Commands::Runs { all } => {
+            let runs = list_runs(&mut client).await?;
+            let shown: Vec<&RunInfo> = if all {
+                runs.iter().collect()
+            } else {
+                runs.iter()
+                    .filter(|run| run.status != RunStatus::Ended)
+                    .collect()
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&shown)?);
+            } else if shown.is_empty() {
+                println!("nenhuma run");
+            } else {
+                for info in shown {
+                    println!("{}", format_run_line(info));
+                }
+            }
+        }
+        Commands::Pause { run } => {
+            let cwd = std::env::current_dir().context("falha ao obter diretório atual")?;
+            let run_id = match run {
+                Some(id) => RunId::new(id)?,
+                None => {
+                    let runs = list_runs(&mut client).await?;
+                    crate::launcher::pick_single_status(&runs, &cwd, RunStatus::Active)?
+                }
+            };
+            let params = RunPauseParams {
+                run_id: Some(run_id.clone()),
+                token: None,
+                reason: PauseReason::UserPause,
+            };
+            let res = client
+                .call(METHOD_RUN_PAUSE, serde_json::to_value(&params)?)
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("run {run_id} pausada");
+            }
+        }
+        Commands::End { run } => {
+            let run_id = RunId::new(run)?;
+            let params = RunRef {
+                run_id: run_id.clone(),
+            };
+            let res = client
+                .call(METHOD_RUN_END, serde_json::to_value(&params)?)
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("run {run_id} encerrada");
+            }
+        }
+        Commands::Approvals => {
+            let res = client
+                .call(METHOD_APPROVAL_LIST, serde_json::json!({}))
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                let listed: ApprovalListResult = serde_json::from_value(res)?;
+                if listed.pending.is_empty() {
+                    println!("nenhum pedido pendente");
+                } else {
+                    for req in &listed.pending {
+                        println!("{}", format_approval_line(req));
+                    }
+                }
+            }
+        }
+        Commands::Approve { id, note } => {
+            decide_approval(&mut client, cli.json, id, true, note).await?;
+        }
+        Commands::Deny { id, note } => {
+            decide_approval(&mut client, cli.json, id, false, note).await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn run_init(force: bool, json: bool) -> Result<()> {
+    let cwd = std::env::current_dir().context("falha ao obter diretório atual")?;
+    let target = cwd.join("octryx.toml");
+    let contents = OctryxConfig::default_template_toml();
+    let existed = target.exists();
+
+    if force {
+        fs::write(&target, &contents)
+            .with_context(|| format!("falha ao gravar '{}'", target.display()))?;
+    } else {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut file) => {
+                file.write_all(contents.as_bytes())
+                    .with_context(|| format!("falha ao gravar '{}'", target.display()))?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                bail!(
+                    "'{}' já existe; use `--force` para sobrescrever",
+                    target.display()
+                );
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("falha ao criar '{}'", target.display()));
+            }
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "path": target.display().to_string(),
+                "overwritten": existed && force,
+            }))?
+        );
+    } else {
+        println!("octryx.toml criado em {}", target.display());
+    }
+    Ok(())
+}
+
+fn parse_role(raw: &str) -> Result<SessionRole, String> {
+    match raw {
+        "worker" => Ok(SessionRole::Worker),
+        "lead" => Ok(SessionRole::Lead),
+        "reviewer" => Ok(SessionRole::Reviewer),
+        other => Err(format!(
+            "papel inválido '{other}' (use worker, lead ou reviewer)"
+        )),
+    }
+}
+
+fn current_env() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+/// `git rev-parse HEAD` no diretório (worktree da sessão / cwd do hook).
+pub(crate) fn git_rev_parse_head(dir: &Path) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .map_err(|err| format!("git rev-parse HEAD: {err}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!(
+                "git rev-parse HEAD falhou (código {})",
+                out.status.code().unwrap_or(-1)
+            )
+        } else {
+            format!("git rev-parse HEAD falhou: {err}")
+        });
+    }
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if hash.is_empty() {
+        return Err("git rev-parse HEAD devolveu vazio".into());
+    }
+    Ok(hash)
+}
+
+fn task_status_name(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Created => "CREATED",
+        TaskStatus::Assigned => "ASSIGNED",
+        TaskStatus::InProgress => "IN_PROGRESS",
+        TaskStatus::Submitted => "SUBMITTED",
+        TaskStatus::Checking => "CHECKING",
+        TaskStatus::Reviewing => "REVIEWING",
+        TaskStatus::ChangesRequested => "CHANGES_REQUESTED",
+        TaskStatus::Approved => "APPROVED",
+        TaskStatus::Blocked => "BLOCKED",
+        TaskStatus::Escalated => "ESCALATED",
+        TaskStatus::Cancelled => "CANCELLED",
+    }
+}
+
+fn last_event_of<'a>(events: &'a [Event], types: &[&str]) -> Option<&'a Event> {
+    events
+        .iter()
+        .rev()
+        .find(|ev| types.iter().any(|t| ev.event_type == *t))
+}
+
+fn format_task_show(state: &TaskState, events: &[Event]) -> String {
+    let assignee = state
+        .assignee
+        .as_ref()
+        .map_or_else(|| "-".to_string(), ToString::to_string);
+    let mut out = format!(
+        "task: {}\nstatus: {}\nrodada: {} (total: {})\nresponsável: {}\nrevisão: {}\n",
+        state.task_id,
+        task_status_name(state.status),
+        state.round,
+        state.rounds_total,
+        assignee,
+        state.revision
+    );
+
+    if let Some(ev) = last_event_of(events, &["checks.passed", "checks.failed"]) {
+        out.push_str(&format!("\núltimo check ({}):\n", ev.event_type));
+        match serde_json::from_value::<TaskChecksPayload>(ev.payload.clone()) {
+            Ok(payload) => {
+                out.push_str(&format!("  rodada: {}\n", payload.round));
+                out.push_str(&format!("  commit: {}\n", payload.commit));
+                if payload.scope_violations.is_empty() {
+                    out.push_str("  escopo: ok\n");
+                } else {
+                    out.push_str(&format!(
+                        "  escopo: {}\n",
+                        payload.scope_violations.join(", ")
+                    ));
+                }
+                if payload.sensitive_findings.is_empty() {
+                    out.push_str("  sensível: nenhum\n");
+                } else {
+                    out.push_str(&format!(
+                        "  sensível: {}\n",
+                        payload.sensitive_findings.join("; ")
+                    ));
+                }
+                for result in &payload.results {
+                    let mark = if result.ok { "ok" } else { "falhou" };
+                    let exit = result
+                        .exit_code
+                        .map_or_else(|| "-".to_string(), |c| c.to_string());
+                    let timeout = if result.timed_out { " timeout" } else { "" };
+                    out.push_str(&format!(
+                        "  [{mark}] {}  exit={exit}  {}ms{timeout}\n",
+                        result.command, result.duration_ms
+                    ));
+                    if !result.output_tail.trim().is_empty() {
+                        for line in result.output_tail.lines() {
+                            out.push_str(&format!("    {line}\n"));
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                out.push_str(&format!("  payload: {}\n", ev.payload));
+            }
+        }
+    }
+
+    if let Some(ev) = last_event_of(events, &["approved", "changes_requested"]) {
+        out.push_str(&format!("\núltimo veredito ({}):\n", ev.event_type));
+        match serde_json::from_value::<TaskVerdictPayload>(ev.payload.clone()) {
+            Ok(payload) => {
+                out.push_str(&format!("  rodada: {}\n", payload.round));
+                out.push_str(&format!("  revisor: {}\n", payload.reviewer_profile));
+                out.push_str(&format!("  tentativas: {}\n", payload.attempts));
+                out.push_str(&format!("  resumo: {}\n", payload.verdict.summary));
+                for item in &payload.verdict.items {
+                    let file = item.file.as_deref().unwrap_or("-");
+                    let suggestion = item
+                        .suggestion
+                        .as_deref()
+                        .map(|s| format!(" → {s}"))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "  - {file}: {} ({:?}, critério {}){suggestion}\n",
+                        item.issue, item.severity, item.acceptance_ref
+                    ));
+                }
+            }
+            Err(_) => {
+                out.push_str(&format!("  payload: {}\n", ev.payload));
+            }
+        }
+    }
+
+    out
+}
+
+async fn run_signal(
+    data_dir: Option<PathBuf>,
+    json: bool,
+    kind: SignalKind,
+    commit: Option<String>,
+    note: Option<String>,
+) -> Result<()> {
+    match run_signal_inner(data_dir, json, kind, commit, note).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            eprintln!("{err:#}");
+            Ok(())
+        }
+    }
+}
+
+async fn run_signal_inner(
+    data_dir: Option<PathBuf>,
+    json: bool,
+    kind: SignalKind,
+    commit: Option<String>,
+    note: Option<String>,
+) -> Result<()> {
+    let token = std::env::var(SESSION_TOKEN_ENV).unwrap_or_default();
+    let signal = match kind {
+        SignalKind::Submitted => {
+            let commit = match commit {
+                Some(hash) if !hash.trim().is_empty() => hash.trim().to_string(),
+                _ => {
+                    let cwd = std::env::current_dir().context("falha ao obter diretório atual")?;
+                    git_rev_parse_head(&cwd).map_err(|err| anyhow::anyhow!(err))?
+                }
+            };
+            TaskSignal::Submitted {
+                commit,
+                summary: note.filter(|s| !s.trim().is_empty()),
+            }
+        }
+        SignalKind::Progress => {
+            let note = note
+                .filter(|s| !s.trim().is_empty())
+                .context("octryx signal progress exige --note")?;
+            TaskSignal::Progress { note }
+        }
+        SignalKind::Blocked => {
+            let reason = note
+                .filter(|s| !s.trim().is_empty())
+                .context("octryx signal blocked exige --note")?;
+            TaskSignal::Blocked { reason }
+        }
+    };
+    let params = TaskSignalParams { token, signal };
+    let data_dir = resolve_data_dir(data_dir)?;
+    let result = tokio::time::timeout(HOOK_DEADLINE, async {
+        let mut client = ControlClient::connect(&data_dir).await?;
+        client
+            .call(METHOD_TASK_SIGNAL, serde_json::to_value(&params)?)
+            .await
+    })
+    .await
+    .context("octryx signal: o daemon não respondeu a tempo")??;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    let reported: TaskSignalResult = serde_json::from_value(result)?;
+    println!(
+        "task {} sinalizada → {} (rodada {})",
+        reported.task_id,
+        task_status_name(reported.status),
+        reported.round
+    );
+    Ok(())
+}
+
+fn role_name(role: SessionRole) -> &'static str {
+    match role {
+        SessionRole::Lead => "lead",
+        SessionRole::Worker => "worker",
+        SessionRole::Reviewer => "reviewer",
+    }
+}
+
+fn format_run_line(info: &RunInfo) -> String {
+    format!(
+        "{}  {}  lead={}  {}",
+        info.run_id,
+        run_status_label(info.status),
+        info.lead_session_id,
+        info.workdir.display()
+    )
+}
+
+fn run_status_label(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Active => "ACTIVE",
+        RunStatus::Pausing => "PAUSING",
+        RunStatus::Paused => "PAUSED",
+        RunStatus::Resuming => "RESUMING",
+        RunStatus::Ending => "ENDING",
+        RunStatus::Ended => "ENDED",
+    }
+}
+
+async fn list_runs(client: &mut ControlClient) -> Result<Vec<RunInfo>> {
+    let res = client.call(METHOD_RUN_LIST, serde_json::json!({})).await?;
+    serde_json::from_value(res).context("resposta de run.list inválida")
+}
+
+fn format_session_line(info: &SessionInfo) -> String {
+    let pid = info
+        .pid
+        .map_or_else(|| "-".to_string(), |pid| pid.to_string());
+    let warning = info
+        .warning
+        .as_deref()
+        .map_or_else(String::new, |warning| format!("  warning={warning}"));
+    let sandbox = match info.sandbox.kind {
+        SessionSandboxKind::MacosSeatbelt => "macos-seatbelt",
+        SessionSandboxKind::None => "none",
+    };
+    format!(
+        "{}  {}  {}  {}  sandbox={sandbox}  pid={pid}  attached={}{}",
+        info.session_id,
+        info.profile,
+        role_name(info.role),
+        info.state,
+        info.attached_clients,
+        warning
+    )
+}
+
+fn print_session_details(info: &SessionInfo) {
+    let pid = info
+        .pid
+        .map_or_else(|| "-".to_string(), |pid| pid.to_string());
+    let task = info
+        .task_id
+        .as_ref()
+        .map_or_else(|| "-".to_string(), ToString::to_string);
+    let native = info.native_session_id.as_deref().unwrap_or("-");
+    let ended = info
+        .ended_at
+        .map_or_else(|| "-".to_string(), |ts| ts.to_rfc3339());
+    let reason = info.end_reason.as_deref().unwrap_or("-");
+    let warning = info.warning.as_deref().unwrap_or("-");
+    let sandbox_kind = match info.sandbox.kind {
+        SessionSandboxKind::MacosSeatbelt => "macos-seatbelt",
+        SessionSandboxKind::None => "none",
+    };
+    let sandbox_reason = info.sandbox.reason.as_deref().unwrap_or("-");
+    println!(
+        "id: {}\nprofile: {}\nadapter: {}\nrole: {}\nstate: {}\nsandbox: {sandbox_kind}\nsandbox_reason: {sandbox_reason}\npid: {pid}\nworkdir: {}\ntask: {task}\nnative: {native}\nstarted: {}\nended: {ended}\nend_reason: {reason}\nwarning: {warning}\nattached: {}",
+        info.session_id,
+        info.profile,
+        info.adapter,
+        role_name(info.role),
+        info.state,
+        info.workdir.display(),
+        info.started_at.to_rfc3339(),
+        info.attached_clients
+    );
+}
+
+async fn run_mcp(data_dir: Option<PathBuf>) -> Result<()> {
+    crate::mcp::run(data_dir).await
+}
+
+fn is_pre_exec_event(event: &str) -> bool {
+    matches!(event, "PreToolUse" | "PreInvocation" | "preToolUse")
+}
+
+fn hook_call_deadline(event: &str) -> Duration {
+    if is_pre_exec_event(event) {
+        Duration::from_secs(approval_timeout_from_cwd().saturating_add(15))
+    } else {
+        HOOK_DEADLINE
+    }
+}
+
+fn approval_timeout_from_cwd() -> u64 {
+    std::env::current_dir()
+        .ok()
+        .and_then(|cwd| std::fs::read_to_string(cwd.join("octryx.toml")).ok())
+        .and_then(|raw| OctryxConfig::from_toml_str(&raw).ok())
+        .map(|cfg| cfg.policy.approval_timeout_seconds)
+        .unwrap_or(120)
+}
+
+async fn decide_approval(
+    client: &mut ControlClient,
+    json: bool,
+    id: String,
+    approve: bool,
+    note: Option<String>,
+) -> Result<()> {
+    let params = ApprovalDecideParams {
+        approval_id: id.clone(),
+        approve,
+        note,
+    };
+    let res = client
+        .call(METHOD_APPROVAL_DECIDE, serde_json::to_value(&params)?)
+        .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else if approve {
+        println!("pedido {id} aprovado");
+    } else {
+        println!("pedido {id} negado");
+    }
+    Ok(())
+}
+
+fn format_approval_line(req: &ApprovalRequest) -> String {
+    let task = req
+        .task_id
+        .as_ref()
+        .map_or_else(|| "-".to_string(), ToString::to_string);
+    let rule = req.rule.as_deref().unwrap_or("-");
+    format!(
+        "{}  sess={}  {}  tool={}  task={task}  regra={rule}  expira={}  {}",
+        req.approval_id,
+        req.session_id,
+        role_name(req.role),
+        req.tool,
+        req.expires_at.to_rfc3339(),
+        req.summary
+    )
+}
+
+fn emit_hook_output(output: &HookOutput) {
+    if !output.stdout.is_empty() {
+        print!("{}", output.stdout);
+        let _ = io::stdout().flush();
+    }
+    if !output.stderr.is_empty() {
+        eprint!("{}", output.stderr);
+        if !output.stderr.ends_with('\n') {
+            eprintln!();
+        }
+        let _ = io::stderr().flush();
+    }
+}
+
+fn hook_output_for(harness: &str, event: &str, reported: &HookReportResult) -> HookOutput {
+    adapter_for_harness(harness)
+        .map(|adapter| adapter.hook_output(event, reported.decision.as_ref()))
+        .unwrap_or_default()
+}
+
+async fn run_hook(
+    data_dir: Option<PathBuf>,
+    json: bool,
+    harness: String,
+    event: String,
+    rest: Vec<String>,
+) -> Result<()> {
+    match run_hook_inner(data_dir, json, harness, event, rest).await {
+        Ok(output) => {
+            emit_hook_output(&output);
+            if output.exit_code != 0 {
+                std::process::exit(output.exit_code);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("{err:#}");
+            Ok(())
+        }
+    }
+}
+
+async fn run_hook_inner(
+    data_dir: Option<PathBuf>,
+    json: bool,
+    harness: String,
+    event: String,
+    rest: Vec<String>,
+) -> Result<HookOutput> {
+    let payload = hook_payload(&harness, &event, &rest)?;
+    let token = std::env::var(SESSION_TOKEN_ENV).unwrap_or_default();
+    let params = HookReportParams {
+        token,
+        harness,
+        event,
+        payload,
+    };
+    let data_dir = resolve_data_dir(data_dir)?;
+    let deadline = hook_call_deadline(&params.event);
+    let result = tokio::time::timeout(deadline, async {
+        let mut client = ControlClient::connect(&data_dir).await?;
+        client
+            .call(METHOD_HOOK_REPORT, serde_json::to_value(&params)?)
+            .await
+    })
+    .await
+    .context("octryx hook: o daemon não respondeu a tempo")??;
+    if is_pre_exec_event(&params.event) {
+        let reported: HookReportResult = serde_json::from_value(result)?;
+        return Ok(hook_output_for(&params.harness, &params.event, &reported));
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(HookOutput::default());
+    }
+    let reported: HookReportResult = serde_json::from_value(result)?;
+    match reported.state_change {
+        Some(change) => println!(
+            "hook {} na sessão {} → {}",
+            params.event, reported.session_id, change.state
+        ),
+        None => println!(
+            "hook {} na sessão {} (sem mudança de estado)",
+            params.event, reported.session_id
+        ),
+    }
+    Ok(HookOutput::default())
+}
+
+fn hook_payload(harness: &str, event: &str, rest: &[String]) -> Result<Value> {
+    if harness == "codex" && event == "notify" {
+        let raw = rest
+            .last()
+            .context("octryx hook codex notify exige o JSON no último argumento")?;
+        serde_json::from_str(raw).with_context(|| "JSON inválido no argumento do notify")
+    } else {
+        let mut raw = String::new();
+        io::stdin()
+            .read_to_string(&mut raw)
+            .context("falha ao ler JSON do stdin")?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Ok(Value::Object(serde_json::Map::new()))
+        } else {
+            serde_json::from_str(trimmed).context("JSON inválido no stdin")
+        }
+    }
+}
+
+fn format_event_line(ev: &Event, color: bool) -> String {
+    let type_tag = if color {
+        let code = match ev.event_type.as_str() {
+            "created" | "assigned" | "started" => "36",    // cyan
+            "approved" | "checks.passed" => "32",          // green
+            "changes_requested" | "checks.failed" => "33", // yellow
+            "escalated" | "blocked" | "cancelled" => "31", // red
+            _ => "35",                                     // magenta
+        };
+        format!("\x1b[{code}m{}\x1b[0m", ev.event_type)
+    } else {
+        ev.event_type.clone()
+    };
+
+    let task = ev
+        .task_id
+        .as_ref()
+        .map_or_else(|| "-".to_string(), ToString::to_string);
+    format!(
+        "{} [{}] {} ({}) src={} task={} payload={}",
+        ev.ts.to_rfc3339(),
+        ev.id,
+        ev.subject,
+        type_tag,
+        ev.source,
+        task,
+        ev.payload
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn profile_args_go_to_the_launcher() {
+        let cli = Cli::try_parse_from(["octryx", "claude", "--version"]).unwrap();
+        match cli.command {
+            Commands::Launch(args) => assert_eq!(args, ["claude", "--version"]),
+            other => panic!("esperado Launch, obtido {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_is_a_subcommand() {
+        let cli = Cli::try_parse_from(["octryx", "mcp"]).unwrap();
+        match cli.command {
+            Commands::Mcp { rest } => assert!(rest.is_empty()),
+            other => panic!("esperado Mcp, obtido {other:?}"),
+        }
+    }
+
+    #[test]
+    fn signal_stop_and_task_show_are_subcommands() {
+        let cli = Cli::try_parse_from([
+            "octryx",
+            "signal",
+            "submitted",
+            "--commit",
+            "abc123",
+            "--note",
+            "pronto",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Signal { kind, commit, note } => {
+                assert_eq!(kind, SignalKind::Submitted);
+                assert_eq!(commit.as_deref(), Some("abc123"));
+                assert_eq!(note.as_deref(), Some("pronto"));
+            }
+            other => panic!("esperado Signal, obtido {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["octryx", "stop", "--all"]).unwrap();
+        match cli.command {
+            Commands::Stop { all } => assert!(all),
+            other => panic!("esperado Stop, obtido {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["octryx", "task", "show", "TASK-B2"]).unwrap();
+        match cli.command {
+            Commands::Task(TaskCmd {
+                action: TaskSubcommand::Show { id },
+            }) => assert_eq!(id, "TASK-B2"),
+            other => panic!("esperado task show, obtido {other:?}"),
+        }
+    }
+
+    #[test]
+    fn approvals_approve_and_deny_are_subcommands() {
+        let cli = Cli::try_parse_from(["octryx", "approvals"]).unwrap();
+        match cli.command {
+            Commands::Approvals => {}
+            other => panic!("esperado Approvals, obtido {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["octryx", "approve", "appr-1", "--note", "ok"]).unwrap();
+        match cli.command {
+            Commands::Approve { id, note } => {
+                assert_eq!(id, "appr-1");
+                assert_eq!(note.as_deref(), Some("ok"));
+            }
+            other => panic!("esperado Approve, obtido {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["octryx", "deny", "appr-2"]).unwrap();
+        match cli.command {
+            Commands::Deny { id, note } => {
+                assert_eq!(id, "appr-2");
+                assert!(note.is_none());
+            }
+            other => panic!("esperado Deny, obtido {other:?}"),
+        }
+    }
+
+    #[test]
+    fn task_show_formats_checks_and_verdict() {
+        use chrono::{TimeZone, Utc};
+        use octryx_core::{EventBuilder, EventId, Participant, Subject, TaskId};
+        use serde_json::json;
+
+        let ts = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+        let task_id = TaskId::new("TASK-B2").unwrap();
+        let state = TaskState {
+            task_id: task_id.clone(),
+            run_id: None,
+            status: TaskStatus::ChangesRequested,
+            round: 1,
+            rounds_total: 2,
+            assignee: Some(Participant::agent("worker-1").unwrap()),
+            revision: 4,
+            created_at: ts,
+            updated_at: ts,
+            last_diff_hash: None,
+            last_failure_sig: None,
+            contract: None,
+        };
+        let checks = EventBuilder::new(
+            Subject::parse("tasks.TASK-B2.checks.failed").unwrap(),
+            "checks.failed",
+        )
+        .task_id(task_id.clone())
+        .round(1)
+        .payload(json!({
+            "round": 1,
+            "commit": "abc123def",
+            "results": [{
+                "command": "cargo test",
+                "ok": false,
+                "exit_code": 1,
+                "duration_ms": 120,
+                "output_tail": "1 failed",
+                "timed_out": false
+            }],
+            "scope_violations": ["secret.txt"],
+            "sensitive_findings": ["src/lib.rs:3 [email]"],
+            "diff_hash": "deadbeef",
+            "failure_signature": "cargo-test-1"
+        }))
+        .build_with_source(Participant::Core, EventId::new(), ts);
+        let verdict = EventBuilder::new(
+            Subject::parse("tasks.TASK-B2.changes_requested").unwrap(),
+            "changes_requested",
+        )
+        .task_id(task_id)
+        .round(1)
+        .payload(json!({
+            "round": 1,
+            "verdict": {
+                "verdict": "changes_requested",
+                "summary": "Falta teste do parser",
+                "items": [{
+                    "file": "src/lib.rs",
+                    "issue": "parser nao cobre NDJSON",
+                    "severity": "high",
+                    "acceptance_ref": 1,
+                    "suggestion": "adicione fixture"
+                }]
+            },
+            "reviewer_profile": "claude",
+            "attempts": 1
+        }))
+        .build_with_source(Participant::Core, EventId::new(), ts);
+
+        let shown = format_task_show(&state, &[checks, verdict]);
+        assert!(shown.contains("task: TASK-B2"), "{shown}");
+        assert!(shown.contains("status: CHANGES_REQUESTED"), "{shown}");
+        assert!(shown.contains("rodada: 1 (total: 2)"), "{shown}");
+        assert!(shown.contains("último check (checks.failed)"), "{shown}");
+        assert!(shown.contains("commit: abc123def"), "{shown}");
+        assert!(shown.contains("escopo: secret.txt"), "{shown}");
+        assert!(shown.contains("sensível: src/lib.rs:3 [email]"), "{shown}");
+        assert!(shown.contains("[falhou] cargo test"), "{shown}");
+        assert!(shown.contains("1 failed"), "{shown}");
+        assert!(
+            shown.contains("último veredito (changes_requested)"),
+            "{shown}"
+        );
+        assert!(shown.contains("revisor: claude"), "{shown}");
+        assert!(shown.contains("Falta teste do parser"), "{shown}");
+        assert!(
+            shown.contains("src/lib.rs: parser nao cobre NDJSON"),
+            "{shown}"
+        );
+    }
+}

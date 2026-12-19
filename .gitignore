@@ -1,0 +1,12 @@
+target/
+.octryx/
+.DS_Store
+*.log
+.env
+.env.*
+spikes/**/out/
+scripts/real/.venv/
+scripts/real/__pycache__/
+
+# Rascunho interno, fora do repositório público
+docs/rascunhos/

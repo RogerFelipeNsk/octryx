@@ -1,0 +1,23 @@
+[package]
+name = "octryx-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Trilha B da EXEC-003. Dependências previstas já declaradas pelo lead para evitar
+# conflitos no Cargo.lock entre as trilhas paralelas.
+[dependencies]
+octryx-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

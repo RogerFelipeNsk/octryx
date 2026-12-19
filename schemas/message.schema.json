@@ -1,0 +1,88 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Message",
+  "description": "Payload de mensagens diretas e tópicos (§7).",
+  "type": "object",
+  "required": [
+    "body",
+    "kind",
+    "to"
+  ],
+  "properties": {
+    "body": {
+      "type": "string"
+    },
+    "expects_reply": {
+      "default": false,
+      "type": "boolean"
+    },
+    "kind": {
+      "$ref": "#/definitions/MessageKind"
+    },
+    "refs": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/MessageRefs"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "to": {
+      "$ref": "#/definitions/Participant"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "MessageKind": {
+      "description": "Tipo de mensagem trocada em `msgs.*` e `topics.*`.",
+      "type": "string",
+      "enum": [
+        "question",
+        "answer",
+        "info",
+        "progress",
+        "artifact"
+      ]
+    },
+    "MessageRefs": {
+      "description": "Referências opcionais associadas a uma mensagem.",
+      "type": "object",
+      "properties": {
+        "files": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "task_id": {
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Participant": {
+      "title": "Participant",
+      "description": "Participante do Octryx: 'core', 'human' ou identificador de agente.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "TaskId": {
+      "title": "TaskId",
+      "description": "Identificador único de uma task (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, sem ponto).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    }
+  }
+}

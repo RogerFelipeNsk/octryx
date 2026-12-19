@@ -1,0 +1,9 @@
+# Exemplo de roteiro para pty-probe com shell interativo simples
+wait_text "nome\?" 5000
+wait_idle 100 2000
+send "octryx"
+key Enter
+wait_text "ola octryx" 5000
+resize 100 30
+snapshot final
+expect_exit 5000

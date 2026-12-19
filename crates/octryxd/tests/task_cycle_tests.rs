@@ -1,0 +1,889 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use octryx_adapters::{Adapter, AdapterError, SessionSpec, SpawnPlan, StateDetector, VersionCheck};
+use octryx_core::api::{
+    AgentSpawnResult, ERR_FORBIDDEN, ERR_INVALID_TOKEN, InboxReadResult, METHOD_AGENT_SPAWN,
+    METHOD_AGENT_TASK_CREATE, METHOD_INBOX_READ, METHOD_SESSION_SPAWN, METHOD_TASK_SIGNAL,
+};
+use octryx_core::{
+    OscSequence, ScreenView, StartupDialog, StateChange, SubjectFilter, TaskId, TaskStatus,
+};
+use octryxd::error::RPC_ERR_INVALID_TRANSITION;
+use octryxd::{DaemonConfig, start_daemon, start_daemon_with_octryx_bin};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("falha ao rodar git");
+    assert!(
+        out.status.success(),
+        "git {:?} falhou em {}: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_git_repo(dir: &Path) {
+    git_in(dir, &["init", "--quiet", "-b", "main"]);
+    git_in(dir, &["config", "user.name", "Octryx Test"]);
+    git_in(dir, &["config", "user.email", "octryx@example.com"]);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
+    git_in(dir, &["add", "src/lib.rs"]);
+    git_in(dir, &["commit", "--quiet", "-m", "initial"]);
+}
+
+struct RpcClient {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+    next_id: u64,
+}
+
+impl RpcClient {
+    async fn connect(sock: &Path) -> Self {
+        let stream = UnixStream::connect(sock).await.unwrap();
+        let (r, w) = stream.into_split();
+        Self {
+            reader: BufReader::new(r),
+            writer: w,
+            next_id: 1,
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await.unwrap();
+        self.writer.flush().await.unwrap();
+
+        let mut resp_line = String::new();
+        self.reader.read_line(&mut resp_line).await.unwrap();
+        serde_json::from_str(&resp_line).unwrap()
+    }
+}
+
+async fn wait_for_file(path: &Path) -> String {
+    for _ in 0..150 {
+        if let Ok(text) = fs::read_to_string(path)
+            && !text.trim().is_empty()
+        {
+            return text.trim().to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("arquivo {} não foi gravado", path.display());
+}
+
+fn write_fake_octryx_signal_cli(path: &Path, call_log: Option<&Path>) {
+    let log_stmt = match call_log {
+        Some(p) => format!(
+            "with open({:?}, 'a') as lf:\n    lf.write(' '.join(sys.argv[1:]) + '\\n')\n",
+            p.display().to_string()
+        ),
+        None => String::new(),
+    };
+    fs::write(
+        path,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, socket, subprocess, sys
+{log_stmt}
+if len(sys.argv) < 3 or sys.argv[1] != "signal":
+    sys.exit(0)
+kind = sys.argv[2]
+token = os.environ.get("OCTRYX_SESSION_TOKEN", "")
+data_dir = os.environ.get("OCTRYX_DATA_DIR", "")
+if not token or not data_dir:
+    sys.exit(0)
+commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+sock_path = os.path.join(data_dir, "octryxd.sock")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+req = {{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "task.signal",
+    "params": {{
+        "token": token,
+        "signal": {{"kind": kind, "commit": commit}},
+    }},
+}}
+s.sendall((json.dumps(req) + "\n").encode())
+s.recv(4096)
+s.close()
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+struct NullDetector;
+impl StateDetector for NullDetector {
+    fn on_output(&mut self, _: &[u8]) -> Option<StateChange> {
+        None
+    }
+    fn on_osc(&mut self, _: &OscSequence) -> Option<StateChange> {
+        None
+    }
+    fn on_screen(&mut self, _: &dyn ScreenView) -> Option<StateChange> {
+        None
+    }
+    fn on_hook(&mut self, _: &octryx_adapters::HookEvent) -> Option<StateChange> {
+        None
+    }
+    fn on_silence(&mut self, _: Duration) -> Option<StateChange> {
+        None
+    }
+    fn on_exit(&mut self, _: Option<i32>) -> Option<StateChange> {
+        None
+    }
+    fn on_startup_screen(&mut self, _: &dyn ScreenView) -> Option<StartupDialog> {
+        None
+    }
+}
+
+struct StubApproveReviewerAdapter(PathBuf);
+
+impl Adapter for StubApproveReviewerAdapter {
+    fn id(&self) -> &str {
+        "stub-reviewer"
+    }
+    fn prepare(&self, _: &SessionSpec) -> Result<SpawnPlan, AdapterError> {
+        Err(AdapterError::Unsupported {
+            adapter: "stub".into(),
+            operation: "prepare".into(),
+        })
+    }
+    fn detector(&self, _: &SessionSpec) -> Box<dyn StateDetector> {
+        Box::new(NullDetector)
+    }
+    fn version_args(&self) -> &'static [&'static str] {
+        &["--version"]
+    }
+    fn check_version(&self, _: &str) -> VersionCheck {
+        VersionCheck::not_applicable()
+    }
+    fn oneshot_plan(&self, _: &SessionSpec, _: &str, _: &str) -> Result<SpawnPlan, AdapterError> {
+        Ok(SpawnPlan {
+            program: self.0.display().to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            files: Vec::new(),
+            git_exclude: Vec::new(),
+            warnings: Vec::new(),
+        })
+    }
+    fn parse_oneshot_output(&self, stdout: &str) -> Result<String, AdapterError> {
+        Ok(stdout.trim().to_string())
+    }
+}
+
+fn write_stub_approver_script(path: &Path) {
+    fs::write(
+        path,
+        "#!/bin/sh\necho '{\"verdict\":\"approved\",\"summary\":\"ok\",\"items\":[]}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn task_signal_enforces_owner_role_and_handles_progress_and_blocked() {
+    let data_dir = TempDir::new().unwrap();
+    let out_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = repo_tmp.path();
+    init_git_repo(repo);
+
+    let fake_script = repo.join("fake_agent.py");
+    fs::write(
+        &fake_script,
+        r#"#!/usr/bin/env python3
+import os, sys, time
+with open(os.environ["TOK_OUT"], "w") as f:
+    f.write(os.environ.get("OCTRYX_SESSION_TOKEN", ""))
+sys.stdout.write("$ \n")
+sys.stdout.flush()
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        repo.join("octryx.toml"),
+        format!(
+            "[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\"]\n",
+            fake_script.display()
+        ),
+    )
+    .unwrap();
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+
+    let lead_tok_file = data_dir.path().join("lead.tok");
+    let w_idle_tok_file = out_tmp.path().join("w_idle.tok");
+    let w_other_tok_file = out_tmp.path().join("w_other.tok");
+    let path_env = std::env::var("PATH").unwrap_or_default();
+
+    let spawn_lead = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile": "custom",
+                "role": "lead",
+                "workdir": repo,
+                "session_id": "lead-sig",
+                "env": { "PATH": path_env, "TOK_OUT": lead_tok_file.display().to_string() },
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .await;
+    assert!(spawn_lead.get("error").is_none());
+    let lead_tok = wait_for_file(&lead_tok_file).await;
+
+    // Cria task T-SIG-1 e spawna o worker dono dela via agent.spawn.
+    let create_resp = rpc
+        .call(
+            METHOD_AGENT_TASK_CREATE,
+            serde_json::json!({
+                "token": lead_tok,
+                "task": {
+                    "id": "T-SIG-1",
+                    "goal": "Testar task.signal",
+                    "acceptance": ["critério"],
+                    "allowed_paths": ["src/**"],
+                }
+            }),
+        )
+        .await;
+    assert!(create_resp.get("error").is_none());
+
+    let w1_tok_file = out_tmp.path().join("w1.tok");
+    let spawn_w1 = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile": "custom",
+                "role": "worker",
+                "workdir": repo,
+                "session_id": "w-not-owner",
+                "task_id": "T-SIG-1",
+                "env": { "PATH": path_env, "TOK_OUT": w_other_tok_file.display().to_string() },
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .await;
+    assert!(spawn_w1.get("error").is_none());
+    let w_not_owner_tok = wait_for_file(&w_other_tok_file).await;
+
+    // Worker sem task atribuída também não pode sinalizar.
+    let spawn_no_task = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile": "custom",
+                "role": "worker",
+                "workdir": repo,
+                "session_id": "w-no-task",
+                "env": { "PATH": path_env, "TOK_OUT": w_idle_tok_file.display().to_string() },
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .await;
+    assert!(spawn_no_task.get("error").is_none());
+    let w_no_task_tok = wait_for_file(&w_idle_tok_file).await;
+
+    // Atribui T-SIG-1 a um worker criado com agent.spawn (com TOK_OUT herdado? Vamos usar lead com TOK_OUT de w1).
+    let spawn_lead2 = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile": "custom",
+                "role": "lead",
+                "workdir": repo,
+                "session_id": "lead-sig-2",
+                "env": { "PATH": path_env, "TOK_OUT": w1_tok_file.display().to_string() },
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .await;
+    assert!(spawn_lead2.get("error").is_none());
+    let lead2_tok = wait_for_file(&w1_tok_file).await;
+    fs::write(&w1_tok_file, "").unwrap();
+
+    let agent_spawn = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({
+                "token": lead2_tok,
+                "profile": "custom",
+                "task_id": "T-SIG-1",
+            }),
+        )
+        .await;
+    assert!(agent_spawn.get("error").is_none(), "spawn: {agent_spawn:?}");
+    let owner_tok = wait_for_file(&w1_tok_file).await;
+
+    // 1. Token inválido -> ERR_INVALID_TOKEN.
+    let bad_tok = rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            serde_json::json!({
+                "token": "invalid-token",
+                "signal": { "kind": "progress", "note": "oi" },
+            }),
+        )
+        .await;
+    assert_eq!(bad_tok["error"]["code"], ERR_INVALID_TOKEN);
+
+    // 2. Lead não pode chamar task.signal -> ERR_FORBIDDEN.
+    let lead_forbidden = rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            serde_json::json!({
+                "token": lead2_tok,
+                "signal": { "kind": "progress", "note": "oi" },
+            }),
+        )
+        .await;
+    assert_eq!(lead_forbidden["error"]["code"], ERR_FORBIDDEN);
+
+    // 3. Worker sem task e worker que não é assignee -> ERR_FORBIDDEN.
+    let no_task_err = rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            serde_json::json!({
+                "token": w_no_task_tok,
+                "signal": { "kind": "progress", "note": "oi" },
+            }),
+        )
+        .await;
+    assert_eq!(no_task_err["error"]["code"], ERR_FORBIDDEN);
+
+    let not_owner_err = rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            serde_json::json!({
+                "token": w_not_owner_tok,
+                "signal": { "kind": "progress", "note": "oi" },
+            }),
+        )
+        .await;
+    assert_eq!(not_owner_err["error"]["code"], ERR_FORBIDDEN);
+
+    // 4. Dono envia progress -> continua IN_PROGRESS e publica agents.<id>.progress.
+    let prog_ok = rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            serde_json::json!({
+                "token": owner_tok,
+                "signal": { "kind": "progress", "note": "implementando" },
+            }),
+        )
+        .await;
+    assert!(prog_ok.get("error").is_none(), "progress: {prog_ok:?}");
+    assert_eq!(prog_ok["result"]["status"], "IN_PROGRESS");
+
+    // 5. Dono envia blocked -> BLOCKED.
+    let blocked_ok = rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            serde_json::json!({
+                "token": owner_tok,
+                "signal": { "kind": "blocked", "reason": "falta especificação" },
+            }),
+        )
+        .await;
+    assert!(blocked_ok.get("error").is_none(), "blocked: {blocked_ok:?}");
+    assert_eq!(blocked_ok["result"]["status"], "BLOCKED");
+
+    // 6. Submeter task já BLOCKED -> RPC_ERR_INVALID_TRANSITION.
+    let invalid_submit = rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            serde_json::json!({
+                "token": owner_tok,
+                "signal": { "kind": "submitted", "commit": "HEAD" },
+            }),
+        )
+        .await;
+    assert_eq!(invalid_submit["error"]["code"], RPC_ERR_INVALID_TRANSITION);
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fake_harness_commit_triggers_post_commit_hook_checks_feedback_and_reviewing() {
+    let data_dir = TempDir::new().unwrap();
+    let out_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = repo_tmp.path();
+    init_git_repo(repo);
+
+    let fake_octryx = data_dir.path().join("octryx-fake");
+    write_fake_octryx_signal_cli(&fake_octryx, None);
+
+    // Harness falso para o lead (só mantém vivo) e para o worker (emite prompt '>' para virar Idle,
+    // faz commit 1 com falha de check, depois ao receber notificação no PTY faz commit 2 válido).
+    let lead_script = repo.join("lead.py");
+    fs::write(
+        &lead_script,
+        r#"#!/usr/bin/env python3
+import os, sys, time
+with open(os.environ["LEAD_TOK_OUT"], "w") as f:
+    f.write(os.environ.get("OCTRYX_SESSION_TOKEN", ""))
+sys.stdout.write("$ ")
+sys.stdout.flush()
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lead_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let worker_script = repo.join("worker.py");
+    fs::write(
+        &worker_script,
+        r#"#!/usr/bin/env python3
+import os, subprocess, sys, time
+
+with open(os.environ["WORKER_TOK_OUT"], "w") as f:
+    f.write(os.environ.get("OCTRYX_SESSION_TOKEN", ""))
+
+# Fica Idle antes de commitar para que a entrega reativa injete no PTY na rodada 2.
+sys.stdout.write("$ ")
+sys.stdout.flush()
+
+# Commit 1: falha no check (não contém READY).
+with open("src/lib.rs", "w") as f:
+    f.write("pub fn v() -> i32 { 1 }\n")
+subprocess.check_call(["git", "add", "src/lib.rs"])
+subprocess.check_call(["git", "commit", "--quiet", "-m", "tentativa 1"])
+
+# Aguarda a notificação de ajustes injetada no PTY pelo mecanismo da Fase 3
+# (ignora o briefing inicial da task, entregue antes).
+while True:
+    line = sys.stdin.readline()
+    if not line or "[octryx]" in line:
+        break
+    # Volta ao prompt para o detector registrar Idle de novo.
+    sys.stdout.write("\n$ ")
+    sys.stdout.flush()
+with open(os.environ["WORKER_NOTIF_OUT"], "w") as f:
+    f.write(line)
+
+# Commit 2: corrige após ler .octryx/feedback.md e passa nos checks.
+with open("src/lib.rs", "w") as f:
+    f.write("// READY\npub fn v() -> i32 { 2 }\n")
+subprocess.check_call(["git", "add", "src/lib.rs"])
+subprocess.check_call(["git", "commit", "--quiet", "-m", "tentativa 2"])
+
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&worker_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        repo.join("octryx.toml"),
+        format!(
+            r#"[agents.lead_fake]
+command = "{}"
+adapter = "pty-generic"
+env_allow = ["PATH", "LEAD_TOK_OUT"]
+
+[agents.worker_fake]
+command = "{}"
+adapter = "pty-generic"
+env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_NOTIF_OUT"]
+"#,
+            lead_script.display(),
+            worker_script.display()
+        ),
+    )
+    .unwrap();
+
+    let daemon = start_daemon_with_octryx_bin(
+        DaemonConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            rebuild_projections: false,
+        },
+        fake_octryx,
+    )
+    .await
+    .unwrap();
+    let reviewer_script = data_dir.path().join("stub_reviewer.sh");
+    write_stub_approver_script(&reviewer_script);
+    daemon
+        .sessions()
+        .set_reviewer_adapter_override(Arc::new(StubApproveReviewerAdapter(reviewer_script)));
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+
+    let lead_tok_file = data_dir.path().join("lead.tok");
+    let worker_tok_file = out_tmp.path().join("worker.tok");
+    let worker_notif_file = out_tmp.path().join("worker.notif");
+    let path_env = std::env::var("PATH").unwrap_or_default();
+
+    let spawn_lead = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile": "lead_fake",
+                "role": "lead",
+                "workdir": repo,
+                "session_id": "lead-cyc",
+                "env": {
+                    "PATH": path_env,
+                    "LEAD_TOK_OUT": lead_tok_file.display().to_string(),
+                    "WORKER_TOK_OUT": worker_tok_file.display().to_string(),
+                    "WORKER_NOTIF_OUT": worker_notif_file.display().to_string(),
+                },
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .await;
+    assert!(spawn_lead.get("error").is_none());
+    let lead_tok = wait_for_file(&lead_tok_file).await;
+
+    let create_resp = rpc
+        .call(
+            METHOD_AGENT_TASK_CREATE,
+            serde_json::json!({
+                "token": lead_tok,
+                "task": {
+                    "id": "T-CYC-1",
+                    "goal": "Adicionar marcador READY",
+                    "acceptance": ["src/lib.rs contém READY"],
+                    "allowed_paths": ["src/**"],
+                    "checks": ["grep -q READY src/lib.rs"],
+                }
+            }),
+        )
+        .await;
+    assert!(create_resp.get("error").is_none());
+
+    let spawn_worker = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({
+                "token": lead_tok,
+                "profile": "worker_fake",
+                "task_id": "T-CYC-1",
+            }),
+        )
+        .await;
+    assert!(
+        spawn_worker.get("error").is_none(),
+        "agent.spawn falhou: {spawn_worker:?}"
+    );
+    let spawned: AgentSpawnResult = serde_json::from_value(spawn_worker["result"].clone()).unwrap();
+    let worker_tok = wait_for_file(&worker_tok_file).await;
+
+    // Aguarda a task passar pelos checks na rodada 2 (REVIEWING/APPROVED após rodada 1 falhar).
+    let task_id = TaskId::new("T-CYC-1").unwrap();
+    let mut reached_review_or_approved = false;
+    for _ in 0..200 {
+        if let Some(st) = daemon.bus().get_task_state(&task_id).await.unwrap()
+            && matches!(st.status, TaskStatus::Reviewing | TaskStatus::Approved)
+        {
+            reached_review_or_approved = true;
+            assert_eq!(st.round, 2);
+            assert!(st.last_diff_hash.is_some());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        reached_review_or_approved,
+        "task não chegou em REVIEWING/APPROVED: {:?} notif={:?}",
+        daemon
+            .bus()
+            .get_task_state(&task_id)
+            .await
+            .unwrap()
+            .map(|s| (s.status, s.round)),
+        fs::read_to_string(&worker_notif_file).ok()
+    );
+
+    // Verifica arquivos .octryx/task.json e .octryx/feedback.md no worktree.
+    assert!(spawned.worktree.join(".octryx/task.json").is_file());
+    let feedback_md = fs::read_to_string(spawned.worktree.join(".octryx/feedback.md")).unwrap();
+    assert!(feedback_md.contains("rodada 1"));
+    assert!(feedback_md.contains("grep -q READY src/lib.rs"));
+
+    // Verifica notificação injetada no PTY e mensagem no inbox do worker.
+    let injected = wait_for_file(&worker_notif_file).await;
+    assert!(
+        injected.contains("[octryx]"),
+        "esperava notificação injetada no PTY: {injected:?}"
+    );
+
+    let inbox: InboxReadResult = serde_json::from_value(
+        rpc.call(
+            METHOD_INBOX_READ,
+            serde_json::json!({ "token": worker_tok }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        inbox
+            .items
+            .iter()
+            .any(|m| m.from == "core" && m.body == "rodada 2: veja .octryx/feedback.md"),
+        "mensagem de feedback ausente no inbox: {inbox:?}"
+    );
+
+    // Verifica sequência de eventos da task.
+    let events = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-CYC-1.>").unwrap(),
+            Some(1),
+            50,
+        )
+        .await
+        .unwrap();
+    let types: Vec<&str> = events.iter().map(|e| e.event.event_type.as_str()).collect();
+    assert!(
+        types.starts_with(&[
+            "created",
+            "assigned",
+            "started",
+            "submitted",
+            "checking",
+            "checks.failed",
+            "resumed",
+            "submitted",
+            "checking",
+            "checks.passed",
+        ]),
+        "sequência inesperada: {types:?}"
+    );
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_commit_hook_chains_existing_hook_and_ignores_commits_without_token() {
+    let data_dir = TempDir::new().unwrap();
+    let out_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = repo_tmp.path();
+    init_git_repo(repo);
+
+    // Cria um hook post-commit pré-existente que termina com `exit 0`.
+    let user_hook_log = out_tmp.path().join("user_hook.log");
+    let octryx_hook_log = out_tmp.path().join("octryx_hook.log");
+    let hooks_dir = repo.join(".git/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    fs::write(
+        hooks_dir.join("post-commit"),
+        format!(
+            "#!/bin/sh\necho user_hook_ran >> '{}'\nexit 0\n",
+            user_hook_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(
+        hooks_dir.join("post-commit"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let fake_octryx = data_dir.path().join("octryx-fake");
+    write_fake_octryx_signal_cli(&fake_octryx, Some(&octryx_hook_log));
+
+    let agent_script = repo.join("agent.py");
+    fs::write(
+        &agent_script,
+        r#"#!/usr/bin/env python3
+import os, sys, time
+with open(os.environ["TOK_OUT"], "w") as f:
+    f.write(os.environ.get("OCTRYX_SESSION_TOKEN", ""))
+sys.stdout.write("$ ")
+sys.stdout.flush()
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agent_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        repo.join("octryx.toml"),
+        format!(
+            "[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\"]\n",
+            agent_script.display()
+        ),
+    )
+    .unwrap();
+
+    let daemon = start_daemon_with_octryx_bin(
+        DaemonConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            rebuild_projections: false,
+        },
+        fake_octryx,
+    )
+    .await
+    .unwrap();
+    let reviewer_script = data_dir.path().join("stub_reviewer.sh");
+    write_stub_approver_script(&reviewer_script);
+    daemon
+        .sessions()
+        .set_reviewer_adapter_override(Arc::new(StubApproveReviewerAdapter(reviewer_script)));
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+
+    let lead_tok_file = out_tmp.path().join("lead.tok");
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let spawn_lead = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile": "custom",
+                "role": "lead",
+                "workdir": repo,
+                "session_id": "lead-hook",
+                "env": { "PATH": path_env, "TOK_OUT": lead_tok_file.display().to_string() },
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .await;
+    assert!(spawn_lead.get("error").is_none());
+    let lead_tok = wait_for_file(&lead_tok_file).await;
+
+    rpc.call(
+        METHOD_AGENT_TASK_CREATE,
+        serde_json::json!({
+            "token": lead_tok,
+            "task": {
+                "id": "T-HOOK-1",
+                "goal": "Testar encadeamento do hook",
+                "acceptance": ["ok"],
+                "allowed_paths": ["src/**"],
+            }
+        }),
+    )
+    .await;
+
+    fs::write(&lead_tok_file, "").unwrap();
+    let spawn_worker = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({
+                "token": lead_tok,
+                "profile": "custom",
+                "task_id": "T-HOOK-1",
+            }),
+        )
+        .await;
+    assert!(spawn_worker.get("error").is_none());
+    let spawned: AgentSpawnResult = serde_json::from_value(spawn_worker["result"].clone()).unwrap();
+    let worker_tok = wait_for_file(&lead_tok_file).await;
+
+    // 1. Commit sem OCTRYX_SESSION_TOKEN no repositório principal:
+    // o hook pré-existente roda, e o bloco do Octryx NÃO faz nada.
+    fs::write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 10 }\n").unwrap();
+    git_in(repo, &["add", "src/lib.rs"]);
+    let out = tokio::process::Command::new("git")
+        .args(["commit", "--quiet", "-m", "commit humano sem token"])
+        .current_dir(repo)
+        .env_remove("OCTRYX_SESSION_TOKEN")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success());
+
+    let user_log_after_human = fs::read_to_string(&user_hook_log).unwrap();
+    assert_eq!(user_log_after_human.lines().count(), 1);
+    assert!(
+        !octryx_hook_log.exists(),
+        "octryx signal não deveria ser chamado sem OCTRYX_SESSION_TOKEN"
+    );
+
+    // 2. Commit no worktree COM OCTRYX_SESSION_TOKEN:
+    // o hook pré-existente continua rodando (encadeado) e `octryx signal submitted` dispara.
+    fs::write(
+        spawned.worktree.join("src/lib.rs"),
+        "pub fn v() -> i32 { 20 }\n",
+    )
+    .unwrap();
+    git_in(&spawned.worktree, &["add", "src/lib.rs"]);
+    let out_worker = tokio::process::Command::new("git")
+        .args(["commit", "--quiet", "-m", "commit worker com token"])
+        .current_dir(&spawned.worktree)
+        .env("OCTRYX_SESSION_TOKEN", &worker_tok)
+        .env("OCTRYX_DATA_DIR", data_dir.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .await
+        .unwrap();
+    assert!(out_worker.status.success());
+
+    let user_log_after_worker = fs::read_to_string(&user_hook_log).unwrap();
+    assert_eq!(user_log_after_worker.lines().count(), 2);
+    let octryx_log = fs::read_to_string(&octryx_hook_log).unwrap();
+    assert!(octryx_log.contains("signal submitted"));
+
+    let task_id = TaskId::new("T-HOOK-1").unwrap();
+    let mut reached_reviewing = false;
+    for _ in 0..100 {
+        if let Some(st) = daemon.bus().get_task_state(&task_id).await.unwrap()
+            && matches!(st.status, TaskStatus::Reviewing | TaskStatus::Approved)
+        {
+            reached_reviewing = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        reached_reviewing,
+        "hook deveria ter levado a task até REVIEWING"
+    );
+
+    daemon.shutdown().await.unwrap();
+}

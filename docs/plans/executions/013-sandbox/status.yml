@@ -1,0 +1,21 @@
+# EXEC-013 — Estado da execução (mantido pelo lead)
+execution:
+  id: EXEC-013
+  title: "Sandbox de SO nos workers"
+  integration_branch: exec/013-sandbox
+  previous: EXEC-012
+  status: DONE
+  finished_at: "2026-12-18"
+  created_at: "2026-12-18T00:00:00-03:00"
+  participants:
+    lead: {harness: claude-code}
+    worker-a: {harness: codex, model: gpt-6-luna, worktree: "~/Projects/RogerFelipe/octryx-wt-013", branch: exec/013-a}
+tasks:
+  - {id: TASK-C1, title: "Gerador de perfil e config", status: DONE, round: 2, commit: 365452b}
+  - {id: TASK-C2, title: "Workers no sandbox", status: DONE, round: 3, commit: 5a476ab}
+  - {id: TASK-C3, title: "Revisor e checks no sandbox", status: DONE, round: 3, commit: cc12d75}
+lead_tasks:
+  - {id: L1, title: "Quatro harnesses reais no sandbox", status: DONE, commits: [04ab603, 0d18349, fd2fcb2]}
+  - {id: L2, title: "Ciclo completo até APPROVED", status: DONE, commits: [2628450]}
+  - {id: L3, title: "Relatório, roadmap, merge", status: DONE, report: docs/reports/exec-013-sandbox.md}
+blockers: []

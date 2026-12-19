@@ -1,0 +1,83 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Verdict",
+  "description": "Saída estruturada do revisor (§7).",
+  "type": "object",
+  "required": [
+    "summary",
+    "verdict"
+  ],
+  "properties": {
+    "items": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/VerdictItem"
+      }
+    },
+    "summary": {
+      "type": "string"
+    },
+    "verdict": {
+      "$ref": "#/definitions/VerdictKind"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Severity": {
+      "description": "Severidade de um apontamento de revisão.",
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ]
+    },
+    "VerdictItem": {
+      "description": "Item individual de um [`Verdict`], ancorado em um critério de aceite.",
+      "type": "object",
+      "required": [
+        "acceptance_ref",
+        "issue",
+        "severity"
+      ],
+      "properties": {
+        "acceptance_ref": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "issue": {
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/definitions/Severity"
+        },
+        "suggestion": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "VerdictKind": {
+      "description": "Resultado geral da revisão de uma entrega.",
+      "type": "string",
+      "enum": [
+        "approved",
+        "changes_requested"
+      ]
+    }
+  }
+}

@@ -1,0 +1,879 @@
+//! Geração de perfis Seatbelt para workers, revisores e checks (EXEC-013, R1/R2).
+
+use std::path::{Path, PathBuf};
+
+/// Processo que receberá o perfil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxKind {
+    Worker,
+    Reviewer,
+    Checks,
+}
+
+/// Forma de conceder acesso de escrita a um caminho de estado do adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxPath {
+    /// Diretório e descendentes.
+    Subpath(PathBuf),
+    /// Um único caminho literal.
+    Literal(PathBuf),
+    /// Expressão regular SBPL completa, incluindo âncoras quando necessárias.
+    Regex(String),
+}
+
+/// Caminhos do repositório Git que o worker pode atualizar na própria branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitWriteSet {
+    /// Diretório Git comum (`.git` do repositório principal).
+    pub common_dir: PathBuf,
+    /// Diretório privado desta worktree em `common_dir/worktrees`.
+    pub worktree_name: String,
+    /// Branch atual, sem `refs/heads/`.
+    pub branch: String,
+    /// `true` somente quando o repositório não é uma linked worktree gerenciada.
+    pub unmanaged: bool,
+    /// Diretório `refs/heads` quando precisa ser criado para esta branch.
+    pub refs_parent_to_create: Option<PathBuf>,
+}
+
+/// Entradas para gerar um perfil SBPL. A função não consulta o ambiente nem escreve arquivos.
+#[derive(Debug, Clone)]
+pub struct SandboxSpec {
+    pub kind: SandboxKind,
+    pub workdir: PathBuf,
+    pub git: Option<GitWriteSet>,
+    pub home: PathBuf,
+    pub tmp_dirs: Vec<PathBuf>,
+    pub state_dirs: Vec<SandboxPath>,
+    pub extra_writable: Vec<PathBuf>,
+    pub deny_read: Vec<PathBuf>,
+    pub data_dir: PathBuf,
+}
+
+/// Gera o perfil Seatbelt; caminhos ausentes são resolvidos pelo ancestral existente mais próximo.
+pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
+    let mut out = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
+    let mut writable = Vec::new();
+    writable.push((PathBuf::from("/dev"), false));
+    writable.push((PathBuf::from("/private/tmp"), false));
+    writable.push((PathBuf::from("/private/var/folders"), false));
+    writable.extend(spec.tmp_dirs.iter().cloned().map(|path| (path, false)));
+
+    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Checks) {
+        writable.push((spec.workdir.clone(), false));
+    }
+    if let Some(git) = &spec.git {
+        if git.unmanaged {
+            tracing::warn!(path = %git.common_dir.display(), "worktree Git não gerenciada: liberando o diretório Git inteiro");
+        }
+        writable.extend(git_write_paths(spec, git)?);
+    }
+    for cache in [
+        ".cache",
+        "Library/Caches",
+        ".npm",
+        ".cargo/registry",
+        ".cargo/git",
+    ] {
+        writable.push((spec.home.join(cache), false));
+    }
+    writable.extend(
+        spec.extra_writable
+            .iter()
+            .cloned()
+            .map(|path| (path, false)),
+    );
+
+    for (path, literal) in writable {
+        push_allow(&mut out, &path, literal)?;
+    }
+    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Reviewer) {
+        for path in &spec.state_dirs {
+            match path {
+                SandboxPath::Subpath(path) => push_allow(&mut out, path, false)?,
+                SandboxPath::Literal(path) => push_allow(&mut out, path, true)?,
+                SandboxPath::Regex(pattern) => push_regex_allow(&mut out, pattern),
+            }
+        }
+    }
+
+    // Revoke mutable harness behavior even when it is under an adapter state directory.
+    for path in [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude/CLAUDE.md",
+        ".claude/hooks",
+        ".claude/commands",
+        ".claude/agents",
+        ".kiro/settings",
+        ".kiro/agents",
+        ".kiro/hooks",
+        ".kiro/steering",
+        ".kiro/powers",
+        ".codex/hooks.json",
+        ".codex/AGENTS.md",
+        ".gemini/settings.json",
+        ".gemini/GEMINI.md",
+        ".zshrc",
+        ".zprofile",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".local/bin",
+    ] {
+        push_deny(&mut out, &spec.home.join(path))?;
+    }
+    push_deny(&mut out, &spec.data_dir)?;
+    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Checks) {
+        push_allow_within_data_dir(&mut out, &spec.data_dir, &spec.workdir, false)?;
+        if let Some(git) = &spec.git {
+            for (path, literal) in git_write_paths(spec, git)? {
+                push_allow_within_data_dir(&mut out, &spec.data_dir, &path, literal)?;
+            }
+        }
+    }
+    // O gitdir comum pode cair sob uma raiz gravável genérica (repositório em `/tmp`, por
+    // exemplo). Nega-o inteiro e reabre só o conjunto da própria branch: sem isso o worker
+    // gravaria `refs/heads/main`, `config` ou `hooks/` de um repositório guardado ali.
+    if let Some(git) = &spec.git
+        && !git.unmanaged
+        && matches!(spec.kind, SandboxKind::Worker)
+    {
+        let common_dir = if git.common_dir.is_absolute() {
+            git.common_dir.clone()
+        } else {
+            spec.workdir.join(&git.common_dir)
+        };
+        push_deny(&mut out, &common_dir)?;
+        for (path, literal) in git_write_paths(spec, git)? {
+            push_allow(&mut out, &path, literal)?;
+        }
+    }
+    for path in &spec.deny_read {
+        push_read_deny(&mut out, path)?;
+    }
+    Ok(out)
+}
+
+fn git_write_paths(
+    spec: &SandboxSpec,
+    git: &GitWriteSet,
+) -> Result<Vec<(PathBuf, bool)>, std::io::Error> {
+    if git.unmanaged {
+        return Ok(vec![(git.common_dir.clone(), false)]);
+    }
+    validate_git_write_set(git)?;
+    let common_dir = if git.common_dir.is_absolute() {
+        git.common_dir.clone()
+    } else {
+        spec.workdir.join(&git.common_dir)
+    };
+    let mut paths = vec![
+        (common_dir.join("objects"), false),
+        (common_dir.join("worktrees").join(&git.worktree_name), false),
+    ];
+    // Git 2.44 opens this lock during a commit's ref transaction, even with automatic
+    // maintenance disabled. Keep `packed-refs` itself denied: a worker can leave this
+    // lock orphaned and stall later ref operations until it is removed, but cannot move refs.
+    paths.push((common_dir.join("packed-refs.lock"), true));
+    // Com as refs compactadas (`git gc`/`pack-refs` no repositório do humano), as pastas da
+    // branch (`refs/heads/octryx/`, `logs/refs/heads/octryx/`) podem não existir. Libera só a
+    // criação de cada pasta-pai (literal): os outros arquivos dentro delas continuam negados.
+    let components: Vec<&str> = git.branch.split('/').collect();
+    for depth in 1..components.len() {
+        let parent = components[..depth].join("/");
+        paths.push((common_dir.join("refs/heads").join(&parent), true));
+        paths.push((common_dir.join("logs/refs/heads").join(&parent), true));
+    }
+    if let Some(parent) = &git.refs_parent_to_create {
+        paths.push((
+            if parent.is_absolute() {
+                parent.clone()
+            } else {
+                common_dir.join(parent)
+            },
+            false,
+        ));
+    }
+    paths.extend([
+        (common_dir.join("refs/heads").join(&git.branch), true),
+        (
+            common_dir
+                .join("refs/heads")
+                .join(format!("{}.lock", git.branch)),
+            true,
+        ),
+        (common_dir.join("logs/refs/heads").join(&git.branch), true),
+    ]);
+    Ok(paths)
+}
+
+fn push_allow_within_data_dir(
+    out: &mut String,
+    data_dir: &Path,
+    path: &Path,
+    literal: bool,
+) -> Result<(), std::io::Error> {
+    let data_dir = canonical_or_nearest(data_dir)?;
+    let path = canonical_or_nearest(path)?;
+    if path != data_dir && path.starts_with(&data_dir) {
+        push_allow(out, &path, literal)?;
+    }
+    Ok(())
+}
+
+fn validate_git_write_set(git: &GitWriteSet) -> Result<(), std::io::Error> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "GitWriteSet contém branch ou worktree_name inválido",
+        )
+    };
+    if git.branch.split('/').any(|part| {
+        part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.starts_with('.')
+            || part.ends_with('.')
+            || part.ends_with(".lock")
+            || part.contains([' ', '~', '^', ':', '?', '*', '[', '\\'])
+    }) || git.worktree_name.is_empty()
+        || git.worktree_name == "."
+        || git.worktree_name == ".."
+        || git.worktree_name.contains(['/', '\\'])
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Caminhos padrão que o sandbox impede de ler, relativos ao `HOME` fornecido.
+#[must_use]
+pub fn default_deny_read(home: &Path) -> Vec<PathBuf> {
+    [".ssh", ".aws", ".gnupg", ".netrc"]
+        .into_iter()
+        .map(|path| home.join(path))
+        .collect()
+}
+
+fn push_allow(out: &mut String, path: &Path, literal: bool) -> Result<(), std::io::Error> {
+    let path = canonical_or_nearest(path)?;
+    let filter = if literal { "literal" } else { "subpath" };
+    out.push_str(&format!(
+        "(allow file-write* ({filter} \"{}\"))\n",
+        sbpl_escape(&path.to_string_lossy())
+    ));
+    Ok(())
+}
+
+fn push_deny(out: &mut String, path: &Path) -> Result<(), std::io::Error> {
+    let path = canonical_or_nearest(path)?;
+    out.push_str(&format!(
+        "(deny file-write* (subpath \"{}\"))\n",
+        sbpl_escape(&path.to_string_lossy())
+    ));
+    Ok(())
+}
+
+fn push_read_deny(out: &mut String, path: &Path) -> Result<(), std::io::Error> {
+    let path = canonical_or_nearest(path)?;
+    out.push_str(&format!(
+        "(deny file-read* (subpath \"{}\"))\n",
+        sbpl_escape(&path.to_string_lossy())
+    ));
+    Ok(())
+}
+
+/// `#"..."` é literal bruto no SBPL: as barras invertidas vão como estão (duplicá-las casaria
+/// uma barra literal). Aspas não cabem num literal bruto, então o padrão com `"` é descartado.
+fn push_regex_allow(out: &mut String, pattern: &str) {
+    if pattern.contains('"') {
+        tracing::warn!(pattern, "regex de sandbox com aspas descartada");
+        return;
+    }
+    out.push_str(&format!("(allow file-write* (regex #\"{pattern}\"))\n"));
+}
+
+fn regex_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if "\\.^$|()[]{}*+?".contains(ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Regra SBPL para `~/.claude.json` e arquivos temporários irmãos, sem liberar o restante do HOME.
+pub fn claude_json_state_regex(home: &Path) -> Result<String, std::io::Error> {
+    let home = canonical_or_nearest(home)?;
+    Ok(format!(
+        "^{}/\\.claude\\.json(\\.[^/]*)?$",
+        regex_escape(&home.to_string_lossy())
+    ))
+}
+
+fn canonical_or_nearest(path: &Path) -> Result<PathBuf, std::io::Error> {
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
+    }
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("nenhum ancestral existente para {}", path.display()),
+            ));
+        };
+        suffix.push(name.to_os_string());
+        ancestor = ancestor.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "caminho sem ancestral existente",
+            )
+        })?;
+    }
+    let mut result = ancestor.canonicalize()?;
+    for component in suffix.into_iter().rev() {
+        result.push(component);
+    }
+    Ok(result)
+}
+
+fn sbpl_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn spec(root: &Path) -> SandboxSpec {
+        SandboxSpec {
+            kind: SandboxKind::Worker,
+            workdir: root.join("work"),
+            git: None,
+            home: root.join("home"),
+            tmp_dirs: vec![root.join("tmp")],
+            state_dirs: vec![SandboxPath::Subpath(root.join("home/.claude"))],
+            extra_writable: Vec::new(),
+            deny_read: default_deny_read(&root.join("home")),
+            data_dir: root.join("data"),
+        }
+    }
+
+    #[test]
+    fn profile_sections_are_ordered_and_data_dir_is_denied_after_allows() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path().join("data");
+        let workdir = data_dir.join("worktrees/a");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut input = spec(temp.path());
+        input.data_dir = data_dir.clone();
+        input.workdir = workdir.clone();
+        let profile = generate_profile(&input).unwrap();
+        let global_deny = profile.find("(deny file-write*)").unwrap();
+        let work_allow = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            canonical_or_nearest(&workdir).unwrap().display()
+        );
+        let work_allow_rule = work_allow;
+        let behavior_deny = profile.find(".claude/settings.json").unwrap();
+        let data_deny = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            canonical_or_nearest(&data_dir).unwrap().display()
+        );
+        let data_deny = profile.find(&data_deny).unwrap();
+        let work_allow = data_deny + profile[data_deny..].find(&work_allow_rule).unwrap();
+        let read_deny = profile.find("(deny file-read*").unwrap();
+        assert!(global_deny < behavior_deny && behavior_deny < data_deny);
+        assert!(data_deny < work_allow && work_allow < read_deny);
+    }
+
+    #[test]
+    fn profile_escapes_quotes_and_backslashes() {
+        let temp = TempDir::new().unwrap();
+        let mut input = spec(temp.path());
+        input.extra_writable.push(temp.path().join("a\"b\\c"));
+        let profile = generate_profile(&input).unwrap();
+        assert!(profile.contains("a\\\"b\\\\c"), "{profile}");
+    }
+
+    #[test]
+    fn kiro_profile_denies_behavior_paths_but_allows_session_state() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".kiro/sessions")).unwrap();
+        let mut input = spec(temp.path());
+        input.home = home.clone();
+        input
+            .state_dirs
+            .push(SandboxPath::Subpath(home.join(".kiro")));
+        let profile = generate_profile(&input).unwrap();
+        for denied in [home.join(".kiro/settings"), home.join(".kiro/agents")] {
+            assert!(
+                profile.contains(&format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    canonical_or_nearest(&denied).unwrap().display()
+                )),
+                "{}",
+                denied.display()
+            );
+        }
+        assert!(profile.contains(&format!(
+            "(allow file-write* (subpath \"{}\"))",
+            canonical_or_nearest(&home.join(".kiro")).unwrap().display()
+        )));
+        assert!(!profile.contains(&format!(
+            "(deny file-write* (subpath \"{}\"))",
+            canonical_or_nearest(&home.join(".kiro/sessions")).unwrap().display()
+        )));
+    }
+
+    #[test]
+    fn profile_canonicalizes_existing_and_missing_paths() {
+        let temp = TempDir::new().unwrap();
+        let existing = temp.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        let missing = existing.join("not-created/child");
+        let mut input = spec(temp.path());
+        input
+            .extra_writable
+            .extend([existing.clone(), missing.clone()]);
+        let profile = generate_profile(&input).unwrap();
+        assert!(profile.contains(&existing.canonicalize().unwrap().display().to_string()));
+        assert!(profile.contains(&format!(
+            "{}/not-created/child",
+            existing.canonicalize().unwrap().display()
+        )));
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            canonical_or_nearest(Path::new("/tmp")).unwrap().as_path(),
+            Path::new("/private/tmp")
+        );
+    }
+
+    #[test]
+    fn git_write_set_rejects_path_traversal() {
+        let temp = TempDir::new().unwrap();
+        let mut input = spec(temp.path());
+        input.git = Some(GitWriteSet {
+            common_dir: temp.path().join(".git"),
+            worktree_name: "worktree".into(),
+            branch: "../../main".into(),
+            unmanaged: false,
+            refs_parent_to_create: None,
+        });
+        assert_eq!(
+            generate_profile(&input).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn reviewer_omits_workdir_and_checks_omit_state_dirs() {
+        let temp = TempDir::new().unwrap();
+        let mut input = spec(temp.path());
+        input.kind = SandboxKind::Reviewer;
+        let reviewer = generate_profile(&input).unwrap();
+        let workdir_rule = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            canonical_or_nearest(&input.workdir).unwrap().display()
+        );
+        assert!(!reviewer.contains(&workdir_rule));
+        input.kind = SandboxKind::Checks;
+        let checks = generate_profile(&input).unwrap();
+        let SandboxPath::Subpath(state_dir) = &input.state_dirs[0] else {
+            panic!("spec de teste deve usar state subpath");
+        };
+        let state_rule = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            canonical_or_nearest(state_dir).unwrap().display()
+        );
+        assert!(!checks.contains(&state_rule));
+    }
+
+    #[test]
+    fn deny_read_defaults_to_sensitive_home_paths() {
+        let home = Path::new("/tmp/example-home");
+        assert_eq!(
+            default_deny_read(home),
+            [
+                "/tmp/example-home/.ssh",
+                "/tmp/example-home/.aws",
+                "/tmp/example-home/.gnupg",
+                "/tmp/example-home/.netrc"
+            ]
+            .map(PathBuf::from)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_allows_only_designated_temp_paths_and_denies_reads() {
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-seatbelt-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path();
+        let home = root.join("home");
+        let work = root.join("work");
+        let other_repo = root.join("other-repo");
+        let state = home.join(".claude");
+        let data = root.join("data");
+        let denied_read = home.join(".ssh");
+        for path in [
+            &home,
+            &work,
+            &other_repo,
+            &state,
+            &data,
+            &denied_read,
+            &root.join("tmp"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(home.join("outside.txt"), "private").unwrap();
+        std::fs::write(state.join("state.txt"), "state").unwrap();
+        std::fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+        std::fs::write(denied_read.join("key"), "secret").unwrap();
+        let mut input = spec(root);
+        input.workdir = work.clone();
+        input.home = home.clone();
+        input.state_dirs = vec![SandboxPath::Subpath(state.clone())];
+        input.data_dir = data.clone();
+        input.tmp_dirs = vec![root.join("tmp")];
+        input.deny_read = vec![denied_read.clone()];
+        let profile = generate_profile(&input).unwrap();
+        let profile_path = root.join("profile.sb");
+        std::fs::write(&profile_path, profile).unwrap();
+        let script = format!(
+            "set -e; echo ok > '{}'; echo ok > '{}'; echo ok > '{}'; \
+             for p in '{}' '{}' '{}' '{}'; do if echo no > \"$p\" 2>/dev/null; then exit 41; fi; done; \
+             if cat '{}' >/dev/null 2>&1; then exit 42; fi",
+            work.join("allowed").display(),
+            state.join("allowed").display(),
+            root.join("tmp/allowed").display(),
+            home.join(".claude/settings.json").display(),
+            home.join("outside.txt").display(),
+            other_repo.join("escape").display(),
+            data.join("escape").display(),
+            denied_read.join("key").display()
+        );
+        let status = run_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec").args([
+                "-f",
+                profile_path.to_str().unwrap(),
+                "/bin/sh",
+                "-c",
+                &script,
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(status.success(), "sandbox-exec terminou com {status}");
+    }
+
+    #[test]
+    fn claude_json_regex_is_anchored_and_escapes_home_path() {
+        use crate::{Adapter, ClaudeAdapter};
+
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home[one]");
+        std::fs::create_dir_all(&home).unwrap();
+        let canonical_home = home.canonicalize().unwrap();
+        let pattern = claude_json_state_regex(&home).unwrap();
+        assert_eq!(
+            pattern,
+            format!(
+                "^{}/\\.claude\\.json(\\.[^/]*)?$",
+                regex_escape(&canonical_home.to_string_lossy())
+            )
+        );
+        assert!(pattern.starts_with('^') && pattern.ends_with('$'));
+
+        let mut input = spec(temp.path());
+        input.home = home.clone();
+        input.state_dirs = ClaudeAdapter::new().sandbox_state_dirs(&home);
+        let profile = generate_profile(&input).unwrap();
+        assert!(profile.contains(&format!("(allow file-write* (regex #\"{pattern}\"))")));
+        assert!(
+            !profile.contains("\\\\."),
+            "barra invertida duplicada no literal bruto"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_reallows_only_worker_worktree_inside_data_dir() {
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-datadir-seatbelt-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path();
+        let data_dir = root.join("data");
+        let workdir = data_dir.join("worktrees/a");
+        let other_worktree = data_dir.join("worktrees/b");
+        let home = root.join("home");
+        let tmp = root.join("tmp");
+        for path in [&workdir, &other_worktree, &home, &tmp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(data_dir.join("octryx.db"), "state").unwrap();
+        let mut input = spec(root);
+        input.data_dir = data_dir.clone();
+        input.workdir = workdir.clone();
+        input.home = home;
+        input.tmp_dirs = vec![tmp];
+        let profile_path = root.join("data-dir.sb");
+        std::fs::write(&profile_path, generate_profile(&input).unwrap()).unwrap();
+        let script = format!(
+            "set -e; echo allowed > '{}'; if echo denied > '{}' 2>/dev/null; then exit 61; fi; if echo denied > '{}' 2>/dev/null; then exit 62; fi",
+            workdir.join("allowed").display(),
+            other_worktree.join("escape").display(),
+            data_dir.join("octryx.db").display()
+        );
+        let status = run_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec").args([
+                "-f",
+                profile_path.to_str().unwrap(),
+                "/bin/sh",
+                "-c",
+                &script,
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(status.success(), "sandbox-exec terminou com {status}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_allows_claude_atomic_json_rewrite_but_denies_other_home_files() {
+        use crate::{Adapter, ClaudeAdapter};
+
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-claude-json-seatbelt-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path();
+        let home = root.join("home");
+        let workdir = root.join("work");
+        let tmp = root.join("tmp");
+        let data_dir = root.join("data");
+        for path in [&home, &workdir, &tmp, &data_dir] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let mut input = spec(root);
+        input.home = home.clone();
+        input.workdir = workdir;
+        input.tmp_dirs = vec![tmp];
+        input.data_dir = data_dir;
+        input.state_dirs = ClaudeAdapter::new().sandbox_state_dirs(&home);
+        let profile_path = root.join("claude-json.sb");
+        std::fs::write(&profile_path, generate_profile(&input).unwrap()).unwrap();
+        let script = format!(
+            "set -e; printf state > '{}'; mv '{}' '{}'; if printf denied > '{}' 2>/dev/null; then exit 71; fi",
+            home.join(".claude.json.tmp.123").display(),
+            home.join(".claude.json.tmp.123").display(),
+            home.join(".claude.json").display(),
+            home.join(".outro").display()
+        );
+        let status = run_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec").args([
+                "-f",
+                profile_path.to_str().unwrap(),
+                "/bin/sh",
+                "-c",
+                &script,
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(status.success(), "sandbox-exec terminou com {status}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_git_allows_own_branch_denies_other_refs_and_avoids_packed_refs_lock_noise() {
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-git-seatbelt-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        real_git_case(temp.path());
+    }
+
+    /// O mesmo cenário com o repositório sob `/private/tmp`, que é raiz gravável genérica do
+    /// perfil: o gitdir comum precisa continuar fechado fora do conjunto da própria branch.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_git_keeps_refs_closed_when_the_repository_lives_in_tmp() {
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-git-tmp-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        real_git_case(temp.path());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn real_git_case(root: &Path) {
+        use std::process::Command;
+        let root = &root.canonicalize().unwrap();
+        let repo = root.join("repo");
+        let wt = root.join("worktree");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            output_with_timeout(
+                Command::new("/usr/bin/git").current_dir(cwd).args(args),
+                std::time::Duration::from_secs(10),
+            )
+        };
+        assert!(git(&repo, &["init", "-q", "-b", "main"]).status.success());
+        assert!(
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "init"
+                ]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-qb",
+                    "octryx/example",
+                    wt.to_str().unwrap()
+                ]
+            )
+            .status
+            .success()
+        );
+        assert!(git(&wt, &["pack-refs", "--all"]).status.success());
+        let main_before = String::from_utf8(git(&repo, &["rev-parse", "refs/heads/main"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(repo.join(".git/packed-refs").is_file());
+        let common = PathBuf::from(
+            String::from_utf8(git(&wt, &["rev-parse", "--git-common-dir"]).stdout)
+                .unwrap()
+                .trim(),
+        );
+        let common = if common.is_absolute() {
+            common
+        } else {
+            wt.join(common)
+        }
+        .canonicalize()
+        .unwrap();
+        let branch = "octryx/example";
+        let sha = String::from_utf8(git(&wt, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut input = spec(root);
+        input.workdir = wt.clone();
+        input.home = home;
+        input.git = Some(GitWriteSet {
+            common_dir: common.clone(),
+            worktree_name: "worktree".into(),
+            branch: branch.into(),
+            unmanaged: false,
+            refs_parent_to_create: None,
+        });
+        let profile_path = root.join("git.sb");
+        std::fs::write(&profile_path, generate_profile(&input).unwrap()).unwrap();
+        let commit_stderr = wt.join("git-commit.stderr");
+        let script = format!(
+            "set -e; echo change > file; git add file; git -c user.name=Test -c user.email=test@example commit -qm update 2> '{stderr}'; \
+             if git update-ref refs/heads/main {sha}; then exit 51; fi; \
+             if git branch other; then exit 52; fi; \
+             if git config octryx.bad value; then exit 53; fi; \
+             if printf 'refs/heads/main %s\\n' {sha} > '{packed_lock}' && mv '{packed_lock}' '{packed_refs}'; then exit 54; fi; \
+             rm -f '{packed_lock}'",
+            stderr = commit_stderr.display(),
+            packed_lock = common.join("packed-refs.lock").display(),
+            packed_refs = common.join("packed-refs").display(),
+        );
+        let output = output_with_timeout(
+            Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    profile_path.to_str().unwrap(),
+                    "/bin/sh",
+                    "-c",
+                    &script,
+                ])
+                .current_dir(&wt)
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "gc.auto")
+                .env("GIT_CONFIG_VALUE_0", "0")
+                .env("GIT_CONFIG_KEY_1", "maintenance.auto")
+                .env("GIT_CONFIG_VALUE_1", "false"),
+            std::time::Duration::from_secs(15),
+        );
+        assert!(
+            output.status.success(),
+            "git sandbox test terminou com {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = std::fs::read_to_string(commit_stderr).unwrap();
+        assert!(
+            !stderr.contains("packed-refs.lock"),
+            "git commit emitiu ruído sobre packed-refs.lock: {stderr}"
+        );
+        let main_after = String::from_utf8(git(&repo, &["rev-parse", "refs/heads/main"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(main_after, main_before, "a tentativa de rename moveu main");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_with_timeout(
+        command: &mut std::process::Command,
+        timeout: std::time::Duration,
+    ) -> std::process::ExitStatus {
+        output_with_timeout(command, timeout).status
+    }
+
+    #[cfg(target_os = "macos")]
+    fn output_with_timeout(
+        command: &mut std::process::Command,
+        timeout: std::time::Duration,
+    ) -> std::process::Output {
+        use std::process::Stdio;
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return child.wait_with_output().unwrap();
+            }
+            if start.elapsed() > timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("processo excedeu timeout de {timeout:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}

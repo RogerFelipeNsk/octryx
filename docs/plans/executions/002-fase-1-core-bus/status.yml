@@ -1,0 +1,627 @@
+# EXEC-002 — Estado da execução
+#
+# Faz o papel do Core e do event bus do Octryx nesta execução manual. Regras em plan.md.
+#   - Releia antes de cada edição; edite só campos pontuais.
+#   - Worker: campos marcados (worker), perguntas, eventos e handoff.
+#   - Lead: transições de revisão, bloco `review`, respostas a perguntas.
+#   - `events` é append-only.
+#   - Datas reais: date +"%Y-%m-%dT%H:%M:%S%z" (fuso -03:00).
+#
+# Estados da tarefa:
+#   CREATED | ASSIGNED | IN_PROGRESS | SUBMITTED | REVIEWING | CHANGES_REQUESTED
+#   APPROVED | BLOCKED | ESCALATED | CANCELLED
+#
+# Tipos de evento:
+#   execution.created | execution.paused | execution.resumed | execution.completed
+#   task.assigned | task.started | task.submitted | task.blocked | task.unblocked
+#   task.review_started | task.approved | task.changes_requested | task.escalated | task.cancelled
+#   question.asked | question.answered | note
+#
+# Campos de tarefa:
+#   status, round, started_at, submitted_at, commit, worker_notes, deliverables_done,
+#   evidence, checks_output, blockers                          -> (worker)
+#   status (transições de revisão), approved_at, review        -> (lead)
+
+execution:
+  id: EXEC-002
+  title: "Fase 1 — Core e bus"
+  plan: docs/plans/executions/002-fase-1-core-bus/plan.md
+  tasks_file: docs/plans/executions/002-fase-1-core-bus/tasks.md
+  prompt: docs/plans/executions/002-fase-1-core-bus/prompt.md
+  branch: exec/002-fase-1
+  previous: EXEC-001
+  status: COMPLETED         # ACTIVE | PAUSED | COMPLETED
+  created_at: "2026-11-20T09:24:50-03:00"
+  updated_at: "2026-11-20T10:14:17-03:00"
+  participants:
+    lead:
+      harness: claude-code
+      role: "coordena, responde perguntas e revisa"
+    worker:
+      id: agy
+      harness: antigravity
+      model: gemini-4-hydrogen-high
+      role: "executa as tarefas"
+    human:
+      role: "leva mensagens entre lead e worker; decide escalonamentos"
+  exit_criteria:
+    - id: X1
+      text: "Testes unitários da máquina de estados"
+      proved_by: "crates/octryx-core/tests/state_tests.rs::every_valid_transition_in_table_updates_state_round_and_revision"
+    - id: X2
+      text: "Transição inválida rejeitada"
+      proved_by: "crates/octryx-core/tests/state_tests.rs::exhaustive_invalid_transitions_are_rejected"
+    - id: X3
+      text: "Evento duplicado ignorado"
+      proved_by: "crates/octryx-bus/tests/bus_tests.rs::publish_assigns_monotonic_seq_and_deduplicates_permanently"
+    - id: X4
+      text: "Consumer sem ack recebe reentrega"
+      proved_by: "crates/octryx-bus/tests/consumer_tests.rs::unacked_delivery_is_redelivered_after_ack_wait_with_attempt_2"
+    - id: X5
+      text: "Daemon reiniciado retoma do log"
+      proved_by: "crates/octryxd/tests/daemon_tests.rs::restart_and_projection_rebuild_preserve_identical_state"
+
+tasks:
+  - id: TASK-001
+    title: "Workspace Cargo e script de checks"
+    assignee: agy
+    status: APPROVED
+    depends_on: []
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 20
+    deliverables:
+      - "Cargo.toml (workspace)"
+      - "crates/octryx-core"
+      - "crates/octryx-bus"
+      - "crates/octryxd"
+      - "crates/octryx-cli"
+      - "scripts/check.sh"
+      - "crates/README.md"
+    started_at: "2026-11-20T09:28:47-03:00"
+    submitted_at: "2026-11-20T09:30:10-03:00"
+    approved_at: "2026-11-20T09:58:21-03:00"
+    commit: "5b70fa5"
+    worker_notes: |
+      Workspace Cargo criado na raiz conforme E1–E3 (resolver = "3", edition = "2024", unsafe_code = "forbid", spikes/ excluído) com os quatro crates iniciais (octryx-core, octryx-bus, octryxd, octryx-cli/bin octryx), scripts/check.sh executável e crates/README.md documentando a toolchain (rustc 1.99.0 / cargo 1.99.0) e o fluxo de checks. Sem rust-toolchain.toml.
+    deliverables_done:
+      - "Cargo.toml (workspace)"
+      - "Cargo.lock"
+      - "crates/octryx-core"
+      - "crates/octryx-bus"
+      - "crates/octryxd"
+      - "crates/octryx-cli"
+      - "scripts/check.sh"
+      - "crates/README.md"
+    evidence:
+      - "scripts/check.sh: cargo fmt --all --check ok; cargo clippy --workspace --all-targets -- -D warnings ok; cargo test --workspace (4 tests passed, 0 failed)"
+      - "cd spikes/pty-lab && cargo test: 13 unit + 2 integration passed, 0 failed"
+    checks_output: "scripts/check.sh: ok (4 testes no workspace); spikes/pty-lab: ok (13 unit + 2 integration); scripts/check-sensitive.sh: ok (13 arquivo(s) staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T09:58:21-03:00'
+      summary: Workspace conforme E1–E3; spikes/ excluído (cargo test em spikes/pty-lab segue passando); scripts/check.sh para no primeiro passo que falha.
+      items: []
+      previous_rounds: []
+
+  - id: TASK-002
+    title: "octryx-core: tipos de domínio, subjects e schemas"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-001]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 60
+    deliverables:
+      - "crates/octryx-core (tipos, newtypes, subjects, validação)"
+      - "schemas/*.schema.json"
+      - "teste de desatualização dos schemas"
+    started_at: "2026-11-20T09:30:30-03:00"
+    submitted_at: "2026-11-20T09:34:02-03:00"
+    approved_at: "2026-11-20T09:58:21-03:00"
+    commit: "ef05ead"
+    worker_notes: |
+      Implementado o modelo de domínio de `octryx-core` (§7, E6–E8):
+      - Newtypes validados em construtor e desserialização: `TaskId`, `RunId`, `EventId` (ULID), `Participant`, `Subject`, `SubjectFilter`.
+      - Tipos com `serde(deny_unknown_fields)` e `schemars`: `Task`, `Limits`, `TaskStatus`, `Event`, `EventDraft`/`EventBuilder` (separando `source` carimbado pelo Core), `Message`, `MessageKind`, `MessageRefs`, `Verdict`, `VerdictKind`, `VerdictItem`, `Severity`.
+      - `Task::validate()` valida todas as regras e acumula todos os `FieldError` encontrados.
+      - Schemas gerados por `cargo run -p octryx-core --example gen-schemas` em `schemas/*.schema.json` com teste de desatualização.
+      - Observação sobre o exemplo `Event` da §7: `"causation_id": "01JD3K8..."` na documentação é ilustrativo com reticências; no teste foi completado para um ULID válido de 26 caracteres (`01JD3K8X7Q8M2N4P6R8T0V2X4Y`).
+    deliverables_done:
+      - "crates/octryx-core (domain, ids, subject, error, schemas, examples/gen-schemas, README.md, tests/domain_tests.rs)"
+      - "schemas/task.schema.json"
+      - "schemas/event.schema.json"
+      - "schemas/message.schema.json"
+      - "schemas/verdict.schema.json"
+    evidence:
+      - "scripts/check.sh: fmt + clippy -D warnings + cargo test --workspace (10 testes passando: 7 em octryx-core/tests/domain_tests.rs + 1 por crate)"
+      - "cargo run -p octryx-core --example gen-schemas: gerou os 4 arquivos em schemas/ e teste versioned_schemas_are_up_to_date validou igualdade"
+    checks_output: "scripts/check.sh: ok (10 testes no workspace, 0 falhas); scripts/check-sensitive.sh: ok (17 arquivo(s) staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T09:58:21-03:00'
+      summary: 'Lead testou pela CLI: contrato com 5 problemas devolve os 5 erros juntos, campo desconhecido é recusado, id com ponto é recusado no construtor e na desserialização. Exemplos da §7 e teste de desatualização dos schemas ok.'
+      items: []
+      previous_rounds: []
+
+  - id: TASK-003
+    title: "octryx-core: máquina de estados e projeção"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-002]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 45
+    deliverables:
+      - "transition() pura"
+      - "TaskState::apply()"
+      - "testes exaustivos de transição"
+    started_at: "2026-11-20T09:34:26-03:00"
+    submitted_at: "2026-11-20T09:36:04-03:00"
+    approved_at: "2026-11-20T09:58:21-03:00"
+    commit: "334a134"
+    worker_notes: |
+      Implementada a máquina de estados pura e a projeção orientadas a eventos em `octryx-core::state`:
+      - `transition(state, to, actor, now)` pura sem I/O com tabela canônica das 17 transições pós-criação da §8 e `TaskState::create` para `— -> CREATED`.
+      - `TransitionError` distingue `TerminalState`, `InvalidTransition` e `UnauthorizedActor`.
+      - `round` e `rounds_total` seguem a especificação (`STARTED`/`resumed` de `ESCALATED` ou `BLOCKED` reinicia `round = 1`; `CHANGES_REQUESTED -> IN_PROGRESS` incrementa `round += 1`; `rounds_total` soma todas as rodadas sem zerar); `revision` incrementa em toda transição.
+      - `TaskState::apply(current, event)` valida compatibilidade `(status, event_type)` e delega à mesma máquina de transições.
+    deliverables_done:
+      - "crates/octryx-core/src/state.rs"
+      - "crates/octryx-core/tests/state_tests.rs"
+    evidence:
+      - "scripts/check.sh: fmt + clippy -D warnings + cargo test --workspace (16 testes passando: 6 em state_tests.rs cobrindo todas as 18 transições válidas, todos os pares inválidos fora da tabela, permissões Core/Human/Agent, estados terminais e equivalência apply == transition)"
+    checks_output: "scripts/check.sh: ok (16 testes no workspace, 0 falhas); scripts/check-sensitive.sh: ok (4 arquivo(s) staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T09:58:21-03:00'
+      summary: Tabela de transições conferida linha a linha contra a especificação (17 regras, atores e efeitos em round idênticos). Testes exaustivos de pares inválidos e de equivalência apply × transition.
+      items: []
+      previous_rounds: []
+
+  - id: TASK-004
+    title: "octryx-bus: log, publish, dedup, assinatura e transações com CAS"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-002]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 75
+    deliverables:
+      - "trait EventBus"
+      - "SqliteBus (log, publish, subscribe, list, transaction com CAS)"
+    started_at: "2026-11-20T09:36:35-03:00"
+    submitted_at: "2026-11-20T09:39:47-03:00"
+    approved_at: "2026-11-20T09:58:21-03:00"
+    commit: "498a108"
+    worker_notes: |
+      Implementada a primeira metade de `octryx-bus` (E4, E5, E9, E10):
+      - Trait assíncrona `EventBus` (`publish`, `subscribe`, `list`, `transaction`, `get_task_state`).
+      - `Clock` injetável (`SystemClock` e `ManualClock`) e `BusError`.
+      - `SqliteBus` com escritor único dedicado em thread própria (`PRAGMA journal_mode = WAL`, `synchronous = FULL`, migração v1 via `PRAGMA user_version`), deduplicação permanente por `EventId` (`UNIQUE`), `subscribe` com inscrição no `broadcast` antes do backfill (zero lacunas/duplicatas e recuperação de `RecvError::Lagged` via banco) e transações atômicas com CAS em `task_state`.
+    deliverables_done:
+      - "crates/octryx-bus/Cargo.toml"
+      - "crates/octryx-bus/src/lib.rs"
+      - "crates/octryx-bus/src/bus.rs"
+      - "crates/octryx-bus/src/clock.rs"
+      - "crates/octryx-bus/src/error.rs"
+      - "crates/octryx-bus/src/sqlite.rs"
+      - "crates/octryx-bus/tests/bus_tests.rs"
+    evidence:
+      - "scripts/check.sh: fmt + clippy -D warnings + cargo test --workspace (22 testes passando: 6 em octryx-bus/tests/bus_tests.rs cobrindo seq monotônico, dedup, backfill+live concorrente, recuperação de lag, CAS ok/conflito, reopen e filtros */ >)"
+    checks_output: "scripts/check.sh: ok (22 testes no workspace, 0 falhas); scripts/check-sensitive.sh: ok (9 arquivo(s) staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T09:58:21-03:00'
+      summary: Commit antes do broadcast confirmado no código; assinatura registra o broadcast antes de ler o banco e trata lacuna (seq > last+1) e lagged relendo do banco. Testes de concorrência na transição backfill→ao vivo e de reabertura ok.
+      items: []
+      previous_rounds: []
+
+  - id: TASK-005
+    title: "octryx-bus: consumers duráveis, ack, reentrega e limite de entregas"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-004]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 75
+    deliverables:
+      - "ensure_consumer, fetch, ack, nak"
+      - "reentrega com Clock"
+      - "advisory de max_deliver"
+    started_at: "2026-11-20T09:40:09-03:00"
+    submitted_at: "2026-11-20T09:42:46-03:00"
+    approved_at: "2026-11-20T09:58:21-03:00"
+    commit: "6bea25f"
+    worker_notes: |
+      Implementados os consumers duráveis em `octryx-bus` (E10, E11):
+      - `ensure_consumer(name, filter, ack_wait, max_deliver)` idempotente e com erro `ConsumerConfigMismatch` se a configuração divergir.
+      - `fetch(consumer, max, wait)` prioriza reentregas vencidas antes de novos eventos em ordem de `seq`, acorda por notificação `tokio::sync::watch` (zero laços de polling com intervalo fixo) ou no prazo exato pendente.
+      - `ack(consumer, seq)` e `nak(consumer, seq, delay)`.
+      - `next_pending_deadline()` e `process_expired()` usando o `Clock` injetável; ao atingir `max_deliver`, remove da tabela `pending` e publica exatamente um advisory em `advisories.consumer.max_deliveries` (`source = core`) com `consumer`, `seq` e `attempts`.
+    deliverables_done:
+      - "crates/octryx-bus/src/bus.rs"
+      - "crates/octryx-bus/src/lib.rs"
+      - "crates/octryx-bus/src/sqlite.rs"
+      - "crates/octryx-bus/src/sqlite_consumers.rs"
+      - "crates/octryx-bus/tests/consumer_tests.rs"
+    evidence:
+      - "scripts/check.sh: fmt + clippy -D warnings + cargo test --workspace (29 testes passando: 7 em consumer_tests.rs cobrindo ack, reentrega attempt=2 com ManualClock, nak com atraso, max_deliver com advisory único, dois consumers independentes, reabertura preservando pendências/cursor e despertar de fetch bloqueado por notificação)"
+    checks_output: "scripts/check.sh: ok (29 testes no workspace, 0 falhas); scripts/check-sensitive.sh: ok (6 arquivo(s) staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T09:58:21-03:00'
+      summary: fetch acorda por watch, sem polling; reentrega, nak com atraso, advisory único de max_deliver e reabertura com pendências testados com ManualClock. A falha de agendamento encontrada está no daemon (TASK-006), não no bus.
+      items: []
+      previous_rounds: []
+
+  - id: TASK-006
+    title: "octryxd: serviço do Core, Control API e recuperação"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-003, TASK-005]
+    round: 2
+    max_rounds: 3
+    suggested_minutes: 90
+    deliverables:
+      - "binário octryxd"
+      - "Control API (Unix socket, JSON-RPC NDJSON)"
+      - "projeção com catch-up e --rebuild-projections"
+    started_at: "2026-11-20T10:03:02-03:00"
+    submitted_at: "2026-11-20T10:06:22-03:00"
+    approved_at: "2026-11-20T10:14:17-03:00"
+    commit: "84a7515"
+    worker_notes: |
+      Round 2 da TASK-006 resolvendo os itens high e medium da revisão:
+      1. Agendador ligado ao bus (E11): adicionado `EventBus::subscribe_pending_changes()` (`watch::Receiver<u64>`) em `octryx-bus`, disparado no escritor SQLite em `fetch`, `ack`, `nak` e `process_expired`. O agendador em `crates/octryxd/src/daemon.rs` usa `borrow_and_update()` antes da consulta para evitar corrida de sinal perdido, acorda quando surgem pendências após o boot ou prazos mais curtos durante o sono, e publica advisories de `max_deliver` automaticamente.
+      2. Erro fatal no agendador: escolha documentada de encerrar o daemon com erro explícito (removendo socket e encerrando conexões) caso `next_pending_deadline` ou `process_expired` falhem fora de shutdown, evitando que `octryxd` continue ativo sem reentregas.
+      3. Validação do limite `SUN_LEN` (`validate_socket_path`, 103 bytes em macOS/BSD e 107 em Linux): validada na inicialização do `octryxd` (`crates/octryxd/src/daemon.rs`) e antes do `connect` em `crates/octryx-cli/src/client.rs` (além de tratar `ErrorKind::InvalidInput`), distinguindo caminho longo demais de "daemon não está rodando" e sugerindo `--data-dir` mais curto.
+    deliverables_done:
+      - "crates/octryx-bus/src/bus.rs"
+      - "crates/octryx-bus/src/sqlite.rs"
+      - "crates/octryxd/src/daemon.rs"
+      - "crates/octryxd/src/lib.rs"
+      - "crates/octryxd/tests/daemon_tests.rs"
+      - "crates/octryx-cli/src/client.rs"
+    evidence:
+      - "scripts/check.sh: fmt + clippy -D warnings + cargo test --workspace (39 testes passando em 7.487s)"
+      - "octryxd: validate_socket_path_enforces_sun_len_limit (unit), scheduler_publishes_max_deliver_advisory_automatically_without_extra_fetch, scheduler_wakes_early_when_shorter_deadline_arrives_while_sleeping, scheduler_fatal_error_terminates_daemon_instead_of_dying_silently e start_daemon_rejects_overlong_socket_path"
+      - "octryx-cli: connect_distinguishes_overlong_socket_path_from_daemon_stopped (unit)"
+    checks_output: "scripts/check.sh: ok (39 testes no workspace, 7.487s); scripts/check-sensitive.sh: ok (7 arquivo(s) staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T10:14:17-03:00'
+      summary: 'Rodada 2 resolve os itens high e medium. Agendador assina subscribe_pending_changes (disparado em fetch, ack, nak e process_expired) com borrow_and_update antes da consulta; testes provam advisory automático sem fetch extra e despertar antecipado com prazo mais curto. Erro no agendador encerra o daemon (teste). Lead testou caminho de 128 bytes: octryxd e CLI explicam o limite de 103 bytes e sugerem --data-dir curto. 39 testes ok.'
+      items: []
+      previous_rounds:
+      - round: 1
+        verdict: changes_requested
+        reviewed_at: '2026-11-20T09:58:21-03:00'
+        summary: 'Comportamento externo muito bom nos testes do lead: lock contra segundo daemon, permissões 0700/0600, socket órfão tratado após kill -9, seq continua após reinício, projeção apagada é reconstruída idêntica, --rebuild-projections ok, JSON-RPC malformado devolve -32700/-32601/-32602 sem derrubar o daemon. Mas o agendador de prazos não cumpre E11 e há dois problemas de robustez.'
+        items:
+        - acceptance_ref: 0
+          file: crates/octryxd/src/daemon.rs
+          issue: 'O Notify `wake_scheduler` nunca recebe notify_one/notify_waiters em nenhum lugar do código. Se o daemon sobe sem prazos pendentes, o agendador fica preso em `sched_wake.notified()` para sempre; se está dormindo até um prazo, um prazo novo mais cedo não o acorda. Resultado: pendências criadas depois do boot só são processadas quando alguém chama fetch, e o advisory de max_deliver nunca dispara sozinho. Viola E11.'
+          severity: high
+          suggestion: 'Fazer o bus sinalizar mudanças no conjunto de pendências (por exemplo, expor um watch/Notify que é acionado em fetch, nak, ack e process_expired) e o agendador assinar esse sinal. Adicionar teste no daemon com relógio real: consumer com ack_wait curto (ex.: 200 ms) e max_deliver 1, um fetch sem ack, e verificar que o advisory é publicado sem nenhum fetch adicional.'
+        - acceptance_ref: 0
+          file: crates/octryxd/src/daemon.rs
+          issue: Em erro de next_pending_deadline o agendador faz `break` e morre em silêncio (só um warn), enquanto o daemon continua aceitando conexões sem reentregas.
+          severity: medium
+          suggestion: Tratar como erro fatal (daemon encerra com código diferente de zero e mensagem clara) ou tentar de novo com backoff limitado; documentar a escolha.
+        - acceptance_ref: 6
+          file: crates/octryxd/src/daemon.rs
+          issue: Com um data_dir de caminho longo, o bind falha com 'path must be shorter than SUN_LEN' (limite de ~104 bytes do caminho do socket no macOS) e a CLI responde que o daemon 'não está rodando', o que engana.
+          severity: medium
+          suggestion: Validar o tamanho do caminho do socket na inicialização do octryxd com mensagem explicando o limite e sugerindo --data-dir mais curto; na CLI, distinguir 'caminho do socket longo demais' de 'daemon não está rodando'. Teste unitário da validação. Ajuste no client da CLI está liberado nesta rodada.
+        - acceptance_ref: 0
+          file: crates/octryxd/src/service.rs
+          issue: 'Observação, sem ação: `created` e `assigned` saem com source=core e `cancelled` com source=human. Segue a coluna ''Quem pode'' da tabela da TASK-003, mas contradiz o texto de E12. A ambiguidade é da especificação do lead; será resolvida na arquitetura (eventos requests.* com source do solicitante e causation_id nos eventos de transição).'
+          severity: low
+          suggestion: Nenhuma nesta rodada.
+
+  - id: TASK-007
+    title: "octryx CLI e testes ponta a ponta"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-006]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 60
+    deliverables:
+      - "binário octryx"
+      - "crates/octryx-cli/examples/task.json"
+      - "teste E2E com binários reais"
+    started_at: "2026-11-20T09:47:03-03:00"
+    submitted_at: "2026-11-20T09:49:04-03:00"
+    approved_at: "2026-11-20T09:58:21-03:00"
+    commit: "9f88dc9"
+    worker_notes: |
+      Implementada a CLI `octryx` em `crates/octryx-cli` (E12, E13):
+      - Comandos: `status`, `task create -f`, `task assign`, `task cancel [--reason]`, `task status`, `events tail [--filter] [--from]`, `events list [--filter] [--from] [--limit]`.
+      - Opções globais `--data-dir` (`OCTRYX_DATA_DIR`, padrão via `directories::ProjectDirs`) e `--json` (NDJSON em `events tail`); coloração ANSI em `events tail`/`list` apenas quando `stdout` é terminal.
+      - Exemplo válido em `crates/octryx-cli/examples/task.json`.
+      - Mapeamento dos critérios de saída X1–X5 adicionado em `crates/README.md`.
+      - Teste E2E com os binários reais `octryxd` e `octryx` cobrindo daemon parado, `status`, `events tail` em background, `create` + `assign`, transição inválida (`-32001`), id duplicado (`-32004`) sem evento novo, validação campo a campo (`-32002`), `cancel`, reinício com preservação de estado/log e encerramento sem processos órfãos.
+    deliverables_done:
+      - "crates/octryx-cli/Cargo.toml"
+      - "crates/octryx-cli/src/main.rs"
+      - "crates/octryx-cli/src/client.rs"
+      - "crates/octryx-cli/examples/task.json"
+      - "crates/octryx-cli/tests/e2e_tests.rs"
+      - "crates/README.md"
+    evidence:
+      - "scripts/check.sh: fmt + clippy -D warnings + cargo test --workspace (35 testes passando: incluindo e2e_cli_and_daemon_lifecycle_without_orphans com binários reais)"
+      - "./target/debug/octryx --help: comandos status, task e events documentados"
+    checks_output: "scripts/check.sh: ok (35 testes no workspace, 0 falhas); scripts/check-sensitive.sh: ok (8 arquivo(s) staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T09:58:21-03:00'
+      summary: Todos os comandos testados pelo lead contra o daemon real, inclusive tail ao vivo encerrando com EOF quando o daemon cai. E2E com binários reais ok e critérios X1–X5 mapeados em crates/README.md.
+      items: []
+      previous_rounds: []
+
+  - id: TASK-008
+    title: "Relatório da Fase 1"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-001, TASK-002, TASK-003, TASK-004, TASK-005, TASK-006, TASK-007]
+    round: 2
+    max_rounds: 3
+    suggested_minutes: 30
+    deliverables:
+      - "docs/reports/fase-1-core-bus.md"
+    started_at: "2026-11-20T10:06:55-03:00"
+    submitted_at: "2026-11-20T10:08:00-03:00"
+    approved_at: "2026-11-20T10:14:17-03:00"
+    commit: "22a830d"
+    worker_notes: |
+      Round 2 da TASK-008 atualizando `docs/reports/fase-1-core-bus.md` após a rodada 2 da TASK-006:
+      - §1 e §4 atualizadas com o agendador reativo via `subscribe_pending_changes()`, tratamento fatal de erros do agendador e a limitação/validação do limite `SUN_LEN` do Unix socket (103 bytes no macOS/BSD, 107 no Linux) em `octryxd` e `octryx-cli`.
+      - §6 atualizada com os números finais medidos: 39 testes no workspace (13 `octryx-core`, 13 `octryx-bus`, 10 `octryxd`, 3 `octryx-cli`) + 15 em `spikes/pty-lab`; `scripts/check.sh` em 1.666s com cache aquecido.
+    deliverables_done:
+      - "docs/reports/fase-1-core-bus.md"
+    evidence:
+      - "scripts/check.sh: ok (39 testes no workspace em 1.666s; 0 falhas)"
+      - "git status -s: nenhuma alteração em docs/architecture.md"
+    checks_output: "scripts/check.sh: ok (39 testes no workspace, 1.666s); scripts/check-sensitive.sh: ok (2 arquivo(s) staged)"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: '2026-11-20T10:14:17-03:00'
+      summary: Relatório atualizado com o agendador reativo, o erro fatal, o limite SUN_LEN e os números finais (39 testes).
+      items: []
+      previous_rounds:
+      - round: 1
+        verdict: changes_requested
+        reviewed_at: '2026-11-20T09:58:21-03:00'
+        summary: Relatório bom e propostas pertinentes. Precisa refletir a rodada 2 da TASK-006.
+        items:
+        - acceptance_ref: 1
+          file: docs/reports/fase-1-core-bus.md
+          issue: Limitações conhecidas não mencionam o limite de tamanho do caminho do socket nem o agendador; os números (testes e tempo) vão mudar com a rodada 2 da TASK-006.
+          severity: low
+          suggestion: 'Depois da TASK-006 (round 2): registrar a correção do agendador e a validação do caminho do socket, atualizar a contagem de testes e o tempo do scripts/check.sh.'
+
+# Perguntas entre participantes (simulação de ask/reply).
+# Formato:
+#   - id: Q-001
+#     task: TASK-004
+#     from: worker
+#     to: lead
+#     asked_at: "..."
+#     blocking: true
+#     body: "..."
+#     status: open            # open | answered
+#     answer: null            # (lead)
+#     answered_at: null       # (lead)
+questions: []
+
+# Log append-only (simulação do event bus). Só acrescente no fim.
+events:
+  - ts: "2026-11-20T09:24:50-03:00"
+    from: lead
+    task: null
+    type: execution.created
+    note: "EXEC-002 criada com 8 tarefas, todas atribuídas ao worker agy. Branch exec/002-fase-1 a partir da main com a EXEC-001 mergeada."
+  - ts: "2026-11-20T09:28:47-03:00"
+    from: worker
+    task: TASK-001
+    type: task.started
+    note: "Iniciando TASK-001: criação do workspace Cargo, quatro crates iniciais, crates/README.md e scripts/check.sh."
+  - ts: "2026-11-20T09:30:10-03:00"
+    from: worker
+    task: TASK-001
+    type: task.submitted
+    note: "TASK-001 entregue: workspace Cargo (E1–E3), quatro crates com testes triviais, crates/README.md e scripts/check.sh passando junto com spikes/pty-lab."
+  - ts: "2026-11-20T09:30:30-03:00"
+    from: worker
+    task: TASK-002
+    type: task.started
+    note: "Iniciando TASK-002: tipos de domínio, newtypes, subjects, validação de contrato e geração de JSON Schemas em octryx-core."
+  - ts: "2026-11-20T09:34:02-03:00"
+    from: worker
+    task: TASK-002
+    type: task.submitted
+    note: "TASK-002 entregue: tipos de domínio, newtypes, subjects, validação acumulada, schemas versionados e 7 testes de integração passando."
+  - ts: "2026-11-20T09:34:26-03:00"
+    from: worker
+    task: TASK-003
+    type: task.started
+    note: "Iniciando TASK-003: máquina de estados pura transition(), projeção TaskState::apply() e testes exaustivos."
+  - ts: "2026-11-20T09:36:04-03:00"
+    from: worker
+    task: TASK-003
+    type: task.submitted
+    note: "TASK-003 entregue: transition() pura, TaskState::apply() determinística e 6 testes exaustivos (X1, X2) passando."
+  - ts: "2026-11-20T09:36:35-03:00"
+    from: worker
+    task: TASK-004
+    type: task.started
+    note: "Iniciando TASK-004: trait EventBus, SqliteBus com SQLite WAL, migrações, dedup, subscribe sem lacunas/duplicatas e transações CAS."
+  - ts: "2026-11-20T09:39:47-03:00"
+    from: worker
+    task: TASK-004
+    type: task.submitted
+    note: "TASK-004 entregue: trait EventBus, SqliteBus (log, dedup X3, subscribe com recuperação de lag, CAS, reabertura) e 6 testes passando."
+  - ts: "2026-11-20T09:40:09-03:00"
+    from: worker
+    task: TASK-005
+    type: task.started
+    note: "Iniciando TASK-005: consumers duráveis (ensure_consumer, fetch, ack, nak), reentrega com Clock, limite max_deliver com advisory e agendamento sem polling."
+  - ts: "2026-11-20T09:42:46-03:00"
+    from: worker
+    task: TASK-005
+    type: task.submitted
+    note: "TASK-005 entregue: consumers duráveis, ack/nak, reentrega com Clock (X4), advisory de max_deliver e despertar sem polling."
+  - ts: "2026-11-20T09:43:11-03:00"
+    from: worker
+    task: TASK-006
+    type: task.started
+    note: "Iniciando TASK-006: daemon octryxd, CoreService, Control API (Unix socket JSON-RPC NDJSON), lock de data_dir e recuperação/rebuild de projeções."
+  - ts: "2026-11-20T09:46:36-03:00"
+    from: worker
+    task: TASK-006
+    type: task.submitted
+    note: "TASK-006 entregue: daemon octryxd, CoreService, Control API completa, recuperação/rebuild (X5) e 5 testes de integração passando."
+  - ts: "2026-11-20T09:47:03-03:00"
+    from: worker
+    task: TASK-007
+    type: task.started
+    note: "Iniciando TASK-007: CLI octryx, exemplo task.json, teste E2E com binários reais e mapeamento dos critérios de saída em crates/README.md."
+  - ts: "2026-11-20T09:49:04-03:00"
+    from: worker
+    task: TASK-007
+    type: task.submitted
+    note: "TASK-007 entregue: CLI octryx, exemplo task.json, mapeamento em crates/README.md e teste E2E com binários reais passando."
+  - ts: "2026-11-20T09:49:42-03:00"
+    from: worker
+    task: TASK-008
+    type: task.started
+    note: "Iniciando TASK-008: elaboração do relatório técnico da Fase 1 em docs/reports/fase-1-core-bus.md."
+  - ts: "2026-11-20T09:50:49-03:00"
+    from: worker
+    task: TASK-008
+    type: task.submitted
+    note: "TASK-008 entregue: relatório docs/reports/fase-1-core-bus.md com métricas (33 testes, 1.473s) e propostas para a arquitetura; todas as 8 tarefas submetidas."
+
+  - ts: "2026-11-20T09:58:21-03:00"
+    from: lead
+    task: null
+    type: note
+    note: "Revisão em lote: escopo e arquivos protegidos ok, check.sh e check-sensitive ok, 33 testes. Testes de caixa-preta do lead com os binários: validação, duplicata, transições inválidas, lock, permissões, kill -9 e reinício, reconstrução da projeção, JSON-RPC malformado."
+  - ts: "2026-11-20T09:58:21-03:00"
+    from: lead
+    task: TASK-001
+    type: task.approved
+    note: "Aprovada na revisão em lote."
+  - ts: "2026-11-20T09:58:21-03:00"
+    from: lead
+    task: TASK-002
+    type: task.approved
+    note: "Aprovada na revisão em lote."
+  - ts: "2026-11-20T09:58:21-03:00"
+    from: lead
+    task: TASK-003
+    type: task.approved
+    note: "Aprovada na revisão em lote."
+  - ts: "2026-11-20T09:58:21-03:00"
+    from: lead
+    task: TASK-004
+    type: task.approved
+    note: "Aprovada na revisão em lote."
+  - ts: "2026-11-20T09:58:21-03:00"
+    from: lead
+    task: TASK-005
+    type: task.approved
+    note: "Aprovada na revisão em lote."
+  - ts: "2026-11-20T09:58:21-03:00"
+    from: lead
+    task: TASK-007
+    type: task.approved
+    note: "Aprovada na revisão em lote."
+  - ts: "2026-11-20T09:58:21-03:00"
+    from: lead
+    task: TASK-006
+    type: task.changes_requested
+    note: "Agendador nunca é acordado (E11); agendador morre em erro; caminho do socket longo dá erro enganoso."
+  - ts: "2026-11-20T09:58:21-03:00"
+    from: lead
+    task: TASK-008
+    type: task.changes_requested
+    note: "Atualizar relatório após a rodada 2 da TASK-006."
+  - ts: "2026-11-20T10:03:02-03:00"
+    from: worker
+    task: TASK-006
+    type: task.started
+    note: "Iniciando round 2 da TASK-006: ligar wake_scheduler às mudanças de pendências no bus, tornar erro no agendador fatal com diagnóstico claro, validar limite SUN_LEN do socket no octryxd e no cliente CLI, e adicionar testes."
+  - ts: "2026-11-20T10:06:22-03:00"
+    from: worker
+    task: TASK-006
+    type: task.submitted
+    note: "Round 2 da TASK-006 entregue: agendador reativo via subscribe_pending_changes, erro fatal no agendador e validação SUN_LEN em octryxd e octryx-cli (39 testes passando)."
+  - ts: "2026-11-20T10:06:55-03:00"
+    from: worker
+    task: TASK-008
+    type: task.started
+    note: "Iniciando round 2 da TASK-008: atualizar docs/reports/fase-1-core-bus.md com correção do agendador, limite SUN_LEN do socket, contagem de 39 testes e tempo de scripts/check.sh."
+  - ts: "2026-11-20T10:08:00-03:00"
+    from: worker
+    task: TASK-008
+    type: task.submitted
+    note: "Round 2 da TASK-008 entregue: relatório atualizado com agendador reativo, erro fatal, SUN_LEN e métricas (39 testes, 1.666s)."
+
+  - ts: "2026-11-20T10:14:17-03:00"
+    from: lead
+    task: TASK-006
+    type: task.approved
+    note: "Rodada 2: agendador reativo, erro fatal e validação SUN_LEN conferidos."
+  - ts: "2026-11-20T10:14:17-03:00"
+    from: lead
+    task: TASK-008
+    type: task.approved
+    note: "Rodada 2: relatório atualizado."
+  - ts: "2026-11-20T10:14:17-03:00"
+    from: lead
+    task: null
+    type: execution.completed
+    note: "Critério de saída da Fase 1 atingido: 8/8 tarefas aprovadas e X1–X5 provados por testes. Propostas do relatório seguem para decisão na arquitetura."
+
+# Preenchido pelo worker ao parar.
+handoff:
+  updated_at: "2026-11-20T10:08:30-03:00"
+  from: agy
+  done:
+    - "TASK-001 (5b70fa5, APPROVED): workspace Cargo (E1–E3), 4 crates, scripts/check.sh e crates/README.md"
+    - "TASK-002 (ef05ead, APPROVED): octryx-core tipos de domínio, newtypes, subjects, validação acumulada e schemas/*.schema.json"
+    - "TASK-003 (334a134, APPROVED): octryx-core máquina de estados pura transition(), TaskState::apply() e testes exaustivos (X1, X2)"
+    - "TASK-004 (498a108, APPROVED): octryx-bus trait EventBus, SqliteBus WAL, dedup (X3), subscribe sem lacunas/duplicatas e CAS"
+    - "TASK-005 (6bea25f, APPROVED): octryx-bus consumers duráveis, ack/nak, reentrega com Clock (X4) e advisory de max_deliver"
+    - "TASK-006 (round 2 84a7515, SUBMITTED): agendador reativo via EventBus::subscribe_pending_changes(), erro fatal no agendador, validação SUN_LEN em octryxd e octryx-cli, e 4 novos testes"
+    - "TASK-007 (9f88dc9, APPROVED): octryx CLI, examples/task.json, teste E2E com binários reais e mapeamento em crates/README.md"
+    - "TASK-008 (round 2 22a830d, SUBMITTED): relatório docs/reports/fase-1-core-bus.md atualizado com agendador, SUN_LEN e números finais (39 testes, 1.666s)"
+  in_progress: []
+  next:
+    - "Revisão final pelo lead (Claude Code) das rodadas 2 de TASK-006 e TASK-008 na branch exec/002-fase-1"
+    - "Decisão do lead sobre as 5 propostas para docs/architecture.md listadas em docs/reports/fase-1-core-bus.md (§5)"
+  pending_decisions:
+    - "Oficializar prefixo `advisories.*` e tabela `projections_meta` na §6 de docs/architecture.md"
+    - "Documentar regra de identificadores sem ponto (E8) e completar ULID ilustrativo no exemplo JSON da §7"
+    - "Avaliar ampliação de transições para CANCELLED (a partir de ASSIGNED, CHANGES_REQUESTED, BLOCKED e ESCALATED) na §8"
+    - "Definir convenção para eventos informativos sob `tasks.<id>.*` versus eventos de transição na projeção"
+    - "Decidir se `octryx init` permanece no escopo da Fase 2 para criação de `octryx.toml`"
+  protocol_learnings:
+    - "Separar a execução de `scripts/check-sensitive.sh` em duas etapas (primeiro sobre os arquivos da tarefa staged, depois incluindo `status.yml` atualizado com `checks_output`) garante que `checks_output` reflita uma execução real e mantém a varredura limpa antes do commit."
+    - "Na Rust edition 2024, `gen` é palavra reservada; caminhos de módulo em crates externos como `schemars::gen` exigem `schemars::r#gen`."
+    - "Usar `tokio::sync::watch` no despertar de `fetch()` elimina completamente corridas de sinal perdido entre consulta SQLite e entrada em espera, sem qualquer laço de polling."
+    - "Em testes E2E com `octryx events tail`, fechar o daemon provoca EOF limpo no cliente `tail`; aguardar o término natural por EOF antes de recorrer a SIGTERM evita corrida com o processo já encerrado."
+    - "O agendador em background do daemon precisa assinar mudanças no conjunto de pendências do bus (`subscribe_pending_changes`) com `borrow_and_update` antes da consulta ao banco, e testar o disparo automático de advisory sem fetch adicional comprova o ciclo real ponta a ponta."
+    - "Caminhos de Unix socket têm limite rígido do SO (`SUN_LEN`, 103 bytes no macOS/BSD); validar antes de `bind`/`connect` evita diagnósticos enganosos como 'daemon não está rodando'."
+  notes: "Rodadas 2 de TASK-006 e TASK-008 concluídas e submetidas na branch exec/002-fase-1 sem bloqueios; scripts/check.sh (39 testes no workspace em 1.666s) e scripts/check-sensitive.sh passaram integralmente."

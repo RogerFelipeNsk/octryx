@@ -1,0 +1,16 @@
+{
+  "conversation_id": "00000000-0000-4000-8000-000000000002",
+  "status": "SUCCESS",
+  "response": "{\"verdict\": \"approved\", \"summary\": \"comment-only change is fine\", \"items\": []}\n",
+  "duration_seconds": 1,
+  "num_turns": 1,
+  "structured_output": {
+    "items": [],
+    "summary": "comment-only change is fine",
+    "verdict": "approved"
+  },
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0
+  }
+}

@@ -1,0 +1,40 @@
+ 
+  >_ OpenAI Codex (v0.169.0)
+     ~/Projects/RogerFelipe/Octryx
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+› linha1
+  linha2
+
+  GPT-6.2-Sol default · ~/Projects/RogerFelipe/Octryx

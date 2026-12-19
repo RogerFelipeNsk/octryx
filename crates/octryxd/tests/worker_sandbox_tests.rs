@@ -1,0 +1,605 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
+
+use octryx_core::SubjectFilter;
+use octryx_core::api::{METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_SPAWN};
+use octryxd::{DaemonConfig, start_daemon, start_daemon_with_octryx_bin};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+struct RpcClient {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+    next_id: u64,
+}
+
+impl RpcClient {
+    async fn connect(socket: &Path) -> Self {
+        let stream = UnixStream::connect(socket).await.unwrap();
+        let (reader, writer) = stream.into_split();
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            next_id: 1,
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut request = serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+        }))
+        .unwrap();
+        request.push('\n');
+        self.writer.write_all(request.as_bytes()).await.unwrap();
+        self.writer.flush().await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), self.reader.read_line(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&response).unwrap()
+    }
+}
+
+fn write_exec(path: &Path, source: &str) {
+    fs::write(path, source).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn write_fake_config(workdir: &Path, script: &Path, mode: &str, env_allow: &str) {
+    fs::write(
+        workdir.join("octryx.toml"),
+        format!(
+            "[notify]\ncommand = []\n\n[policy]\nworker_sandbox = \"{mode}\"\n\n[agents.fake]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = {env_allow}\n",
+            script.display()
+        ),
+    ).unwrap();
+}
+
+async fn spawn_worker(
+    rpc: &mut RpcClient,
+    workdir: &Path,
+    session_id: &str,
+    env: BTreeMap<String, String>,
+) -> Value {
+    rpc.call(
+        METHOD_SESSION_SPAWN,
+        serde_json::json!({
+            "profile": "fake", "role": "worker", "workdir": workdir,
+            "session_id": session_id, "env": env, "cols": 80, "rows": 24,
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn worker_sandbox_none_is_visible_in_session_and_spawned_event() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let root = TempDir::new().unwrap();
+        let data_dir = root.path().join("data");
+        let workdir = root.path().join("work");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        let script = workdir.join("fake.sh");
+        write_exec(
+            &script,
+            "#!/bin/sh\nprintf ready > worker-ready\nsleep 30\n",
+        );
+        write_fake_config(&workdir, &script, "none", "[\"PATH\"]");
+
+        let daemon = start_daemon(DaemonConfig {
+            data_dir: data_dir.clone(),
+            rebuild_projections: false,
+        })
+        .await
+        .unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let spawned = spawn_worker(&mut rpc, &workdir, "worker-none", BTreeMap::new()).await;
+        assert!(spawned.get("error").is_none(), "{spawned:?}");
+
+        let info = rpc
+            .call(
+                METHOD_SESSION_GET,
+                serde_json::json!({ "session_id": "worker-none" }),
+            )
+            .await;
+        assert_eq!(info["result"]["sandbox"]["kind"], "none");
+        assert!(
+            info["result"]["sandbox"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("worker_sandbox=none")
+        );
+        assert!(!data_dir.join("sandbox/worker-none.sb").exists());
+
+        let events = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("agents.worker-none.spawned").unwrap(),
+                None,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        let event_payload = &events[0].event.payload;
+        assert_eq!(event_payload["sandbox"]["kind"], "none");
+        assert_eq!(event_payload["program"], script.display().to_string());
+
+        let _ = rpc
+            .call(
+                METHOD_SESSION_KILL,
+                serde_json::json!({
+                    "session_id": "worker-none", "grace_ms": 50,
+                }),
+            )
+            .await;
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .expect("worker sandbox none test timed out");
+}
+
+#[tokio::test]
+async fn lead_is_not_wrapped_even_when_worker_sandbox_os_is_required() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let root = TempDir::new().unwrap();
+        let data_dir = root.path().join("data");
+        let workdir = root.path().join("work");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        let script = workdir.join("fake-lead.sh");
+        write_exec(&script, "#!/bin/sh\nsleep 30\n");
+        write_fake_config(&workdir, &script, "os", "[\"PATH\"]");
+
+        let daemon = start_daemon(DaemonConfig {
+            data_dir: data_dir.clone(),
+            rebuild_projections: false,
+        })
+        .await
+        .unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let spawned = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "fake", "role": "lead", "workdir": workdir,
+                    "session_id": "lead-unsandboxed", "cols": 80, "rows": 24,
+                }),
+            )
+            .await;
+        assert!(spawned.get("error").is_none(), "{spawned:?}");
+        let info = rpc
+            .call(
+                METHOD_SESSION_GET,
+                serde_json::json!({ "session_id": "lead-unsandboxed" }),
+            )
+            .await;
+        assert_eq!(info["result"]["sandbox"]["kind"], "none");
+        assert!(!data_dir.join("sandbox/lead-unsandboxed.sb").exists());
+        let events = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("agents.lead-unsandboxed.spawned").unwrap(),
+                None,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].event.payload["program"],
+            script.display().to_string()
+        );
+
+        let _ = rpc
+            .call(
+                METHOD_SESSION_KILL,
+                serde_json::json!({ "session_id": "lead-unsandboxed", "grace_ms": 50 }),
+            )
+            .await;
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .expect("lead worker-sandbox test timed out");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn worker_runs_in_seatbelt_in_managed_worktree_and_keeps_mcp_hooks_and_git_working() {
+    tokio::time::timeout(Duration::from_secs(35), async {
+        let root = tempfile::Builder::new().prefix("octryx-worker-seatbelt-")
+            .tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let data_dir_tmp = tempfile::Builder::new().prefix("oxsb").tempdir_in("/tmp").unwrap();
+        let data_dir = data_dir_tmp.path().to_path_buf();
+        let worktrees = data_dir.join("worktrees");
+        let workdir = worktrees.join("worker-real");
+        let other_worktree = worktrees.join("other-worker");
+        let tmpdir = root.path().join("fake-tmp");
+        let repo = root.path().join("repo");
+        for path in [&data_dir, &repo, &tmpdir] { fs::create_dir_all(path).unwrap(); }
+
+        run_process(Command::new("git").current_dir(&repo).args(["init", "-q", "-b", "main"]));
+        let script = repo.join("fake-worker.sh");
+        let octryx = workspace_octryx_binary();
+        write_exec(&script, &format!(r##"#!/bin/sh
+set -e
+echo changed > sandbox-change.txt
+git add sandbox-change.txt
+git -c user.name=Test -c user.email=test@example.com commit -qm worker-change
+if echo escape > "$OCTRYX_DATA_DIR/worktrees/other-worker/escape" 2>/dev/null; then exit 42; fi
+if echo escape > "$OCTRYX_DATA_DIR/octryx.db" 2>/dev/null; then exit 43; fi
+if echo escape > "$OCTRYX_DATA_DIR/sandbox/worker-real.sb" 2>/dev/null; then exit 44; fi
+printf '{{}}' | '{octryx}' --data-dir "$OCTRYX_DATA_DIR" hook pty-generic SandboxProbe
+touch sandbox-hook-ok
+cat <<'JSON' | '{octryx}' --data-dir "$OCTRYX_DATA_DIR" mcp > sandbox-mcp.jsonl
+{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"fake-worker","version":"1"}}}}}}
+{{"jsonrpc":"2.0","method":"notifications/initialized","params":{{}}}}
+{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"status","arguments":{{}}}}}}
+JSON
+grep -q 'worker-real' sandbox-mcp.jsonl
+touch sandbox-mcp-ok
+sleep 30
+"##, octryx = octryx.display()));
+        write_fake_config(&repo, &script, "os", "[\"PATH\", \"HOME\", \"TMPDIR\"]");
+        run_process(Command::new("git").current_dir(&repo).args([
+            "-c", "user.name=Test", "-c", "user.email=test@example.com", "add", "octryx.toml", "fake-worker.sh",
+        ]));
+        run_process(Command::new("git").current_dir(&repo).args([
+            "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture",
+        ]));
+        run_process(Command::new("git").current_dir(&repo).args([
+            "worktree", "add", "-q", "-b", "octryx/worker-real", workdir.to_str().unwrap(),
+        ]));
+        fs::create_dir_all(&other_worktree).unwrap();
+
+        let daemon = start_daemon_with_octryx_bin(
+            DaemonConfig { data_dir: data_dir.clone(), rebuild_projections: false }, octryx,
+        ).await.unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), std::env::var("PATH").unwrap_or_default());
+        env.insert("TMPDIR".to_string(), tmpdir.display().to_string());
+        let spawned = spawn_worker(&mut rpc, &workdir, "worker-real", env).await;
+        assert!(spawned.get("error").is_none(), "{spawned:?}");
+        let profile = data_dir.join("sandbox/worker-real.sb");
+        assert!(profile.is_file(), "perfil ausente durante a sessão");
+        let profile_text = fs::read_to_string(&profile).unwrap();
+        let canonical_data = data_dir.canonicalize().unwrap();
+        let canonical_workdir = workdir.canonicalize().unwrap();
+        let daemon_home = PathBuf::from(std::env::var("HOME").expect("HOME do processo de teste"))
+            .canonicalize()
+            .unwrap();
+        let deny_rule = format!("(deny file-write* (subpath \"{}\"))", canonical_data.display());
+        let allow_rule = format!("(allow file-write* (subpath \"{}\"))", canonical_workdir.display());
+        let home_cache_allow = format!("(allow file-write* (subpath \"{}/.cache\"))", daemon_home.display());
+        let deny_at = profile_text.find(&deny_rule).unwrap();
+        let allow_at = deny_at + profile_text[deny_at..].find(&allow_rule).unwrap();
+        assert!(deny_at < allow_at, "workdir não foi liberado depois do data_dir");
+        assert!(profile_text.contains(&home_cache_allow), "HOME herdado não entrou no perfil: {home_cache_allow}");
+
+        wait_for(&workdir.join("sandbox-hook-ok")).await;
+        wait_for(&workdir.join("sandbox-mcp-ok")).await;
+        assert!(workdir.join("sandbox-change.txt").is_file());
+        // O commit do worker entrou na própria branch (os marcadores do teste ficam fora do commit).
+        let last = run_process(Command::new("git").current_dir(&workdir).args(["log", "-1", "--format=%s", "octryx/worker-real"]));
+        assert_eq!(String::from_utf8_lossy(&last.stdout).trim(), "worker-change");
+        let tracked = run_process(Command::new("git").current_dir(&workdir).args(["ls-files", "--error-unmatch", "sandbox-change.txt"]));
+        assert!(tracked.status.success(), "sandbox-change.txt não foi commitado");
+
+        let info = rpc.call(METHOD_SESSION_GET, serde_json::json!({ "session_id": "worker-real" })).await;
+        assert_eq!(info["result"]["sandbox"]["kind"], "macos-seatbelt");
+        assert_eq!(info["result"]["workdir"], workdir.display().to_string());
+        let _ = rpc.call(METHOD_SESSION_KILL, serde_json::json!({ "session_id": "worker-real", "grace_ms": 100 })).await;
+        wait_absent(&profile).await;
+        daemon.shutdown().await.unwrap();
+    }).await.expect("worker Seatbelt integration timed out");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn reassigned_worker_commits_to_previous_head_branch_under_seatbelt() {
+    tokio::time::timeout(Duration::from_secs(35), async {
+        let root = tempfile::Builder::new()
+            .prefix("octryx-worker-reassigned-seatbelt-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let data_dir_tmp = tempfile::Builder::new().prefix("oxsb").tempdir_in("/tmp").unwrap();
+        let data_dir = data_dir_tmp.path().to_path_buf();
+        let repo = root.path().join("repo");
+        let worktrees = data_dir.join("worktrees");
+        let workdir = worktrees.join("old-worker");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&worktrees).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        run_process(Command::new("git").current_dir(&repo).args(["init", "-q", "-b", "main"]));
+        run_process(Command::new("git").current_dir(&repo).args(["config", "user.name", "Test"]));
+        run_process(Command::new("git").current_dir(&repo).args([
+            "config", "user.email", "test@example.com",
+        ]));
+        let script = repo.join("fake-reassigned-worker.sh");
+        write_exec(
+            &script,
+            "#!/bin/sh\nset -e\nprintf reassigned > reassigned-commit.txt\ngit add reassigned-commit.txt\ngit commit -qm 'reassigned worker commit'\nprintf done > reassigned-commit-ok\nsleep 30\n",
+        );
+        write_fake_config(&repo, &script, "os", "[\"PATH\"]");
+        run_process(Command::new("git").current_dir(&repo).args([
+            "add", "fake-reassigned-worker.sh", "octryx.toml",
+        ]));
+        run_process(Command::new("git").current_dir(&repo).args(["commit", "-qm", "fixture"]));
+        let previous_branch = "octryx/old-worker";
+        run_process(Command::new("git").current_dir(&repo).args([
+            "worktree", "add", "-q", "-b", previous_branch, workdir.to_str().unwrap(),
+        ]));
+
+        let octryx = workspace_octryx_binary();
+        let daemon = start_daemon_with_octryx_bin(
+            DaemonConfig {
+                data_dir: data_dir.clone(),
+                rebuild_projections: false,
+            },
+            octryx,
+        )
+        .await
+        .unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), std::env::var("PATH").unwrap_or_default());
+        let spawned = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "fake", "role": "worker", "workdir": workdir,
+                    "session_id": "worker-new", "env": env, "cols": 80, "rows": 24,
+                    "managed_worktree": true,
+                }),
+            )
+            .await;
+        assert!(spawned.get("error").is_none(), "{spawned:?}");
+
+        let profile = data_dir.join("sandbox/worker-new.sb");
+        assert!(profile.is_file(), "perfil ausente durante a sessão reatribuída");
+        let profile_text = fs::read_to_string(&profile).unwrap();
+        let canonical_common = repo.join(".git").canonicalize().unwrap();
+        let old_branch_rule = format!(
+            "(allow file-write* (literal \"{}/refs/heads/{}\"))",
+            canonical_common.display(),
+            previous_branch
+        );
+        assert!(
+            profile_text.contains(&old_branch_rule),
+            "perfil não liberou branch do HEAD anterior: {old_branch_rule}"
+        );
+        assert!(!profile_text.contains("refs/heads/octryx/worker-new"));
+
+        wait_for(&workdir.join("reassigned-commit-ok")).await;
+        let branch = run_process(
+            Command::new("git")
+                .current_dir(&workdir)
+                .args(["branch", "--show-current"]),
+        );
+        assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), previous_branch);
+        let log = run_process(
+            Command::new("git")
+                .current_dir(&workdir)
+                .args(["log", "-1", "--format=%s"]),
+        );
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "reassigned worker commit");
+
+        let _ = rpc
+            .call(
+                METHOD_SESSION_KILL,
+                serde_json::json!({ "session_id": "worker-new", "grace_ms": 100 }),
+            )
+            .await;
+        wait_absent(&profile).await;
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .expect("reassigned worker Seatbelt test timed out");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn worker_sandbox_os_rejects_injected_missing_sandbox_exec() {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("data");
+    let workdir = root.path().join("work");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    let script = workdir.join("fake.sh");
+    write_exec(&script, "#!/bin/sh\nsleep 30\n");
+    write_fake_config(&workdir, &script, "os", "[\"PATH\"]");
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data_dir.clone(),
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    daemon
+        .sessions()
+        .set_sandbox_exec_path_for_test(Some(root.path().join("example-missing-sandbox-exec")));
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let result = spawn_worker(&mut rpc, &workdir, "worker-os-missing", BTreeMap::new()).await;
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sandbox-exec executável")
+    );
+    assert!(!data_dir.join("sandbox/worker-os-missing.sb").exists());
+    daemon.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn workspace_octryx_binary() -> PathBuf {
+    // O `octryx` (crate octryx-cli) fica ao lado do `octryxd` no diretório de saída do cargo.
+    let octryx = Path::new(env!("CARGO_BIN_EXE_octryxd")).with_file_name("octryx");
+    assert!(
+        octryx.is_file(),
+        "binário octryx ausente em {}; rode a suíte do workspace (cargo test --workspace)",
+        octryx.display()
+    );
+    octryx
+}
+
+#[cfg(target_os = "macos")]
+fn run_process(command: &mut Command) -> std::process::Output {
+    use std::process::Stdio;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                status.success(),
+                "processo de fixture falhou: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return output;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("processo de fixture excedeu timeout");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn wait_for(path: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout aguardando {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn wait_absent(path: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout aguardando remoção de {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Codex e agy aplicam o próprio seatbelt, que não aninha no do Octryx: no sandbox de SO o
+/// daemon precisa entregar os argumentos já ajustados pelo adapter (`-s danger-full-access` e
+/// `enableTerminalSandbox: false`). Prova pelo evento `spawned`, com programas falsos.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn os_sandbox_turns_off_the_harness_own_sandbox_for_codex_and_agy_workers() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let root = tempfile::Builder::new()
+            .prefix("oxsa")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let data_dir = root_path.join("d");
+        let workdir = root_path.join("w");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        run_process(Command::new("git").current_dir(&workdir).args(["init", "-q", "-b", "main"]));
+        let script = root_path.join("fake-harness.sh");
+        write_exec(&script, "#!/bin/sh\nsleep 30\n");
+        fs::write(
+            workdir.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[policy]\nworker_sandbox = \"os\"\n\n\
+                 [agents.codex]\ncommand = \"{s}\"\nadapter = \"codex\"\nenv_allow = [\"PATH\", \"HOME\"]\n\n\
+                 [agents.agy]\ncommand = \"{s}\"\nadapter = \"antigravity\"\nenv_allow = [\"PATH\", \"HOME\"]\n",
+                s = script.display()
+            ),
+        )
+        .unwrap();
+
+        let daemon = start_daemon(DaemonConfig {
+            data_dir: data_dir.clone(),
+            rebuild_projections: false,
+        })
+        .await
+        .unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let env: BTreeMap<String, String> = [("HOME", root_path.join("home"))]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.display().to_string()))
+            .collect();
+        for (profile, sid) in [("codex", "w-codex"), ("agy", "w-agy")] {
+            let spawned = rpc
+                .call(
+                    METHOD_SESSION_SPAWN,
+                    serde_json::json!({
+                        "profile": profile, "role": "worker", "workdir": workdir,
+                        "session_id": sid, "env": env, "cols": 80, "rows": 24,
+                    }),
+                )
+                .await;
+            assert!(spawned.get("error").is_none(), "{profile}: {spawned:?}");
+            let events = daemon
+                .bus()
+                .list(
+                    &SubjectFilter::parse(&format!("agents.{sid}.spawned")).unwrap(),
+                    None,
+                    10,
+                )
+                .await
+                .unwrap();
+            let payload = &events[0].event.payload;
+            assert_eq!(payload["sandbox"]["kind"], "macos-seatbelt", "{profile}");
+            let args: Vec<String> = payload["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_string())
+                .collect();
+            if profile == "codex" {
+                let pos = args.iter().position(|a| a == "-s").expect("codex sem -s");
+                assert_eq!(args[pos + 1], "danger-full-access", "{args:?}");
+                assert!(!args.iter().any(|a| a == "workspace-write"), "{args:?}");
+                assert!(!args.iter().any(|a| a.starts_with("sandbox_workspace_write.")), "{args:?}");
+                assert!(args.windows(2).any(|a| a == ["--ask-for-approval", "never"]), "{args:?}");
+            } else {
+                let pos = args.iter().position(|a| a == "--settings").expect("agy sem --settings");
+                let settings: Value = serde_json::from_str(&args[pos + 1]).unwrap();
+                assert_eq!(settings["enableTerminalSandbox"], Value::Bool(false), "{settings}");
+            }
+            let _ = rpc
+                .call(
+                    METHOD_SESSION_KILL,
+                    serde_json::json!({ "session_id": sid, "grace_ms": 50 }),
+                )
+                .await;
+        }
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .expect("harness own sandbox test timed out");
+}

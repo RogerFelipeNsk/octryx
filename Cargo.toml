@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/octryx-core",
+  "crates/octryx-bus",
+  "crates/octryxd",
+  "crates/octryx-cli",
+  "crates/octryx-pty",
+  "crates/octryx-adapters",
+  "crates/octryx-checks",
+]
+exclude = ["spikes", "spikes/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = ""
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+octryx-core = { path = "crates/octryx-core" }
+octryx-bus = { path = "crates/octryx-bus" }
+octryx-pty = { path = "crates/octryx-pty" }
+octryx-adapters = { path = "crates/octryx-adapters" }
+octryx-checks = { path = "crates/octryx-checks" }
+
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+futures = "0.3"
+globset = "0.4"
+nix = { version = "0.29", features = ["signal", "process", "term", "fs", "socket"] }
+portable-pty = "0.9"
+regex = "1"
+rusqlite = { version = "0.34", features = ["bundled"] }
+schemars = { version = "0.8", features = ["chrono"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ulid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+vt100 = "0.18"

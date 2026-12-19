@@ -1,0 +1,150 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Task",
+  "description": "Contrato de trabalho de uma task (§7).",
+  "type": "object",
+  "required": [
+    "acceptance",
+    "allowed_paths",
+    "goal",
+    "id"
+  ],
+  "properties": {
+    "acceptance": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "allowed_paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "assignee": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Participant"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "base_ref": {
+      "default": "main",
+      "type": "string"
+    },
+    "checks": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "context": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "goal": {
+      "type": "string"
+    },
+    "id": {
+      "$ref": "#/definitions/TaskId"
+    },
+    "limits": {
+      "default": {
+        "max_minutes": 45,
+        "max_rounds": 3,
+        "max_total_minutes": 120
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/Limits"
+        }
+      ]
+    },
+    "parent": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "repo": {
+      "default": ".",
+      "type": "string"
+    },
+    "run_id": {
+      "default": null,
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RunId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Limits": {
+      "description": "Limites determinísticos de execução de uma task.",
+      "type": "object",
+      "required": [
+        "max_minutes",
+        "max_rounds",
+        "max_total_minutes"
+      ],
+      "properties": {
+        "max_minutes": {
+          "description": "Prazo máximo por rodada, em minutos (> 0).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "max_rounds": {
+          "description": "Máximo de rodadas (entre 1 e 10).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "max_total_minutes": {
+          "description": "Prazo máximo total da task, em minutos (> 0 e >= `max_minutes`).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Participant": {
+      "title": "Participant",
+      "description": "Participante do Octryx: 'core', 'human' ou identificador de agente.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "RunId": {
+      "title": "RunId",
+      "description": "Identificador único de uma run (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, sem ponto).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "TaskId": {
+      "title": "TaskId",
+      "description": "Identificador único de uma task (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, sem ponto).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    }
+  }
+}

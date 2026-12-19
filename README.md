@@ -1,0 +1,345 @@
+<p align="center">
+  <img src="assets/capa.png" alt="Octryx — Agent Orchestration" width="100%">
+</p>
+
+<h1 align="center">Octryx</h1>
+
+<p align="center">
+  <img src="assets/logo.png" alt="Octryx" width="72"><br>
+  <strong>Command the swarm.</strong><br>
+  <em>A local runtime that coordinates terminal-based AI agents on one problem.</em>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/status-v1-7c3aed?style=flat-square" alt="Status: v1">
+</p>
+
+---
+
+Octryx is a local orchestration runtime for AI coding agents. You pick any supported harness as **lead**. The lead plans and delegates; workers execute in visible terminals; a oneshot reviewer scores each delivery; a deterministic core owns state, checks, limits and security.
+
+It is **vendor-agnostic**. Claude Code, Codex CLI and Antigravity (`agy`) are first-class. Other CLIs can run through the generic PTY adapter.
+
+> [!NOTE]
+> This README describes **what the v1 binary actually does**. The living design, including the decision log, is in [`docs/architecture.md`](docs/architecture.md).
+
+---
+
+## Table of Contents
+
+- [Why Octryx?](#why-octryx)
+- [Install from source](#install-from-source)
+- [Quick start](#quick-start)
+- [The execution cycle](#the-execution-cycle)
+- [Pause, resume and end](#pause-resume-and-end)
+- [Prefix shortcuts](#prefix-shortcuts)
+- [Command policy and approvals](#command-policy-and-approvals)
+- [Inspecting runs](#inspecting-runs)
+- [Diagnosing the environment](#diagnosing-the-environment)
+- [Security model](#security-model)
+- [Project status](#project-status)
+- [Contributing](#contributing)
+- [License](#license)
+
+---
+
+## Why Octryx?
+
+Capable agents that live in a terminal keep multiplying: Claude Code, Codex CLI, Antigravity, and others. Each one is strong on its own and isolated in its own loop. Coordinating several of them by hand — copying output, tracking who owns what, stitching results — works for two agents and falls apart at five.
+
+Octryx treats agents as **components of a coordinated run**:
+
+- one **lead** in the terminal you already use;
+- **workers** in managed git worktrees, each on its own branch;
+- a **reviewer** that only reads and returns a structured verdict;
+- a **core** that never trusts agent output as instructions.
+
+Agents talk through typed events and MCP tools. The human can watch, take over, approve a command, pause the run or kill everything.
+
+## Install from source
+
+Rust (stable) and the harness CLIs you want to use (`claude`, `codex`, `agy`).
+
+```bash
+git clone <this-repository>
+cd octryx
+cargo build --release --workspace
+```
+
+The binaries land in `target/release/octryx` (CLI and launcher) and `target/release/octryxd` (daemon). Put that directory on `PATH`, or invoke them by path.
+
+Build and test the tree with `scripts/check.sh`.
+
+## Quick start
+
+From a git repository:
+
+```bash
+octryx init
+```
+
+That writes `octryx.toml` with the default profiles (`claude`, `codex`, `agy`, `kiro`, `cursor`), policy, guardrails and notify settings. Commit it on the base branch so later diffs stay in scope.
+
+Start a lead. Profile names (`claude`, `codex`, `agy`, `kiro`, `cursor`, or any other key in `octryx.toml`) are a clap *external subcommand*: they are not listed under `octryx --help` Commands. The launcher starts `octryxd` if needed, spawns the harness in a PTY, and intercepts `Ctrl-]`:
+
+```bash
+octryx claude
+```
+
+`octryx shell-init --help` documents the wrapper `claude --octryx` → `octryx claude`. To keep typing that in a shell that already wraps the CLI:
+
+```bash
+# zsh / bash / fish; omit the argument to use $SHELL
+eval "$(octryx shell-init)"
+claude --octryx
+```
+
+`octryx spawn`, `octryx attach` and `octryx sessions` exist for the same sessions if you are not using the launcher.
+
+### `/dispatch`
+
+Inside the lead harness, `/dispatch` is a slash command Octryx injects for the session. The lead fills in the task contract (`goal`, `acceptance`, `allowed_paths`, `checks`) and calls the MCP tools `create_task` and `spawn_agent`. The core validates the contract; an incomplete one is rejected with the reason.
+
+Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx/<session>`. The worktree stays after the session for a human merge.
+
+## The execution cycle
+
+A worker delivers by committing. The `post-commit` hook (or the MCP tool `submit`) signals the core:
+
+1. **Checks** run (`octryx-checks`): allowed-path scope, secret/personal-data scan, then the commands in the task contract.
+2. Checks fail → the task returns to the worker with `.octryx/feedback.md` in the inbox.
+3. Checks pass → a **oneshot reviewer** (read-only tools) writes a verdict.
+4. `approved` → the task is done. `changes_requested` → another round. Too many rounds, no progress, oscillation or a time budget → **escalated** to the human.
+
+`octryx task show TASK-101` prints the projected state plus the last checks and verdict. `octryx task status TASK-101` is the short form. `octryx task create -f example/task.json`, `octryx task assign`, `octryx task cancel` and `octryx task resume TASK-101 --reason "retry after fixing the blocker"` are the human-side commands. Resume is limited to `ESCALATED` and `BLOCKED` tasks; it starts a new guardrail epoch.
+
+## Pause, resume and end
+
+A run can stop in the middle of a round without losing the worktree or pending inbox messages.
+
+| Action | How |
+| --- | --- |
+| Pause | `octryx pause` (optional run id), `Ctrl-] p`, lead slash `/pause`, or MCP `pause_run` |
+| Resume | `octryx claude --resume` (latest paused run in this directory) or `octryx claude --resume run-sess-lead` |
+| End | `octryx end run-sess-lead`, lead slash `/end`, or MCP `end_run` |
+
+Pause asks each agent for a handoff, snapshots worktrees onto `refs/octryx/checkpoints/…` without touching the working tree, and records a manifest. Resume prefers native harness resume (`claude --resume`, `codex resume`, `agy --conversation`) and falls back to a briefing file. After a daemon crash the run is recovered as paused (`daemon_crash`) and can be resumed the same way.
+
+`octryx runs` lists active runs; `octryx runs --all` includes ended ones. `octryx stop --all` is the kill switch for every live session.
+
+## Prefix shortcuts
+
+The launcher owns the lead PTY and intercepts `Ctrl-]` (configurable as `[ui] prefix_key` in `octryx.toml`). These keys never go to the harness:
+
+| Key | Action |
+| --- | --- |
+| `Ctrl-] 0` | Back to the lead |
+| `Ctrl-] 1`…`9` | Show worker N (creation order) |
+| `Ctrl-] l` | Session list overlay |
+| `Ctrl-] a` | Oldest pending approval; `y` / `n` |
+| `Ctrl-] e` | Last 30 events of the run; any key returns |
+| `Ctrl-] t` | Pick a session by number and attach; `Ctrl-] t` again returns to the lead |
+| `Ctrl-] p` | Pause the run |
+| `Ctrl-] d` | Detach without killing the session |
+| `Ctrl-] Ctrl-]` | Send a literal `Ctrl-]` to the harness |
+
+Closing an overlay restores the session screen. Watching a worker is not take-over; `Ctrl-] t` is the explicit attach.
+
+In another terminal, `octryx attach sess-w1` connects to the same PTY. Detach does not end the session.
+
+## Command policy and approvals
+
+Before a worker runs a matching tool, a pre-execution hook asks the core. `[policy]` in `octryx.toml` decides:
+
+- **deny** — blocked (destructive git, `sudo`, touching harness config dirs, …);
+- **ask** — queued for a human;
+- **allow** — runs.
+
+Ask opens a pending request. Decide it with:
+
+```bash
+octryx approvals
+octryx approve appr-1 --note "one-off checkout"
+octryx deny appr-1 --note "stay on the task branch"
+```
+
+or with `Ctrl-] a` in the launcher (`y` / `n`). With no decision before `approval_timeout_seconds` (default 120), the hook denies. Pause, end of run or end of session also deny outstanding asks.
+
+The harness hook timeout is `approval_timeout_seconds + 15` so the wait does not expire first. Without a daemon, the hook does not block (static deny lists on the harness still apply).
+
+## Inspecting runs
+
+```bash
+octryx status                          # daemon ping
+octryx sessions [--all]
+octryx sessions show sess-w1
+octryx task show TASK-101
+octryx events list --filter 'tasks.TASK-101.>' --limit 50
+octryx events tail --filter '>'
+octryx runs [--all]
+```
+
+`--json` is global. Event subjects and payloads are data: treat agent-written text as untrusted.
+
+`octryx sessions` includes `warning` when a harness reports an operational problem. A common cause is a global hook resolving an outdated binary earlier in `PATH` (for example, an old `rtk`); `octryx doctor` helps identify missing or duplicate hook commands.
+
+## Diagnosing the environment
+
+Run `octryx doctor` before a run to check harness versions and duplicate binaries in `PATH`, global Claude Code and Codex hooks, the local `[notify]` command, the daemon socket and data directory, and pending folder-trust entries. It works with the daemon running or stopped. The table hides successful hook and duplicate checks by default; use `--verbose` to show them. `--json` always returns every check with `check`, `status` (`ok`, `aviso`, `erro`) and `detail`. Exit code `0` means no errors; `1` means at least one error. Warnings do not change the exit code.
+
+## Security model
+
+Octryx is a **local, same-user** runtime. It is not a sandbox, a container or a multi-tenant service.
+
+**What v1 does:**
+
+- Agents authenticate to `octryx mcp` with a per-session token (`OCTRYX_SESSION_TOKEN`). The MCP catalog is role-based: workers cannot create tasks, spawn agents, pause/end the run or approve work.
+- The core, not the lead, transitions task state. Worker-written messages are marked as data, not instructions.
+- Command policy (deny / ask / allow) plus harness-side deny lists. Human approval for `ask`.
+- Workers in managed worktrees get their own branch. Merge to the main line is a human step after `approved`.
+- On macOS, every worker, the oneshot reviewer and task checks run inside Seatbelt. Workers and checks can write in the worktree; the reviewer cannot. Workers can update only their own managed branch in the shared Git directory.
+- `env_allow` per profile; reviewer sessions are oneshot and read-only.
+- Secret and personal-data scan on every delivery (`scripts/check-sensitive.sh` equivalent). Example paths such as `/Users/example/project` are allowed in docs and tests.
+- Process groups and `octryx stop --all` so children are not left behind.
+- Unix socket of the Control API is local to the user. EXEC-009 identifies the calling process so a session cannot perform human actions (cancel, kill, attach, kill switch, resume/end another run, decide approvals).
+- Folder trust entries written by Octryx are recorded in the data directory. Outside a run they are removed when the session ends; inside a run they remain trusted through pauses and daemon restarts, then are removed by `run.end`.
+
+### Guardrails by harness and role
+
+The guardrails are not the same for every harness, because each one exposes different hooks. Read this table before you pick a lead.
+
+| Harness | Lead | Worker | Reviewer (oneshot) |
+| --- | --- | --- | --- |
+| **Claude Code** | Static deny list (`permissions.deny`) + pre-execution hook: `[policy]` deny / ask / allow with the approval queue | macOS Seatbelt plus the git guard | `--permission-mode plan`, tools `Read`, `Grep`, `Glob`, plus macOS Seatbelt |
+| **Codex** | **Codex sandbox** `-s workspace-write` (default, `[policy] codex_lead_sandbox`) with the git directory writable. **No** `[policy]` rules: Codex has no pre-execution hook | macOS Seatbelt plus the git guard. Inside Seatbelt, Codex uses `-s danger-full-access --ask-for-approval never`: its sandbox cannot nest and it cannot wait for approval | `codex exec -s read-only` plus macOS Seatbelt |
+| **agy** | Static deny list (`--settings`) + pre-execution hook with `[policy]` and the approval queue | macOS Seatbelt plus the git guard | `agy --mode plan` plus macOS Seatbelt |
+| **Kiro** | `preToolUse` hook: `[policy]` deny / ask / allow with the approval queue (deny exits 2) | macOS Seatbelt plus the git guard | Dedicated read-only agent (tools `read`, `grep`, `glob`) plus macOS Seatbelt |
+| **Cursor / generic PTY** | None (only `env_allow`) | macOS Seatbelt plus the git guard | Not supported: set `[roles.reviewer] profile` to another harness |
+
+What each protection means:
+
+- **Static deny list**: destructive patterns written into the harness settings for the session. The harness enforces it.
+- **Pre-execution hook with policy**: `octryx hook` asks the daemon before a matching tool runs. `deny` blocks, `ask` waits for a human (see [Command policy and approvals](#command-policy-and-approvals)), `allow` runs.
+- **Codex sandbox**: the operating-system sandbox of Codex. It is the only protection a Codex session gets beyond the git guard.
+- **Git guard**: workers in managed worktrees can update only their own branch (`reference-transaction` hook driven by `OCTRYX_ALLOWED_REF`). It is a safety net, not a boundary: `env -u OCTRYX_ALLOWED_REF git …` bypasses it.
+
+#### macOS Seatbelt for workers, review and checks
+
+On macOS, Octryx wraps every worker, oneshot reviewer and task check with `sandbox-exec`. Workers can write in their worktree and on their own branch; checks can write in the worktree and temporary folders; the reviewer can write in temporary folders and the configured harness state directories, but not in the worktree. Other worktrees and the Octryx data directory stay protected. The Worker profile allows only the literal `.git/packed-refs.lock` needed by Git 2.44; it does not allow `.git/packed-refs` or renaming a lock over that file. A worker could leave an orphan lock that blocks later ref operations until someone removes it, but this does not let the worker move refs. On other operating systems, `worker_sandbox = "auto"` leaves these processes unsandboxed.
+
+The git directory of the repository is closed too, even when it sits under a writable root such as `/tmp`: only the worker's own branch ref, its reflog, its worktree folder, `objects/` and the lock above are reopened.
+
+macOS does not nest Seatbelt profiles, so harnesses that sandbox their own commands are adjusted inside the Octryx profile. Codex workers start with `-s danger-full-access`. agy gets `enableTerminalSandbox: false` in `--settings`. agy 1.6.1 ignores that key: its first command attempt fails while it sets up its own sandbox, then it retries in its bypass mode, still inside the Octryx profile.
+
+Kiro uses a session agent in `.kiro/agents/octryx-<role>.json` in the worktree, in the Kiro V3 native format. Octryx removes it at session end and does not write agent or trust settings under `~/.kiro/`. On resume, Kiro reuses the agent stored in the conversation, so the file name is per role; Octryx waits for Kiro to release the previous conversation before resuming it.
+
+If your agent keeps its state outside the folders Octryx knows, add that folder to `sandbox_writable`. Example: `cursor-agent` installed as another agent's binary that writes `~/.grok`.
+
+The Seatbelt profile does not restrict network access, CPU use, general disk reads or cloud spend. It limits writes and configured sensitive reads; it is not a container or a multi-user boundary.
+
+Configure the sandbox in `octryx.toml`:
+
+```toml
+[policy]
+worker_sandbox = "auto"       # auto | os | none
+sandbox_deny_read = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc"]
+
+[agents.custom]
+sandbox_writable = ["~/.my-agent-state"]
+```
+
+Add only the extra state folders the harness needs to `sandbox_writable`. Set `worker_sandbox = "none"` to run workers, review and checks without the Octryx Seatbelt wrapper.
+
+#### Codex as lead
+
+`octryx codex` starts the lead with `-s workspace-write`; the repository's git directory is a writable root, so the lead can still commit and merge. Writes outside the workspace are refused by the sandbox. Change it in `octryx.toml` (`octryx init` writes the key commented out):
+
+```toml
+[policy]
+codex_lead_sandbox = "workspace-write"   # default; or "read-only" or "none"
+```
+
+- `read-only`: the lead can read but not write, so it cannot commit or merge itself.
+- `none`: Octryx adds no sandbox flag, so the lead runs with whatever your own Codex configuration says. Use it only if you accept that no `[policy]` rule applies to Codex.
+- If you pass `-s`, `--sandbox`, `--full-auto` or `--dangerously-bypass-approvals-and-sandbox` yourself (`octryx codex -s read-only`), Octryx does not add its own flag and logs a warning. Your flag always wins.
+- The default sandbox has no network. To allow it, pass the Codex override yourself: `octryx codex -c sandbox_workspace_write.network_access=true`.
+- Octryx passes `-c mcp_servers.octryx.default_tools_approval_mode="approve"` for both lead and worker so Octryx MCP tools do not request approval on every call. This is safe because the daemon rejects human actions from inside a session. Override it by passing your own `mcp_servers.octryx.default_tools_approval_mode` key.
+
+Inside the Codex sandbox, shell commands cannot connect to the daemon socket, so `octryx task show` and friends fail there. They exit non-zero with `the harness sandbox blocks the Octryx socket; use the Octryx MCP tools (e.g. /status, /dispatch) instead of the CLI` (the message is in Portuguese in the binary: `o sandbox do harness bloqueia o socket do Octryx; use as tools MCP do Octryx (ex.: /status, /dispatch) em vez da CLI`). Use the slash commands (`/dispatch`, `/ask`, `/status`, `/pause`, `/end`) or run the CLI from another terminal.
+
+#### Pause with Codex
+
+A paused agent should write `.octryx/handoff.md` and call the `handoff_done` tool. If the agent writes the file and goes back to the prompt without calling the tool (Codex often does), the daemon treats the file as the handoff, so the pause no longer waits for `grace_seconds`.
+
+For Codex and Claude sessions, Octryx can deliver the pause instruction during an active turn. The daemon waits for the handoff file or for the session to settle idle; agents that cannot accept input while busy receive the instruction at the next idle prompt.
+
+**What v1 does not guarantee:**
+
+- Isolation from the OS user that started the daemon. A process with that uid that is *not* inside an agent session can still talk to the socket. Treat the machine as single-user.
+- Protection against a harness that the human has already granted broad permissions.
+- A sandbox of the operating system on platforms other than macOS. On macOS, Seatbelt limits writes for workers, review and checks; it does not restrict general disk reads or network access.
+- Network, CPU or cloud-spend caps beyond the configured time/round guardrails.
+- Windows / ConPTY.
+- Automatic merge of worker branches.
+
+Agent output that flows to another agent is untrusted input. Prompt injection is part of the threat model; the reviewer is anchored on the contract and the diff, not on the worker's narrative.
+
+## Project status
+
+| Phase | What shipped |
+| --- | --- |
+| 0 — Discovery | Harness matrix for Claude Code, Codex, Antigravity ([`docs/research/`](docs/research/)) |
+| 1 — Core | Task state machine, embedded SQLite event bus, `octryxd`, `octryx` CLI ([report](docs/reports/fase-1-core-bus.md)) |
+| 2 — Sessions | PTY sessions, adapters, attach, hooks, startup dialogs ([report](docs/reports/fase-2c-fechamento.md)) |
+| 3 — Communication | MCP server, inbox/ask/reply, `/dispatch`, managed worktrees ([report](docs/reports/fase-3-comunicacao.md)) |
+| 4a — Cycle | Commit → checks → oneshot review → approved / changes / escalated ([report](docs/reports/fase-4a-ciclo.md)) |
+| 4b — Pause | Pause, checkpoint, resume (including another lead harness), end, crash recovery ([report](docs/reports/fase-4b-pausa.md)) |
+| Post-v1 — Codex lead | Codex lead sandbox, MCP tools without approval prompts in Codex, pause instruction delivered mid-turn ([report](docs/reports/exec-010-codex-lead.md)) |
+| Post-v1 — Robustness | Harness versions revalidated, `octryx task resume` with worker reassignment, trust cleanup after a daemon crash, repeatable real pause/resume script ([report](docs/reports/exec-011-robustez.md)) |
+| Post-v1 — Real-validation findings | `octryx doctor`, broken global hook warning, folder trust kept for the whole run, `run_id` in the MCP `status` tool ([report](docs/reports/exec-012-achados.md)) |
+| Post-v1 — OS sandbox | macOS Seatbelt for workers, oneshot review and checks, validated with the four harnesses ([report](docs/reports/exec-013-sandbox.md)) |
+| Post-v1 — Kiro CLI | Kiro as lead, worker and reviewer with `[policy]`, OS sandbox and native resume; agy MCP tools fixed; Codex workers never wait for approval inside the sandbox ([report](docs/reports/exec-014-kiro.md)) |
+| Next | Tauri desktop app (phase 5). See the [roadmap](docs/architecture.md#19-roadmap-e-critérios-de-saída) |
+
+**v1 is complete** with EXEC-009: Control API caller identification, the human approval queue wired end-to-end, a git ref guard on managed worktrees, the `Ctrl-] a/e/t` shortcuts, and this README ([report](docs/reports/v1-fechamento.md)).
+
+```mermaid
+flowchart LR
+    Human(["Human"]) --> Lead["Lead PTY<br/>octryx claude"]
+    Lead --> Daemon["octryxd"]
+    Daemon --> Bus[(Event bus)]
+    Daemon --> W1["Worker PTY"]
+    Daemon --> W2["Worker PTY"]
+    Daemon --> Rev["Oneshot reviewer"]
+    W1 --> WT1["worktree + branch"]
+    W2 --> WT2["worktree + branch"]
+    Lead -. MCP .-> Daemon
+    W1 -. MCP .-> Daemon
+```
+
+Code lives under [`crates/`](crates/): `octryx-core`, `octryx-bus`, `octryx-pty`, `octryx-adapters`, `octryx-checks`, `octryxd`, `octryx-cli`.
+
+## Contributing
+
+Useful work right now is against the v1 surface: adapters as harnesses change, deterministic tests, threat-model gaps, and reports in `docs/reports/`. The real-session driver and its fake-harness self-test are documented in [`scripts/real/`](scripts/real/README.md). Open an issue to start a discussion.
+
+---
+
+<p align="center">
+  <img src="assets/icon.png" alt="Octryx mascot" width="120">
+</p>
+
+<p align="center">
+  Many agents, one coordination layer.<br>
+  Visible terminals. A deterministic core. A human still in charge.
+</p>
+
+<p align="center">
+  <strong>Octryx — Command the swarm.</strong>
+</p>
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Octryx by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

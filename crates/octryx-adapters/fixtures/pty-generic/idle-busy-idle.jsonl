@@ -1,0 +1,4 @@
+# Fixture sintético do pty-generic. Prompt `$` no fim da linha, saída, silêncio de 1000ms.
+{"t_ms":0,"kind":"screen","data":{"text":"ready\n$","cursor":[1,1]}}
+{"t_ms":50,"kind":"output","data":"working"}
+{"t_ms":800,"kind":"silence","data":{"ms":1000}}

@@ -1,0 +1,87 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 spikes/harness-probes/common/hook_recorder.py SessionStart spikes/harness-probes/claude-code/out/hooks.jsonl"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 spikes/harness-probes/common/hook_recorder.py UserPromptSubmit spikes/harness-probes/claude-code/out/hooks.jsonl"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 spikes/harness-probes/common/hook_recorder.py PreToolUse spikes/harness-probes/claude-code/out/hooks.jsonl"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 spikes/harness-probes/common/hook_recorder.py PostToolUse spikes/harness-probes/claude-code/out/hooks.jsonl"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 spikes/harness-probes/common/hook_recorder.py Notification spikes/harness-probes/claude-code/out/hooks.jsonl"
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 spikes/harness-probes/common/hook_recorder.py PermissionRequest spikes/harness-probes/claude-code/out/hooks.jsonl"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 spikes/harness-probes/common/hook_recorder.py Stop spikes/harness-probes/claude-code/out/hooks.jsonl"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 spikes/harness-probes/common/hook_recorder.py SessionEnd spikes/harness-probes/claude-code/out/hooks.jsonl"
+          }
+        ]
+      }
+    ]
+  }
+}

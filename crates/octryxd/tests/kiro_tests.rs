@@ -1,0 +1,196 @@
+//! Kiro pelo daemon com um `kiro-cli` falso: o script lê o agente da sessão gerado pelo
+//! adapter (`.kiro/agents/octryx-<sessão>.json`), roda os comandos de hook dele com os
+//! payloads medidos no Kiro 3.8.2 e grava os códigos de saída.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use octryx_core::api::{METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_SPAWN};
+use octryxd::{DaemonConfig, start_daemon_with_octryx_bin};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+struct RpcClient {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+    next_id: u64,
+}
+
+impl RpcClient {
+    async fn connect(socket: &Path) -> Self {
+        let stream = UnixStream::connect(socket).await.unwrap();
+        let (reader, writer) = stream.into_split();
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            next_id: 1,
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut request = serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+        }))
+        .unwrap();
+        request.push('\n');
+        self.writer.write_all(request.as_bytes()).await.unwrap();
+        self.writer.flush().await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), self.reader.read_line(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&response).unwrap()
+    }
+}
+
+fn workspace_octryx_binary() -> PathBuf {
+    let octryx = Path::new(env!("CARGO_BIN_EXE_octryxd")).with_file_name("octryx");
+    assert!(
+        octryx.is_file(),
+        "binário octryx ausente em {}; rode a suíte do workspace (cargo test --workspace)",
+        octryx.display()
+    );
+    octryx
+}
+
+async fn wait_for(path: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout aguardando {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Script falso: acha o agente pelo `--agent <nome>`, extrai o comando de cada gatilho e
+/// roda com o payload do Kiro no stdin, gravando o código de saída em `<gatilho>.rc`.
+const FAKE_KIRO: &str = r#"#!/bin/sh
+name=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--agent" ]; then name="$2"; fi
+  shift
+done
+agent=".kiro/agents/$name.json"
+[ -f "$agent" ] || { echo "sem agente $agent" > fake-error; sleep 30; exit 1; }
+hook() {
+  trigger="$1"; payload="$2"
+  cmd=$(grep -o "\"command\": \"[^\"]*hook kiro $trigger\"" "$agent" | sed 's/^"command": "//; s/"$//')
+  [ -n "$cmd" ] || { echo "sem hook $trigger" > fake-error; return; }
+  printf '%s' "$payload" | sh -c "$cmd" > "$trigger.out" 2> "$trigger.err"
+  echo $? > "$trigger.rc"
+}
+sid='"session_id":"sess_11111111-2222-3333-4444-555555555555"'
+hook agentSpawn "{$sid,\"hook_event_name\":\"AgentSpawn\",\"cwd\":\"$PWD\"}"
+hook userPromptSubmit "{$sid,\"hook_event_name\":\"UserPromptSubmit\",\"cwd\":\"$PWD\",\"prompt\":\"oi\"}"
+touch busy-sent
+while [ ! -f go-on ]; do sleep 0.05; done
+hook preToolUse "{$sid,\"hook_event_name\":\"PreToolUse\",\"cwd\":\"$PWD\",\"tool_use_id\":\"t1\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"git push origin main\",\"description\":\"push\"}}"
+mv preToolUse.rc deny.rc; mv preToolUse.err deny.err
+hook preToolUse "{$sid,\"hook_event_name\":\"PreToolUse\",\"cwd\":\"$PWD\",\"tool_use_id\":\"t2\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"echo hi\",\"description\":\"echo\"}}"
+mv preToolUse.rc allow.rc
+hook stop "{$sid,\"hook_event_name\":\"Stop\",\"cwd\":\"$PWD\"}"
+touch fake-done
+sleep 30
+"#;
+
+async fn session_state(rpc: &mut RpcClient, sid: &str) -> Value {
+    let got = rpc
+        .call(METHOD_SESSION_GET, serde_json::json!({ "session_id": sid }))
+        .await;
+    got["result"].clone()
+}
+
+#[tokio::test]
+async fn kiro_worker_hooks_drive_state_and_policy_denies_with_exit_2() {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let root = tempfile::Builder::new()
+            .prefix("oxk")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let data_dir = root_path.join("d");
+        let workdir = root_path.join("w");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        let git = std::process::Command::new("git")
+            .current_dir(&workdir)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let script = root_path.join("kiro-cli");
+        fs::write(&script, FAKE_KIRO).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            workdir.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[policy]\nworker_sandbox = \"none\"\n\n\
+                 [agents.kiro]\ncommand = \"{}\"\nadapter = \"kiro\"\nenv_allow = [\"PATH\", \"HOME\"]\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+
+        let daemon = start_daemon_with_octryx_bin(
+            DaemonConfig {
+                data_dir: data_dir.clone(),
+                rebuild_projections: false,
+            },
+            workspace_octryx_binary(),
+        )
+        .await
+        .unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let sid = "k-worker";
+        let spawned = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "kiro", "role": "worker", "workdir": workdir,
+                    "session_id": sid, "cols": 80, "rows": 24,
+                }),
+            )
+            .await;
+        assert!(spawned.get("error").is_none(), "{spawned:?}");
+
+        wait_for(&workdir.join("busy-sent")).await;
+        assert!(!workdir.join("fake-error").exists(), "{:?}", fs::read_to_string(workdir.join("fake-error")));
+        let busy = session_state(&mut rpc, sid).await;
+        assert_eq!(busy["state"]["state"], "busy", "{busy}");
+        assert_eq!(
+            busy["native_session_id"], "sess_11111111-2222-3333-4444-555555555555",
+            "{busy}"
+        );
+
+        fs::write(workdir.join("go-on"), "").unwrap();
+        wait_for(&workdir.join("fake-done")).await;
+        assert!(!workdir.join("fake-error").exists(), "{:?}", fs::read_to_string(workdir.join("fake-error")));
+        assert_eq!(fs::read_to_string(workdir.join("deny.rc")).unwrap().trim(), "2");
+        assert!(
+            !fs::read_to_string(workdir.join("deny.err")).unwrap().trim().is_empty(),
+            "deny sem motivo no stderr"
+        );
+        assert_eq!(fs::read_to_string(workdir.join("allow.rc")).unwrap().trim(), "0");
+        let idle = session_state(&mut rpc, sid).await;
+        assert_eq!(idle["state"]["state"], "idle", "{idle}");
+
+        let _ = rpc
+            .call(
+                METHOD_SESSION_KILL,
+                serde_json::json!({ "session_id": sid, "grace_ms": 50 }),
+            )
+            .await;
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .expect("kiro daemon test timed out");
+}

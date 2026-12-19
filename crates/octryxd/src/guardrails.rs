@@ -1,0 +1,443 @@
+//! Guardrails determinísticos (§14, J6) e notificação sem shell (J7).
+
+use std::process::Stdio;
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use octryx_core::api::{TaskChecksPayload, TaskGuardrailPayload, TaskVerdictPayload};
+use octryx_core::config::{GuardrailsConfig, NotifyConfig};
+use octryx_core::{Participant, Task, TaskState, Verdict, VerdictItem};
+use tracing::warn;
+
+use octryx_core::Event;
+
+/// Resultado da avaliação de um guardrail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardrailAction {
+    /// Escala a task para `ESCALATED` (`tasks.<id>.escalated`).
+    Escalate(TaskGuardrailPayload),
+    /// Bloqueia a task e encerra a sessão (`tasks.<id>.blocked`).
+    Block(TaskGuardrailPayload),
+}
+
+/// Histórico derivado dos eventos `tasks.<id>.*` dentro da época atual (desde `started` ou
+/// último `resumed` disparado pelo humano).
+#[derive(Debug, Clone)]
+pub struct TaskEpochHistory {
+    pub epoch_started_at: DateTime<Utc>,
+    pub round_started_at: DateTime<Utc>,
+    pub previous_diff_hashes: Vec<String>,
+    pub trailing_failure_signatures: Vec<String>,
+    pub previous_verdicts: Vec<TaskVerdictPayload>,
+    pub paused_in_epoch: ChronoDuration,
+    pub paused_in_round: ChronoDuration,
+    pub pause_intervals: Vec<(DateTime<Utc>, Option<DateTime<Utc>>)>,
+}
+
+impl TaskEpochHistory {
+    /// Extrai a época atual a partir da sequência ordenada de eventos `tasks.<id>.*`.
+    #[must_use]
+    pub fn from_task_events(events: &[Event], fallback_started_at: DateTime<Utc>) -> Self {
+        let epoch_start_idx = events
+            .iter()
+            .rposition(|ev| {
+                ev.event_type == "started"
+                    || (ev.event_type == "resumed" && ev.source == Participant::Human)
+            })
+            .unwrap_or(0);
+
+        let slice = if events.is_empty() {
+            &[]
+        } else {
+            &events[epoch_start_idx..]
+        };
+
+        let epoch_started_at = slice.first().map_or(fallback_started_at, |ev| ev.ts);
+        let mut round_started_at = epoch_started_at;
+        let mut previous_diff_hashes = Vec::new();
+        let mut trailing_failure_signatures = Vec::new();
+        let mut previous_verdicts = Vec::new();
+
+        for ev in slice {
+            match ev.event_type.as_str() {
+                "started" | "resumed" => {
+                    round_started_at = ev.ts;
+                }
+                "checks.passed" => {
+                    if let Ok(payload) =
+                        serde_json::from_value::<TaskChecksPayload>(ev.payload.clone())
+                        && !payload.diff_hash.is_empty()
+                    {
+                        previous_diff_hashes.push(payload.diff_hash);
+                    }
+                    trailing_failure_signatures.clear();
+                }
+                "checks.failed" => {
+                    if let Ok(payload) =
+                        serde_json::from_value::<TaskChecksPayload>(ev.payload.clone())
+                    {
+                        if !payload.diff_hash.is_empty() {
+                            previous_diff_hashes.push(payload.diff_hash);
+                        }
+                        if let Some(sig) = payload.failure_signature {
+                            trailing_failure_signatures.push(sig);
+                        } else {
+                            trailing_failure_signatures.clear();
+                        }
+                    }
+                }
+                "changes_requested" => {
+                    if let Ok(payload) =
+                        serde_json::from_value::<TaskVerdictPayload>(ev.payload.clone())
+                    {
+                        previous_verdicts.push(payload);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            epoch_started_at,
+            round_started_at,
+            previous_diff_hashes,
+            trailing_failure_signatures,
+            previous_verdicts,
+            paused_in_epoch: ChronoDuration::zero(),
+            paused_in_round: ChronoDuration::zero(),
+            pause_intervals: Vec::new(),
+        }
+    }
+
+    /// Aplica intervalos de pausa da run para descontar o tempo pausado dos guardrails (K6).
+    #[must_use]
+    pub fn with_pause_intervals(
+        mut self,
+        intervals: &[(DateTime<Utc>, Option<DateTime<Utc>>)],
+        now: DateTime<Utc>,
+    ) -> Self {
+        self.paused_in_epoch =
+            crate::runs::compute_paused_duration(intervals, self.epoch_started_at, now);
+        self.paused_in_round =
+            crate::runs::compute_paused_duration(intervals, self.round_started_at, now);
+        self.pause_intervals = intervals.to_vec();
+        self
+    }
+}
+
+/// Avalia guardrails de tempo enquanto a task está em `IN_PROGRESS`.
+#[must_use]
+pub fn evaluate_in_progress_time(
+    now: DateTime<Utc>,
+    last_activity_at: DateTime<Utc>,
+    history: &TaskEpochHistory,
+    state: &TaskState,
+    contract: &Task,
+    config: &GuardrailsConfig,
+) -> Option<GuardrailAction> {
+    if let Some(esc) = check_total_time(
+        now,
+        history.epoch_started_at,
+        history.paused_in_epoch,
+        state.round,
+        contract,
+        config,
+    ) {
+        return Some(GuardrailAction::Escalate(esc));
+    }
+
+    let max_min = i64::from(contract.limits.max_minutes.min(config.max_minutes).max(1));
+    let round_limit = ChronoDuration::minutes(max_min);
+    let round_elapsed = (now - history.round_started_at) - history.paused_in_round;
+    let paused_since_act =
+        crate::runs::compute_paused_duration(&history.pause_intervals, last_activity_at, now);
+    let idle_elapsed = (now - last_activity_at) - paused_since_act;
+
+    if round_elapsed > round_limit {
+        return Some(GuardrailAction::Block(TaskGuardrailPayload {
+            guardrail: "round_timeout".to_string(),
+            reason: format!(
+                "rodada {} excedeu max_minutes={} ({} min decorridos)",
+                state.round,
+                max_min,
+                round_elapsed.num_minutes()
+            ),
+            round: state.round,
+        }));
+    }
+
+    if idle_elapsed > round_limit {
+        return Some(GuardrailAction::Block(TaskGuardrailPayload {
+            guardrail: "round_timeout".to_string(),
+            reason: format!(
+                "sessão sem atividade há {} min (limite max_minutes={})",
+                idle_elapsed.num_minutes(),
+                max_min
+            ),
+            round: state.round,
+        }));
+    }
+
+    None
+}
+
+/// Avalia guardrails logo após o registro de `checks.passed` ou `checks.failed`.
+///
+/// `history` deve refletir os eventos **anteriores** ao `current_checks` atual.
+#[must_use]
+pub fn evaluate_post_checks(
+    now: DateTime<Utc>,
+    history: &TaskEpochHistory,
+    state: &TaskState,
+    contract: &Task,
+    config: &GuardrailsConfig,
+    current_checks: &TaskChecksPayload,
+    checks_passed: bool,
+) -> Option<TaskGuardrailPayload> {
+    if let Some(esc) = check_total_time(
+        now,
+        history.epoch_started_at,
+        history.paused_in_epoch,
+        state.round,
+        contract,
+        config,
+    ) {
+        return Some(esc);
+    }
+
+    if !current_checks.diff_hash.is_empty()
+        && history
+            .previous_diff_hashes
+            .last()
+            .is_some_and(|prev| prev == &current_checks.diff_hash)
+    {
+        return Some(TaskGuardrailPayload {
+            guardrail: "no_progress".to_string(),
+            reason: format!(
+                "sem progresso na rodada {}: diff idêntico ao da rodada anterior ({})",
+                state.round,
+                &current_checks.diff_hash[..current_checks.diff_hash.len().min(12)]
+            ),
+            round: state.round,
+        });
+    }
+
+    if !checks_passed {
+        if let Some(ref sig) = current_checks.failure_signature {
+            let threshold = config.same_failure_threshold.max(1) as usize;
+            let mut streak = 1usize;
+            for prev_sig in history.trailing_failure_signatures.iter().rev() {
+                if prev_sig == sig {
+                    streak += 1;
+                } else {
+                    break;
+                }
+            }
+            if streak >= threshold {
+                return Some(TaskGuardrailPayload {
+                    guardrail: "repeated_failure".to_string(),
+                    reason: format!(
+                        "mesma falha repetida {streak} vezes seguidas (limite same_failure_threshold={threshold})"
+                    ),
+                    round: state.round,
+                });
+            }
+        }
+
+        if let Some(esc) = check_max_rounds(state.round, contract, config) {
+            return Some(esc);
+        }
+    }
+
+    None
+}
+
+/// Avalia guardrails logo após o registro de `changes_requested` vindo da revisão oneshot.
+///
+/// `history` deve refletir os eventos **anteriores** ao veredito atual.
+#[must_use]
+pub fn evaluate_post_verdict_changes(
+    now: DateTime<Utc>,
+    history: &TaskEpochHistory,
+    state: &TaskState,
+    contract: &Task,
+    config: &GuardrailsConfig,
+    current_verdict: &Verdict,
+) -> Option<TaskGuardrailPayload> {
+    if let Some(esc) = check_total_time(
+        now,
+        history.epoch_started_at,
+        history.paused_in_epoch,
+        state.round,
+        contract,
+        config,
+    ) {
+        return Some(esc);
+    }
+
+    if let Some(reason) = detect_oscillation(&history.previous_verdicts, current_verdict) {
+        return Some(TaskGuardrailPayload {
+            guardrail: "oscillation".to_string(),
+            reason,
+            round: state.round,
+        });
+    }
+
+    if let Some(esc) = check_max_rounds(state.round, contract, config) {
+        return Some(esc);
+    }
+
+    None
+}
+
+fn check_total_time(
+    now: DateTime<Utc>,
+    epoch_started_at: DateTime<Utc>,
+    paused_in_epoch: ChronoDuration,
+    round: u32,
+    contract: &Task,
+    config: &GuardrailsConfig,
+) -> Option<TaskGuardrailPayload> {
+    let max_total = i64::from(
+        contract
+            .limits
+            .max_total_minutes
+            .min(config.max_total_minutes)
+            .max(1),
+    );
+    let elapsed = (now - epoch_started_at) - paused_in_epoch;
+    if elapsed > ChronoDuration::minutes(max_total) {
+        Some(TaskGuardrailPayload {
+            guardrail: "total_time".to_string(),
+            reason: format!(
+                "tempo total {} min excedeu max_total_minutes={}",
+                elapsed.num_minutes(),
+                max_total
+            ),
+            round,
+        })
+    } else {
+        None
+    }
+}
+
+fn check_max_rounds(
+    round: u32,
+    contract: &Task,
+    config: &GuardrailsConfig,
+) -> Option<TaskGuardrailPayload> {
+    let limit = contract.limits.max_rounds.min(config.max_rounds).max(1);
+    if round >= limit {
+        Some(TaskGuardrailPayload {
+            guardrail: "max_rounds".to_string(),
+            reason: format!("limite de rodadas atingido ({round}/{limit})"),
+            round,
+        })
+    } else {
+        None
+    }
+}
+
+fn item_key(item: &VerdictItem) -> (u32, Option<&str>) {
+    (item.acceptance_ref, item.file.as_deref())
+}
+
+fn detect_oscillation(
+    previous_verdicts: &[TaskVerdictPayload],
+    current_verdict: &Verdict,
+) -> Option<String> {
+    let last_prev = previous_verdicts.last()?;
+
+    for cur_item in &current_verdict.items {
+        let key = item_key(cur_item);
+
+        // 1. Contradição direta com a rodada imediatamente anterior no mesmo (acceptance_ref, file).
+        if let Some(prev_item) = last_prev.verdict.items.iter().find(|p| item_key(p) == key)
+            && (prev_item.suggestion != cur_item.suggestion || prev_item.issue != cur_item.issue)
+        {
+            let file_label = cur_item.file.as_deref().unwrap_or("<geral>");
+            return Some(format!(
+                "oscilação detectada em '{file_label}' (critério {}): apontamento contradiz rodada {}",
+                cur_item.acceptance_ref, last_prev.round
+            ));
+        }
+
+        // 2. Vai-e-volta: apareceu numa rodada anterior, sumiu na última, e voltou agora.
+        let last_had_key = last_prev.verdict.items.iter().any(|p| item_key(p) == key);
+        if !last_had_key
+            && previous_verdicts[..previous_verdicts.len().saturating_sub(1)]
+                .iter()
+                .any(|v| v.verdict.items.iter().any(|p| item_key(p) == key))
+        {
+            let file_label = cur_item.file.as_deref().unwrap_or("<geral>");
+            return Some(format!(
+                "oscilação detectada em '{file_label}' (critério {}): problema voltou após ter sido aceito na rodada anterior",
+                cur_item.acceptance_ref
+            ));
+        }
+    }
+
+    None
+}
+
+/// Dispara notificação assíncrona sem shell (J7) se `event_name` estiver em `notify.on`.
+///
+/// Nunca bloqueia o chamador; falhas de execução geram apenas log `warn!`.
+pub fn dispatch_notification(
+    notify: &NotifyConfig,
+    event_name: &str,
+    title: impl Into<String>,
+    message: impl Into<String>,
+) {
+    if notify.command.is_empty() {
+        return;
+    }
+    if !notify.on.iter().any(|e| e == event_name) {
+        return;
+    }
+    let title = title.into();
+    let message = message.into();
+    let program = notify.command[0].clone();
+    let args: Vec<String> = notify.command[1..]
+        .iter()
+        .map(|arg| {
+            arg.replace("{title}", &title)
+                .replace("{message}", &message)
+        })
+        .collect();
+    let event_label = event_name.to_string();
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            run_notify_command(&program, &args, &event_label).await;
+        });
+    }
+}
+
+async fn run_notify_command(program: &str, args: &[String], event_label: &str) {
+    let res = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    match res {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            warn!(
+                program,
+                event = event_label,
+                code = ?status.code(),
+                "comando de notificação retornou erro"
+            );
+        }
+        Err(err) => {
+            warn!(
+                program,
+                event = event_label,
+                error = %err,
+                "falha ao executar comando de notificação"
+            );
+        }
+    }
+}

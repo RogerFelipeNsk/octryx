@@ -1,0 +1,9 @@
+{
+  "conversationId": "conversation-1",
+  "hookEventName": "PreToolUse",
+  "cwd": "/work",
+  "toolName": "Bash",
+  "toolInput": {
+    "command": "git push"
+  }
+}

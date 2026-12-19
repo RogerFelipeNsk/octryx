@@ -1,0 +1,24 @@
+[package]
+name = "octryx-checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Fase 4a (EXEC-007): runner de checks, validação de escopo, varredura de dados
+# sensíveis (D19), hash de diff e assinatura de falha (§14). Dependências previstas
+# já declaradas pelo lead.
+[dependencies]
+globset.workspace = true
+octryx-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

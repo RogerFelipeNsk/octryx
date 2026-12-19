@@ -1,0 +1,22 @@
+# EXEC-014 — Estado da execução (mantido pelo lead)
+execution:
+  id: EXEC-014
+  title: "Adapter do Kiro CLI e melhorias do Codex e do agy"
+  integration_branch: exec/014-kiro
+  previous: EXEC-013
+  status: DONE
+  created_at: "2026-12-18T00:00:00-03:00"
+  participants:
+    lead: {harness: claude-code}
+    worker-a: {harness: codex, model: gpt-6-luna, worktree: "~/Projects/RogerFelipe/octryx-wt-014", branch: exec/014-a}
+tasks:
+  - {id: TASK-K1, title: "Adapter do Kiro: plano de spawn e agente da sessão", status: DONE, round: 1, commit: 5954896}
+  - {id: TASK-K2, title: "Hooks, política e detector", status: DONE, round: 2, commit: 75ec856}
+  - {id: TASK-K3, title: "Revisor oneshot e lead", status: DONE, round: 3, commit: 8ac2346}
+  - {id: TASK-M1, title: "Melhorias do Codex e do agy", status: DONE, round: 4, commit: fd85fb1}
+lead_tasks:
+  - {id: L0, title: "Medição do agy", status: DONE, note: "token chega; servidor é octryx_octryx; ver tasks.md (2bccdd5)"}
+  - {id: L1, title: "Kiro real", status: DONE, note: "worker, ciclo, [policy] e pausa/retomada reais; correções 8187fd1"}
+  - {id: L2, title: "Codex e agy reais", status: DONE, note: "sandbox-workers codex agy e ciclo Codex APPROVED"}
+  - {id: L3, title: "Relatório, roadmap, merge", status: DONE, note: "relatório docs/reports/exec-014-kiro.md, merge na main local"}
+blockers: []

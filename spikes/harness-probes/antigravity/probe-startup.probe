@@ -1,0 +1,6 @@
+wait_idle 1500 15000
+snapshot startup
+key C-d
+sleep 200
+key C-d
+expect_exit 5000

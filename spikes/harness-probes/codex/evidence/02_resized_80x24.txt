@@ -1,0 +1,24 @@
+ 
+  >_ OpenAI Codex (v0.169.0)
+     ~/Projects/RogerFelipe/Octryx
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+ 
+› Ask Codex to do anything
+ 
+  GPT-6.2-Sol default · ~/Projects/RogerFelipe/Octryx
+  ← for agents · ? for shortcuts

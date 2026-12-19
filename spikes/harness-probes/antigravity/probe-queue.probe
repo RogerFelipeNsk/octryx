@@ -1,0 +1,23 @@
+# Probe C11: enviar mensagem enquanto o agy esta ocupado (Busy)
+wait_text "Antigravity CLI" 15000
+wait_idle 800 10000
+key Esc
+sleep 300
+
+send "escreva 6 frases curtas numeradas sobre rust"
+sleep 200
+key Enter
+
+sleep 1200
+send "responda apenas AGY_QUEUE_OK"
+sleep 200
+key Enter
+
+wait_text "AGY_QUEUE_OK" 25000
+wait_idle 800 10000
+snapshot 09_after_midturn_queue
+
+key C-d
+sleep 200
+key C-d
+expect_exit 8000

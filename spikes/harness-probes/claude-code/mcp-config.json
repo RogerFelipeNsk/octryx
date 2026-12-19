@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "octryx-probe": {
+      "command": "python3",
+      "args": [
+        "spikes/harness-probes/common/test_mcp_server.py",
+        "spikes/harness-probes/claude-code/out/mcp.jsonl"
+      ]
+    }
+  }
+}

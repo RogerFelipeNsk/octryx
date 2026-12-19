@@ -1,0 +1,25 @@
+{
+  "id": "TASK-101",
+  "run_id": "R1",
+  "parent": null,
+  "assignee": null,
+  "repo": ".",
+  "base_ref": "main",
+  "goal": "Implementar cliente HTTP com retry exponencial",
+  "context": "Timeouts intermitentes em chamadas externas",
+  "acceptance": [
+    "Retry com backoff exponencial até 3 tentativas",
+    "Testes unitários cobrindo sucesso após retry e falha definitiva"
+  ],
+  "allowed_paths": [
+    "crates/**"
+  ],
+  "checks": [
+    "scripts/check.sh"
+  ],
+  "limits": {
+    "max_rounds": 3,
+    "max_minutes": 45,
+    "max_total_minutes": 120
+  }
+}

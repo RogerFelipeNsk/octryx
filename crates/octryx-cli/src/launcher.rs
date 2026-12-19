@@ -1,0 +1,1005 @@
+//! Launcher `octryx <perfil>`: sobe o daemon (G8), spawna o lead e multiplexa com `Ctrl-]`.
+
+use std::fs::OpenOptions;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use octryx_core::api::{
+    ApprovalDecideParams, ApprovalListResult, ApprovalRequest, AttachFrame, METHOD_APPROVAL_DECIDE,
+    METHOD_APPROVAL_LIST, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME,
+    METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, PauseReason, RunInfo, RunPauseParams,
+    RunResumeParams, RunResumeResult, RunStatus, SessionAttachParams, SessionInfo,
+    SessionListParams, SessionSpawnParams, SessionSpawnResult,
+};
+use octryx_core::{Event, OctryxConfig, RunId, SessionId, SessionRole};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::attach::{load_prefix_byte, send_frame};
+use crate::client::ControlClient;
+use crate::prefix::{PrefixAction, PrefixMachine};
+use crate::raw::RawGuard;
+use crate::term;
+
+/// Guarda o daemon até o launcher confirmar que ele ficou pronto. Se a chamada
+/// falhar ou for cancelada, encerra o processo em vez de deixá-lo órfão.
+struct PendingDaemon(Option<std::process::Child>);
+
+impl PendingDaemon {
+    fn detach(mut self) {
+        // O processo agora é o daemon persistente, fora da responsabilidade do launcher.
+        self.0.take();
+    }
+}
+
+impl Drop for PendingDaemon {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Garante que `octryxd` responde no socket; se não, sobe em segundo plano (G8).
+pub async fn ensure_daemon(data_dir: &Path) -> Result<()> {
+    if ControlClient::connect(data_dir).await.is_ok() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("falha ao criar data_dir '{}'", data_dir.display()))?;
+    let log_path = data_dir.join("octryxd.log");
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("falha ao abrir '{}'", log_path.display()))?;
+    let octryxd = find_octryxd()?;
+    let child = Command::new(&octryxd)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("falha ao iniciar '{}'", octryxd.display()))?;
+    let mut child = PendingDaemon(Some(child));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if ControlClient::connect(data_dir).await.is_ok() {
+            child.detach();
+            return Ok(());
+        }
+        if let Some(status) = child
+            .0
+            .as_mut()
+            .expect("daemon child is pending")
+            .try_wait()
+            .context("falha ao consultar processo octryxd")?
+        {
+            bail!("octryxd encerrou antes de ficar pronto ({status})");
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "octryxd não respondeu em '{}'; veja {}",
+                data_dir.display(),
+                log_path.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn find_octryxd() -> Result<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling = exe.with_file_name("octryxd");
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Ok(PathBuf::from("octryxd"))
+}
+
+/// Workers vivos na ordem de criação, sem o lead.
+#[must_use]
+pub fn live_workers<'a>(lead_id: &SessionId, sessions: &'a [SessionInfo]) -> Vec<&'a SessionInfo> {
+    let mut others: Vec<&SessionInfo> = sessions
+        .iter()
+        .filter(|s| !s.state.is_exited() && &s.session_id != lead_id)
+        .collect();
+    others.sort_by(|a, b| {
+        a.started_at
+            .cmp(&b.started_at)
+            .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
+    });
+    others
+}
+
+/// Slot `0` = lead; `1..=9` = workers vivos na ordem de criação.
+#[must_use]
+pub fn session_for_slot(
+    lead_id: &SessionId,
+    sessions: &[SessionInfo],
+    slot: u8,
+) -> Option<SessionId> {
+    if slot == 0 {
+        return Some(lead_id.clone());
+    }
+    live_workers(lead_id, sessions)
+        .get(usize::from(slot) - 1)
+        .map(|s| s.session_id.clone())
+}
+
+/// Overlay `Ctrl-] l`.
+#[must_use]
+pub fn render_session_overlay(
+    lead_id: &SessionId,
+    sessions: &[SessionInfo],
+    current: &SessionId,
+) -> String {
+    session_overlay_with(
+        " Octryx  (0=lead  1-9  l=lista  a=aprovar  e=eventos  t=take over  p=pausa  d=sair) ",
+        lead_id,
+        sessions,
+        current,
+    )
+}
+
+fn session_overlay_with(
+    title: &str,
+    lead_id: &SessionId,
+    sessions: &[SessionInfo],
+    current: &SessionId,
+) -> String {
+    let mut lines = vec![title.to_string()];
+    let lead_state = sessions
+        .iter()
+        .find(|s| &s.session_id == lead_id)
+        .map(|s| s.state.to_string())
+        .unwrap_or_else(|| "—".to_string());
+    let mark = if current == lead_id { '*' } else { ' ' };
+    lines.push(format!(" {mark}0  {lead_id}  lead  {lead_state}"));
+    for (idx, info) in live_workers(lead_id, sessions).iter().take(9).enumerate() {
+        let n = idx + 1;
+        let mark = if current == &info.session_id {
+            '*'
+        } else {
+            ' '
+        };
+        lines.push(format!(
+            " {mark}{n}  {}  {}  {}",
+            info.session_id, info.profile, info.state
+        ));
+    }
+    paint_overlay(&lines)
+}
+
+fn paint_overlay(lines: &[String]) -> String {
+    let mut out = String::from("\x1b[H");
+    for line in lines {
+        out.push_str(line);
+        out.push_str("\x1b[K\r\n");
+    }
+    out
+}
+
+/// Overlay `Ctrl-] a`.
+#[must_use]
+pub fn render_approval_overlay(pending: Option<&ApprovalRequest>) -> String {
+    let mut lines = vec![" Octryx  aprovação  (y=aprova  n=nega  outra tecla=volta) ".to_string()];
+    match pending {
+        None => lines.push(" nenhum pedido pendente".to_string()),
+        Some(req) => {
+            let task = req
+                .task_id
+                .as_ref()
+                .map_or_else(|| "-".to_string(), ToString::to_string);
+            let rule = req.rule.as_deref().unwrap_or("-");
+            lines.push(format!(" pedido  {}", req.approval_id));
+            let role = match req.role {
+                SessionRole::Lead => "lead",
+                SessionRole::Worker => "worker",
+                SessionRole::Reviewer => "reviewer",
+            };
+            lines.push(format!(" sessão  {}  {role}  task={task}", req.session_id));
+            lines.push(format!(" ferramenta  {}  regra={rule}", req.tool));
+            lines.push(format!(" resumo  {}", req.summary));
+            lines.push(format!(" expira  {}", req.expires_at.to_rfc3339()));
+            lines.push(" aprovar? [y/n]".to_string());
+        }
+    }
+    paint_overlay(&lines)
+}
+
+/// Overlay `Ctrl-] e`: últimos 30 eventos.
+#[must_use]
+pub fn render_events_overlay(events: &[Event]) -> String {
+    let mut lines = vec![" Octryx  eventos  (qualquer tecla volta) ".to_string()];
+    let start = events.len().saturating_sub(30);
+    let shown = &events[start..];
+    if shown.is_empty() {
+        lines.push(" nenhum evento".to_string());
+    } else {
+        for ev in shown {
+            lines.push(format!(
+                " {}  {}  {}",
+                ev.ts.to_rfc3339(),
+                ev.event_type,
+                ev.subject
+            ));
+        }
+    }
+    paint_overlay(&lines)
+}
+
+/// Overlay `Ctrl-] t`.
+#[must_use]
+pub fn render_takeover_overlay(
+    lead_id: &SessionId,
+    sessions: &[SessionInfo],
+    current: &SessionId,
+) -> String {
+    session_overlay_with(
+        " Octryx  take over  (número=sessão  t=volta ao lead) ",
+        lead_id,
+        sessions,
+        current,
+    )
+}
+
+fn load_workdir_config(workdir: &Path) -> Result<OctryxConfig> {
+    let path = workdir.join("octryx.toml");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => OctryxConfig::from_toml_str(&raw)
+            .with_context(|| format!("octryx.toml inválido em '{}'", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(OctryxConfig::default()),
+        Err(err) => Err(err).with_context(|| format!("falha ao ler '{}'", path.display())),
+    }
+}
+
+fn require_known_profile(profile: &str, workdir: &Path) -> Result<()> {
+    let config = load_workdir_config(workdir)?;
+    if config.agents.contains_key(profile) {
+        return Ok(());
+    }
+    let mut names: Vec<&str> = config.agents.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    bail!(
+        "perfil desconhecido '{profile}'; use um perfil de octryx.toml (disponíveis: {})",
+        names.join(", ")
+    );
+}
+
+/// Compara workdirs pela forma canônica quando existir.
+#[must_use]
+pub(crate) fn same_workdir(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canon(a) == canon(b)
+}
+
+/// Extrai `--resume` / `--resume=<id>` dos args extras do launcher.
+#[must_use]
+pub(crate) fn take_resume_flag(args: Vec<String>) -> (bool, Option<String>, Vec<String>) {
+    let mut resume = false;
+    let mut run_id = None;
+    let mut rest = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if let Some(id) = arg.strip_prefix("--resume=") {
+            resume = true;
+            if !id.is_empty() {
+                run_id = Some(id.to_string());
+            }
+        } else if arg == "--resume" {
+            resume = true;
+            if let Some(next) = iter.next() {
+                if next.starts_with('-') {
+                    rest.push(next);
+                } else {
+                    run_id = Some(next);
+                }
+            }
+        } else {
+            rest.push(arg);
+        }
+    }
+    (resume, run_id, rest)
+}
+
+fn paused_at(run: &RunInfo) -> Option<chrono::DateTime<chrono::Utc>> {
+    run.manifest.as_ref().map(|m| m.paused_at)
+}
+
+/// Sem id: a pausada mais recente deste diretório; empate de `paused_at` é ambíguo.
+pub(crate) fn pick_latest_paused(runs: &[RunInfo], cwd: &Path) -> Result<RunId> {
+    let mut paused: Vec<&RunInfo> = runs
+        .iter()
+        .filter(|run| run.status == RunStatus::Paused && same_workdir(&run.workdir, cwd))
+        .collect();
+    if paused.is_empty() {
+        bail!("nenhuma run pausada neste diretório; informe o id: octryx <perfil> --resume <run>");
+    }
+    paused.sort_by(|a, b| {
+        paused_at(b)
+            .cmp(&paused_at(a))
+            .then_with(|| a.run_id.as_str().cmp(b.run_id.as_str()))
+    });
+    let newest = paused_at(paused[0]);
+    let tied: Vec<&RunInfo> = paused
+        .iter()
+        .copied()
+        .filter(|run| paused_at(run) == newest)
+        .collect();
+    if tied.len() > 1 {
+        let mut lines = vec!["várias runs pausadas neste diretório; informe o id:".to_string()];
+        for run in &paused {
+            let when = paused_at(run)
+                .map(|ts| ts.to_rfc3339())
+                .unwrap_or_else(|| "-".to_string());
+            lines.push(format!("  {}  pausada em {when}", run.run_id));
+        }
+        bail!("{}", lines.join("\n"));
+    }
+    Ok(tied[0].run_id.clone())
+}
+
+/// Uma única run no diretório com o estado pedido; várias → pede o id.
+pub(crate) fn pick_single_status(runs: &[RunInfo], cwd: &Path, status: RunStatus) -> Result<RunId> {
+    let matched: Vec<&RunInfo> = runs
+        .iter()
+        .filter(|run| run.status == status && same_workdir(&run.workdir, cwd))
+        .collect();
+    match matched.as_slice() {
+        [] => bail!("nenhuma run {status:?} neste diretório; informe o id"),
+        [one] => Ok(one.run_id.clone()),
+        many => {
+            let ids = many
+                .iter()
+                .map(|run| run.run_id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("várias runs neste diretório ({ids}); informe o id");
+        }
+    }
+}
+
+pub(crate) fn run_id_for_lead(lead: &SessionId) -> Result<RunId> {
+    RunId::new(format!("run-{lead}"))
+        .with_context(|| format!("run_id inválido na convenção run-{lead}"))
+}
+
+async fn list_runs(control: &mut ControlClient) -> Result<Vec<RunInfo>> {
+    let res = control.call(METHOD_RUN_LIST, serde_json::json!({})).await?;
+    serde_json::from_value(res).context("resposta de run.list inválida")
+}
+
+/// `octryx <perfil> [args…]`: spawn lead + attach multiplexado.
+pub async fn run(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
+    let Some((profile, extra_args)) = args.split_first() else {
+        bail!("informe um perfil (ex.: octryx claude)");
+    };
+    let extra_args = extra_args.to_vec();
+    let (resume, resume_run, extra_args) = take_resume_flag(extra_args);
+    let workdir = std::env::current_dir().context("falha ao obter diretório atual")?;
+    require_known_profile(profile, &workdir)?;
+    let data_dir = crate::client::resolve_data_dir(data_dir)?;
+    ensure_daemon(&data_dir).await?;
+
+    let mut control = ControlClient::connect(&data_dir).await?;
+    let (cols, rows) = term::size();
+    if resume {
+        let run_id = match resume_run {
+            Some(id) => RunId::new(id)?,
+            None => {
+                let runs = list_runs(&mut control).await?;
+                pick_latest_paused(&runs, &workdir)?
+            }
+        };
+        let params = RunResumeParams {
+            run_id,
+            lead_profile: Some(profile.to_string()),
+            env: std::env::vars().collect(),
+            cols,
+            rows,
+        };
+        let resumed: RunResumeResult = serde_json::from_value(
+            control
+                .call(METHOD_RUN_RESUME, serde_json::to_value(&params)?)
+                .await?,
+        )
+        .context("resposta de run.resume inválida")?;
+        for note in &resumed.divergences {
+            eprintln!("divergência: {note}");
+        }
+        mux(
+            &data_dir,
+            &mut control,
+            resumed.lead_session_id,
+            resumed.run_id,
+        )
+        .await
+    } else {
+        let params = SessionSpawnParams {
+            profile: profile.to_string(),
+            role: SessionRole::Lead,
+            workdir,
+            session_id: None,
+            task_id: None,
+            extra_args,
+            env: std::env::vars().collect(),
+            cols,
+            rows,
+            managed_worktree: false,
+        };
+        let spawned: SessionSpawnResult = serde_json::from_value(
+            control
+                .call(METHOD_SESSION_SPAWN, serde_json::to_value(&params)?)
+                .await?,
+        )
+        .context("resposta de session.spawn inválida")?;
+        for warning in &spawned.warnings {
+            eprintln!("aviso: {warning}");
+        }
+        let run_id = run_id_for_lead(&spawned.session_id)?;
+        mux(&data_dir, &mut control, spawned.session_id, run_id).await
+    }
+}
+
+async fn mux(
+    data_dir: &Path,
+    control: &mut ControlClient,
+    lead_id: SessionId,
+    run_id: RunId,
+) -> Result<()> {
+    let mut current = lead_id.clone();
+    let mut prefix = PrefixMachine::new(load_prefix_byte());
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut sigwinch = signal(SignalKind::window_change()).context("SIGWINCH")?;
+    let mut sigterm = signal(SignalKind::terminate()).context("SIGTERM")?;
+    let mut sigint = signal(SignalKind::interrupt()).context("SIGINT")?;
+    let mut guard = RawGuard::enter();
+
+    loop {
+        let attach_client = ControlClient::connect(data_dir).await?;
+        let (cols, rows) = term::size();
+        let (_info, mut conn) = attach_client
+            .session_attach(SessionAttachParams {
+                session_id: current.clone(),
+                cols,
+                rows,
+            })
+            .await?;
+        send_frame(&mut conn.writer, &AttachFrame::Resize { cols, rows }).await?;
+        send_frame(&mut conn.writer, &AttachFrame::Focus).await?;
+
+        let mut sock_buf = Vec::new();
+        let mut in_buf = [0u8; 1024];
+        let mut sock_read = [0u8; 8192];
+        let mut overlay = false;
+        let mut pending_approval: Option<String> = None;
+        let mut switch_to: Option<SessionId> = None;
+        let mut end: Option<MuxEnd> = None;
+
+        loop {
+            tokio::select! {
+                n = conn.reader.read(&mut sock_read) => {
+                    let n = n.context("leitura do attach")?;
+                    if n == 0 {
+                        if current == lead_id {
+                            end = Some(MuxEnd::LeadExited(None));
+                        } else {
+                            switch_to = Some(lead_id.clone());
+                        }
+                        break;
+                    }
+                    sock_buf.extend_from_slice(&sock_read[..n]);
+                    loop {
+                        match AttachFrame::decode(&sock_buf) {
+                            Ok(None) => break,
+                            Ok(Some((frame, used))) => {
+                                sock_buf.drain(..used);
+                                match frame {
+                                    AttachFrame::Data(bytes) if !overlay => {
+                                        stdout.write_all(&bytes).await?;
+                                        stdout.flush().await?;
+                                    }
+                                    AttachFrame::Data(_) | AttachFrame::State(_)
+                                    | AttachFrame::Resize { .. }
+                                    | AttachFrame::Focus
+                                    | AttachFrame::Detach => {}
+                                    AttachFrame::Exit(code) => {
+                                        if current == lead_id {
+                                            end = Some(MuxEnd::LeadExited(code));
+                                        } else {
+                                            switch_to = Some(lead_id.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => bail!("frame de attach inválido: {err}"),
+                        }
+                    }
+                    if end.is_some() || switch_to.is_some() {
+                        break;
+                    }
+                }
+                n = stdin.read(&mut in_buf) => {
+                    let n = n.context("leitura do teclado")?;
+                    if n == 0 {
+                        send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                        end = Some(MuxEnd::Detached);
+                        break;
+                    }
+                    let mut stop = false;
+                    for action in prefix.handle_bytes(&in_buf[..n]) {
+                        match action {
+                            PrefixAction::Forward(bytes) if !bytes.is_empty() && !overlay => {
+                                send_frame(&mut conn.writer, &AttachFrame::Data(bytes)).await?;
+                            }
+                            PrefixAction::Detach => {
+                                send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                                end = Some(MuxEnd::Detached);
+                                stop = true;
+                                break;
+                            }
+                            PrefixAction::SwitchLead => {
+                                send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                                switch_to = Some(lead_id.clone());
+                                stop = true;
+                                break;
+                            }
+                            PrefixAction::SwitchSlot(slot) => {
+                                let list = list_sessions(control).await?;
+                                if let Some(id) = session_for_slot(&lead_id, &list, slot) {
+                                    send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                                    switch_to = Some(id);
+                                    stop = true;
+                                    break;
+                                }
+                            }
+                            PrefixAction::ShowList => {
+                                overlay = true;
+                                let list = list_sessions(control).await.unwrap_or_default();
+                                stdout
+                                    .write_all(render_session_overlay(&lead_id, &list, &current).as_bytes())
+                                    .await?;
+                                stdout.flush().await?;
+                            }
+                            PrefixAction::HideOverlay => {
+                                send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                                switch_to = Some(current.clone());
+                                stop = true;
+                                break;
+                            }
+                            PrefixAction::PauseRun => {
+                                send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                                let params = RunPauseParams {
+                                    run_id: Some(run_id.clone()),
+                                    token: None,
+                                    reason: PauseReason::UserPause,
+                                };
+                                control
+                                    .call(METHOD_RUN_PAUSE, serde_json::to_value(&params)?)
+                                    .await?;
+                                end = Some(MuxEnd::Paused);
+                                stop = true;
+                                break;
+                            }
+                            PrefixAction::ShowApproval => {
+                                overlay = true;
+                                let pending = list_approvals(control).await.unwrap_or_default();
+                                pending_approval =
+                                    pending.first().map(|req| req.approval_id.clone());
+                                stdout
+                                    .write_all(
+                                        render_approval_overlay(pending.first()).as_bytes(),
+                                    )
+                                    .await?;
+                                stdout.flush().await?;
+                            }
+                            PrefixAction::DecideApproval(approve) => {
+                                if let Some(id) = pending_approval.take() {
+                                    let params = ApprovalDecideParams {
+                                        approval_id: id,
+                                        approve,
+                                        note: None,
+                                    };
+                                    let _ = control
+                                        .call(
+                                            METHOD_APPROVAL_DECIDE,
+                                            serde_json::to_value(&params)?,
+                                        )
+                                        .await;
+                                }
+                                send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                                switch_to = Some(current.clone());
+                                stop = true;
+                                break;
+                            }
+                            PrefixAction::ShowEvents => {
+                                overlay = true;
+                                let events =
+                                    list_run_events(control, &run_id).await.unwrap_or_default();
+                                stdout
+                                    .write_all(render_events_overlay(&events).as_bytes())
+                                    .await?;
+                                stdout.flush().await?;
+                            }
+                            PrefixAction::ShowTakeover => {
+                                if current != lead_id {
+                                    prefix.reset();
+                                    send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                                    switch_to = Some(lead_id.clone());
+                                    stop = true;
+                                    break;
+                                }
+                                overlay = true;
+                                let list = list_sessions(control).await.unwrap_or_default();
+                                stdout
+                                    .write_all(
+                                        render_takeover_overlay(&lead_id, &list, &current)
+                                            .as_bytes(),
+                                    )
+                                    .await?;
+                                stdout.flush().await?;
+                            }
+                            PrefixAction::Forward(_) => {}
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+                _ = sigwinch.recv() => {
+                    let (cols, rows) = term::size();
+                    send_frame(&mut conn.writer, &AttachFrame::Resize { cols, rows }).await?;
+                }
+                _ = sigterm.recv() => {
+                    send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                    end = Some(MuxEnd::Detached);
+                    break;
+                }
+                _ = sigint.recv() => {
+                    send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();
+                    end = Some(MuxEnd::Detached);
+                    break;
+                }
+            }
+        }
+
+        drop(conn);
+        if let Some(end) = end {
+            let _ = stdout.flush().await;
+            guard.restore();
+            match end {
+                MuxEnd::Detached => return Ok(()),
+                MuxEnd::Paused => {
+                    writeln_paused(&run_id)?;
+                    return Ok(());
+                }
+                MuxEnd::LeadExited(Some(code)) => {
+                    writeln_exit(&lead_id, Some(code))?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                    return Ok(());
+                }
+                MuxEnd::LeadExited(None) => {
+                    writeln_exit(&lead_id, None)?;
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(id) = switch_to {
+            current = id;
+        }
+    }
+}
+
+enum MuxEnd {
+    Detached,
+    Paused,
+    LeadExited(Option<i32>),
+}
+
+async fn list_sessions(control: &mut ControlClient) -> Result<Vec<SessionInfo>> {
+    let res = control
+        .call(
+            METHOD_SESSION_LIST,
+            serde_json::to_value(&SessionListParams {
+                include_exited: false,
+            })?,
+        )
+        .await?;
+    serde_json::from_value(res).context("resposta de session.list inválida")
+}
+
+async fn list_approvals(control: &mut ControlClient) -> Result<Vec<ApprovalRequest>> {
+    let res = control
+        .call(METHOD_APPROVAL_LIST, serde_json::json!({}))
+        .await?;
+    let listed: ApprovalListResult =
+        serde_json::from_value(res).context("resposta de approval.list inválida")?;
+    Ok(listed.pending)
+}
+
+async fn list_run_events(control: &mut ControlClient, run_id: &RunId) -> Result<Vec<Event>> {
+    let res = control
+        .call(
+            "events.list",
+            serde_json::json!({
+                "filter": ">",
+                "from_seq": serde_json::Value::Null,
+                "limit": 200,
+            }),
+        )
+        .await?;
+    let events: Vec<Event> =
+        serde_json::from_value(res).context("resposta de events.list inválida")?;
+    let for_run: Vec<Event> = events
+        .iter()
+        .filter(|ev| ev.run_id.as_ref() == Some(run_id))
+        .cloned()
+        .collect();
+    let chosen = if for_run.is_empty() { events } else { for_run };
+    let start = chosen.len().saturating_sub(30);
+    Ok(chosen[start..].to_vec())
+}
+
+fn writeln_exit(id: &SessionId, code: Option<i32>) -> Result<()> {
+    use std::io::Write;
+    match code {
+        Some(code) => writeln!(std::io::stderr(), "sessão {id} encerrada (código {code})")?,
+        None => writeln!(std::io::stderr(), "sessão {id} encerrada")?,
+    }
+    Ok(())
+}
+
+fn writeln_paused(id: &RunId) -> Result<()> {
+    use std::io::Write;
+    writeln!(std::io::stderr(), "run {id} pausada")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use nix::errno::Errno;
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    use octryx_core::{SessionRole, SessionState};
+
+    fn sid(id: &str) -> SessionId {
+        SessionId::new(id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pending_daemon_is_killed_and_reaped_when_guard_drops() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let child = Command::new("/bin/cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("start fake daemon waiting for input");
+            let pid = Pid::from_raw(child.id() as i32);
+            drop(PendingDaemon(Some(child)));
+            assert_eq!(kill(pid, None).unwrap_err(), Errno::ESRCH);
+        })
+        .await
+        .expect("daemon guard test timed out");
+    }
+
+    fn sess(
+        id: &str,
+        profile: &str,
+        started_sec: u32,
+        state: SessionState,
+        role: SessionRole,
+    ) -> SessionInfo {
+        SessionInfo {
+            session_id: sid(id),
+            profile: profile.to_string(),
+            adapter: "pty-generic".to_string(),
+            role,
+            state,
+            pid: Some(1),
+            workdir: PathBuf::from("/tmp"),
+            task_id: None,
+            native_session_id: None,
+            started_at: Utc
+                .timestamp_opt(1_700_000_000 + i64::from(started_sec), 0)
+                .unwrap(),
+            ended_at: None,
+            end_reason: None,
+            warning: None,
+            sandbox: Default::default(),
+            attached_clients: 0,
+        }
+    }
+
+    #[test]
+    fn numbering_skips_lead_and_exited_and_orders_by_creation() {
+        let lead = sid("sess-lead");
+        let sessions = vec![
+            sess(
+                "sess-lead",
+                "claude",
+                0,
+                SessionState::Idle,
+                SessionRole::Lead,
+            ),
+            sess(
+                "sess-late",
+                "codex",
+                20,
+                SessionState::Busy,
+                SessionRole::Worker,
+            ),
+            sess(
+                "sess-dead",
+                "agy",
+                5,
+                SessionState::Exited { code: Some(1) },
+                SessionRole::Worker,
+            ),
+            sess(
+                "sess-early",
+                "agy",
+                10,
+                SessionState::Idle,
+                SessionRole::Worker,
+            ),
+        ];
+        assert_eq!(
+            session_for_slot(&lead, &sessions, 0).unwrap().as_str(),
+            "sess-lead"
+        );
+        assert_eq!(
+            session_for_slot(&lead, &sessions, 1).unwrap().as_str(),
+            "sess-early"
+        );
+        assert_eq!(
+            session_for_slot(&lead, &sessions, 2).unwrap().as_str(),
+            "sess-late"
+        );
+        assert!(session_for_slot(&lead, &sessions, 3).is_none());
+        let overlay = render_session_overlay(&lead, &sessions, &sid("sess-early"));
+        assert!(overlay.contains("sess-lead"));
+        assert!(overlay.contains("sess-early"));
+        assert!(overlay.contains("sess-late"));
+        assert!(!overlay.contains("sess-dead"));
+        assert!(overlay.contains("*1"));
+    }
+
+    fn paused_run(id: &str, workdir: &Path, paused_at: &str) -> RunInfo {
+        serde_json::from_value(serde_json::json!({
+            "run_id": id,
+            "status": "PAUSED",
+            "lead_session_id": "sess-lead",
+            "workdir": workdir,
+            "sessions": [],
+            "manifest": {
+                "run_id": id,
+                "paused_at": paused_at,
+                "reason": "user_pause",
+                "clean": true,
+                "lead": {
+                    "session_id": "sess-lead",
+                    "profile": "claude",
+                    "role": "lead",
+                    "task_id": null,
+                    "round": null,
+                    "workdir": workdir,
+                    "checkpoint_ref": null,
+                    "native_session_id": null,
+                    "handoff": null,
+                    "last_state": {"state": "idle"}
+                },
+                "sessions": [],
+                "pending_inbox": {},
+                "elapsed_minutes": {}
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn take_resume_flag_parses_bare_equals_and_value() {
+        let (on, id, rest) = take_resume_flag(vec!["--resume".into()]);
+        assert!(on);
+        assert!(id.is_none());
+        assert!(rest.is_empty());
+
+        let (on, id, rest) =
+            take_resume_flag(vec!["--resume".into(), "run-abc".into(), "--foo".into()]);
+        assert!(on);
+        assert_eq!(id.as_deref(), Some("run-abc"));
+        assert_eq!(rest, vec!["--foo"]);
+
+        let (on, id, rest) = take_resume_flag(vec!["--resume=run-xyz".into()]);
+        assert!(on);
+        assert_eq!(id.as_deref(), Some("run-xyz"));
+        assert!(rest.is_empty());
+
+        let (on, _, rest) = take_resume_flag(vec!["--model".into(), "opus".into()]);
+        assert!(!on);
+        assert_eq!(rest, vec!["--model", "opus"]);
+    }
+
+    #[test]
+    fn pick_latest_paused_prefers_newest_and_rejects_ties() {
+        let cwd = PathBuf::from("/tmp");
+        let older = paused_run("run-old", &cwd, "2026-11-20T12:00:00Z");
+        let newer = paused_run("run-new", &cwd, "2026-11-20T15:00:00Z");
+        let picked = pick_latest_paused(&[older.clone(), newer.clone()], &cwd).unwrap();
+        assert_eq!(picked.as_str(), "run-new");
+
+        let twin_a = paused_run("run-a", &cwd, "2026-11-20T15:00:00Z");
+        let twin_b = paused_run("run-b", &cwd, "2026-11-20T15:00:00Z");
+        let err = pick_latest_paused(&[twin_a, twin_b], &cwd).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("informe o id"), "{msg}");
+        assert!(msg.contains("run-a"), "{msg}");
+        assert!(msg.contains("run-b"), "{msg}");
+    }
+
+    #[test]
+    fn approval_overlay_shows_oldest_or_empty() {
+        let empty = render_approval_overlay(None);
+        assert!(empty.contains("nenhum pedido pendente"), "{empty}");
+        let req: ApprovalRequest = serde_json::from_value(serde_json::json!({
+            "approval_id": "appr-1",
+            "session_id": "sess-w1",
+            "role": "worker",
+            "task_id": "TASK-1",
+            "tool": "Bash",
+            "summary": "git checkout main",
+            "rule": "ask-checkout",
+            "requested_at": "2026-11-20T20:00:00Z",
+            "expires_at": "2026-11-20T20:02:00Z"
+        }))
+        .unwrap();
+        let shown = render_approval_overlay(Some(&req));
+        assert!(shown.contains("appr-1"), "{shown}");
+        assert!(shown.contains("git checkout main"), "{shown}");
+        assert!(shown.contains("[y/n]"), "{shown}");
+    }
+
+    #[test]
+    fn events_overlay_keeps_last_thirty() {
+        use chrono::{TimeZone, Utc};
+        use octryx_core::{EventBuilder, EventId, Participant, Subject};
+
+        let ts = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+        let events: Vec<Event> = (0..35)
+            .map(|i| {
+                EventBuilder::new(Subject::parse("runs.run-lead.tick").unwrap(), "tick")
+                    .payload(serde_json::json!({ "n": i }))
+                    .build_with_source(Participant::Core, EventId::new(), ts)
+            })
+            .collect();
+        let shown = render_events_overlay(&events);
+        assert!(shown.contains("qualquer tecla volta"), "{shown}");
+        assert_eq!(shown.matches(" tick ").count(), 30);
+    }
+
+    #[test]
+    fn takeover_overlay_lists_sessions() {
+        let lead = sid("sess-lead");
+        let sessions = vec![sess(
+            "sess-lead",
+            "claude",
+            0,
+            SessionState::Idle,
+            SessionRole::Lead,
+        )];
+        let overlay = render_takeover_overlay(&lead, &sessions, &lead);
+        assert!(overlay.contains("take over"), "{overlay}");
+        assert!(overlay.contains("sess-lead"), "{overlay}");
+    }
+}

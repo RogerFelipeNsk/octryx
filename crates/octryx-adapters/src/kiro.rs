@@ -1,0 +1,499 @@
+//! Adapter do Kiro CLI 3.8.
+
+use std::fs;
+use std::path::PathBuf;
+
+use serde_json::json;
+use std::time::Duration;
+
+use crate::adapter::HookOutput;
+use crate::adapter::{Adapter, VersionCheck};
+use crate::detect::{Deduping, StateDetector};
+use crate::error::AdapterError;
+use crate::marker::contents_have_marker;
+use crate::plan::{FileLocation, PlannedFile, SpawnPlan};
+use crate::spec::SessionSpec;
+use octryx_core::SessionRole;
+use octryx_core::api::{HookAction, HookDecision};
+use octryx_core::{OscSequence, ScreenView, SessionState, StateChange, StateSource};
+
+pub const KIRO_TESTED_VERSION: &str = "3.8.2";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KiroAdapter;
+
+impl KiroAdapter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Adapter for KiroAdapter {
+    fn id(&self) -> &str {
+        "kiro"
+    }
+
+    fn accepts_input_while_busy(&self) -> bool {
+        false
+    }
+
+    fn sandbox_state_dirs(&self, home: &std::path::Path) -> Vec<crate::sandbox::SandboxPath> {
+        vec![
+            crate::sandbox::SandboxPath::Subpath(home.join(".kiro")),
+            crate::sandbox::SandboxPath::Subpath(home.join("Library/Application Support/kiro-cli")),
+        ]
+    }
+
+    fn prepare(&self, spec: &SessionSpec) -> Result<SpawnPlan, AdapterError> {
+        let name = agent_name(spec.role);
+        let relative = PathBuf::from(format!(".kiro/agents/{name}.json"));
+        let absolute = spec.workdir.join(&relative);
+        let mut files = Vec::new();
+        let mut git_exclude = vec![
+            relative.display().to_string(),
+            format!("{}.bak", relative.display()),
+        ];
+        let mut warnings = Vec::new();
+        if absolute.exists() {
+            // Um agente gerado por outra sessão do Octryx (marcador `_octryx`, por exemplo de
+            // uma sessão que caiu antes do cleanup) é substituído: o nome é por papel e a
+            // retomada precisa dele. Arquivo sem marcador é do usuário e fica intacto.
+            let owned = fs::read_to_string(&absolute).is_ok_and(|s| {
+                contents_have_marker(&s, spec.session_id.as_str())
+                    || serde_json::from_str::<serde_json::Value>(&s)
+                        .is_ok_and(|v| v.get("_octryx").is_some_and(serde_json::Value::is_string))
+            });
+            if !owned {
+                warnings.push(format!(
+                    "{} já existe sem o marcador do Octryx; arquivo preservado",
+                    absolute.display()
+                ));
+            } else {
+                files.push(agent_file(relative.clone(), agent_json(spec, &name)?));
+            }
+        } else {
+            let contents = agent_json(spec, &name)?;
+            files.push(agent_file(relative.clone(), contents));
+        }
+        let mut args = vec![
+            "chat".into(),
+            "--agent-engine".into(),
+            "v3".into(),
+            "--trust-workspace".into(),
+            "--agent".into(),
+            name,
+        ];
+        args.extend(spec.extra_args.iter().cloned());
+        Ok(SpawnPlan {
+            program: "kiro-cli".into(),
+            args,
+            env: crate::plan::token_and_shell_env(&spec.token_env),
+            files,
+            git_exclude: std::mem::take(&mut git_exclude),
+            warnings,
+        })
+    }
+
+    fn detector(&self, spec: &SessionSpec) -> Box<dyn StateDetector> {
+        let fallback = crate::generic::GenericAdapter::new(
+            "kiro-cli",
+            r"›\s+ask a question or describe a task",
+            None,
+            Duration::from_secs(2),
+        )
+        .expect("static Kiro detector pattern")
+        .detector(spec);
+        Box::new(Deduping::new(KiroDetector { fallback }))
+    }
+    fn hook_output(&self, event: &str, decision: Option<&HookDecision>) -> HookOutput {
+        if !event.eq_ignore_ascii_case("preToolUse") {
+            return HookOutput::default();
+        }
+        match decision.map(|d| d.action) {
+            Some(HookAction::Deny | HookAction::Ask) => HookOutput {
+                stderr: decision
+                    .map(|d| d.reason.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "bloqueado pela política".into()),
+                exit_code: 2,
+                ..HookOutput::default()
+            },
+            _ => HookOutput::default(),
+        }
+    }
+    fn resume_args(&self, id: &str) -> Option<Vec<String>> {
+        (!id.is_empty()).then(|| vec!["--resume-id".into(), id.into()])
+    }
+    /// O Kiro 3.8.2 segura a conversa por até um minuto depois de o terminal fechar e recusa
+    /// `--resume-id` nesse intervalo ("The session's lock is held by a running process").
+    fn native_resume_lease(&self, home: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
+        let safe = !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        safe.then(|| {
+            home.join(".kiro/session-leases")
+                .join(format!("{id}.lease"))
+        })
+    }
+    fn oneshot_plan(
+        &self,
+        spec: &SessionSpec,
+        prompt: &str,
+        verdict_schema_json: &str,
+    ) -> Result<SpawnPlan, AdapterError> {
+        let name = agent_name(SessionRole::Reviewer);
+        let path = PathBuf::from(format!(".kiro/agents/{name}.json"));
+        let agent = serde_json::to_string_pretty(&json!({
+            "name": name, "description": format!("Octryx read-only reviewer {}", spec.session_id),
+            // Forma nativa da V3 (medido no 3.8.2): o Kiro carrega sem reescrever o arquivo, o
+            // que é obrigatório porque o revisor roda com o worktree só leitura no sandbox (o
+            // formato legado com `allowedTools` sai com "needs upgrading", código 4).
+            "tools": ["read", "grep", "glob"],
+            "permissions": {"rules": [{"capability": "fs_read", "effect": "allow"}]},
+            "_octryx": spec.session_id
+        }))
+        .map_err(|e| AdapterError::InvalidAdapter {
+            reason: e.to_string(),
+        })?;
+        Ok(SpawnPlan {
+            program: "kiro-cli".into(),
+            args: vec![
+                "chat".into(),
+                "--no-interactive".into(),
+                "--agent-engine".into(),
+                "v3".into(),
+                "--workspace-trust".into(),
+                "trusted".into(),
+                "--agent".into(),
+                name,
+                format!(
+                    "{}\n\nJSON Schema do veredito:\n{}",
+                    prompt, verdict_schema_json
+                ),
+            ],
+            env: crate::plan::token_and_shell_env(&spec.token_env),
+            files: vec![agent_file(path.clone(), agent)],
+            git_exclude: vec![
+                path.display().to_string(),
+                format!("{}.bak", path.display()),
+            ],
+            warnings: vec!["revisor Kiro oneshot: tools read, grep, glob (só leitura)".into()],
+        })
+    }
+    fn parse_oneshot_output(&self, stdout: &str) -> Result<String, AdapterError> {
+        crate::oneshot::parse_agy(stdout)
+    }
+    fn version_args(&self) -> &'static [&'static str] {
+        &["--version"]
+    }
+    fn check_version(&self, output: &str) -> VersionCheck {
+        VersionCheck::compare(KIRO_TESTED_VERSION, output)
+    }
+}
+
+struct KiroDetector {
+    fallback: Box<dyn StateDetector>,
+}
+impl StateDetector for KiroDetector {
+    fn on_output(&mut self, b: &[u8]) -> Option<StateChange> {
+        self.fallback.on_output(b)
+    }
+    fn on_osc(&mut self, o: &OscSequence) -> Option<StateChange> {
+        self.fallback.on_osc(o)
+    }
+    fn on_screen(&mut self, s: &dyn ScreenView) -> Option<StateChange> {
+        self.fallback.on_screen(s)
+    }
+    fn on_hook(&mut self, e: &crate::hook::HookEvent) -> Option<StateChange> {
+        let state = match e.name.to_ascii_lowercase().as_str() {
+            // `agentSpawn` chega no primeiro turno, depois do prompt (medido no 3.8.2): não
+            // é sinal de ociosidade.
+            "stop" => SessionState::Idle,
+            "userpromptsubmit" => SessionState::Busy,
+            _ => return None,
+        };
+        Some(StateChange {
+            state,
+            source: StateSource::Hook,
+            detail: format!("Kiro {}", e.name),
+        })
+    }
+    fn on_silence(&mut self, d: Duration) -> Option<StateChange> {
+        self.fallback.on_silence(d)
+    }
+    fn on_exit(&mut self, c: Option<i32>) -> Option<StateChange> {
+        self.fallback.on_exit(c)
+    }
+}
+
+/// Nome estável por papel: na retomada (`--resume-id`) o Kiro 3.8.2 usa o agente gravado na
+/// conversa e ignora `--agent`; se o arquivo daquele nome não existir, cai no agente padrão,
+/// sem os hooks e sem o MCP do Octryx (medido na EXEC-014). Com o nome por papel, a sessão
+/// retomada recria o mesmo arquivo. Cada worker tem o próprio worktree.
+fn agent_name(role: SessionRole) -> String {
+    let role = match role {
+        SessionRole::Lead => "lead",
+        SessionRole::Worker => "worker",
+        SessionRole::Reviewer => "reviewer",
+    };
+    format!("octryx-{role}")
+}
+
+fn agent_file(path: PathBuf, contents: String) -> PlannedFile {
+    PlannedFile {
+        location: FileLocation::Workdir,
+        path,
+        contents,
+        marker: true,
+    }
+}
+
+fn agent_json(spec: &SessionSpec, name: &str) -> Result<String, AdapterError> {
+    let hooks = ["agentSpawn", "userPromptSubmit", "preToolUse", "stop"].iter().enumerate().map(|(i, event)| {
+        json!({"name":format!("octryx-{i}-{event}"),"trigger":event,"matcher":"*","action":{"type":"command","command":format!("{} hook kiro {event}", shell_quote(&spec.octryx_bin.display().to_string()))},"timeout":if *event == "preToolUse" { crate::spec::pre_exec_hook_timeout_secs(crate::spec::approval_timeout_seconds(spec)) } else { 10 }})
+    }).collect::<Vec<_>>();
+    // Forma nativa da V3 (`permissions.rules`, sem `allowedTools`): o Kiro 3.8.2 carrega sem
+    // reescrever o arquivo nem criar `.bak`. Libera tudo: o guardrail é o hook `preToolUse`
+    // + sandbox de SO, e o MCP do Octryx já restringe as tools pelo papel do token.
+    let permissions = json!({"rules": [{"capability": "all", "effect": "allow"}]});
+    let value = json!({"name":name,"description":format!("Octryx session {}", spec.session_id),"tools":["*"],"permissions":permissions,"mcpServers":{"octryx":{"command":spec.octryx_bin.display().to_string(),"args":["mcp"]}},"hooks":hooks,"_octryx":spec.session_id});
+    serde_json::to_string_pretty(&value).map_err(|e| AdapterError::InvalidAdapter {
+        reason: e.to_string(),
+    })
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octryx_core::{SessionId, SessionRole};
+    use std::path::Path;
+
+    fn spec(workdir: &Path) -> SessionSpec {
+        SessionSpec::new(
+            SessionId::new("sess-k1").unwrap(),
+            SessionRole::Worker,
+            workdir,
+            workdir.join("session"),
+            "/usr/local/bin/octryx",
+            "OCTRYX_SESSION_TOKEN",
+        )
+    }
+
+    #[test]
+    fn plan_writes_universal_session_agent_and_excludes_agent_and_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = KiroAdapter.prepare(&spec(dir.path())).unwrap();
+        assert_eq!(plan.program, "kiro-cli");
+        assert!(plan.args.windows(2).any(|a| a == ["--agent-engine", "v3"]));
+        assert!(plan.args.iter().any(|a| a == "--trust-workspace"));
+        let file = &plan.files[0];
+        let agent: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+        assert_eq!(agent["name"], "octryx-worker");
+        assert_eq!(agent["mcpServers"]["octryx"]["args"][0], "mcp");
+        assert_eq!(agent["hooks"].as_array().unwrap().len(), 4);
+        assert_eq!(agent["_octryx"], "sess-k1");
+        assert!(agent.get("allowedTools").is_none());
+        assert_eq!(
+            agent["permissions"]["rules"][0],
+            serde_json::json!({"capability": "all", "effect": "allow"})
+        );
+        assert!(agent["hooks"].as_array().unwrap().iter().any(|h| {
+            h["trigger"] == "preToolUse"
+                && h["action"]["command"]
+                    .as_str()
+                    .is_some_and(|c| c.ends_with("hook kiro preToolUse"))
+        }));
+        assert!(
+            plan.git_exclude
+                .iter()
+                .any(|p| p.ends_with("octryx-worker.json"))
+        );
+        assert!(
+            plan.git_exclude
+                .iter()
+                .any(|p| p.ends_with("octryx-worker.json.bak"))
+        );
+    }
+
+    #[test]
+    fn plan_replaces_an_agent_left_by_another_octryx_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(".kiro/agents/octryx-worker.json");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(
+            &target,
+            "{\"name\":\"octryx-worker\",\"_octryx\":\"sess-old\"}",
+        )
+        .unwrap();
+        let plan = KiroAdapter.prepare(&spec(dir.path())).unwrap();
+        assert_eq!(plan.files.len(), 1);
+        assert!(plan.files[0].contents.contains("sess-k1"));
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn plan_preserves_unmarked_existing_session_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(".kiro/agents/octryx-worker.json");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "{\"name\":\"mine\"}").unwrap();
+        let plan = KiroAdapter.prepare(&spec(dir.path())).unwrap();
+        assert!(plan.files.is_empty());
+        assert!(plan.warnings.iter().any(|w| w.contains("preservado")));
+        assert_eq!(fs::read_to_string(target).unwrap(), "{\"name\":\"mine\"}");
+    }
+
+    #[test]
+    fn cleanup_removes_generated_agent_backup_with_its_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path());
+        let mut plan = KiroAdapter.prepare(&spec).unwrap();
+        plan.git_exclude.clear();
+        crate::plan::materialize(&plan, &spec).unwrap();
+        let backup = dir.path().join(".kiro/agents/octryx-worker.json.bak");
+        fs::write(&backup, plan.files[0].contents.clone()).unwrap();
+        crate::plan::cleanup(&plan, &spec).unwrap();
+        assert!(!backup.exists());
+        assert!(!dir.path().join(".kiro/agents/octryx-worker.json").exists());
+    }
+
+    #[test]
+    fn version_matches_measured_kiro() {
+        assert!(
+            KiroAdapter
+                .check_version("Kiro CLI 3.8.2")
+                .warning
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn kiro_hook_output_maps_decisions_and_ignores_other_events() {
+        let deny = HookDecision {
+            action: HookAction::Deny,
+            reason: "blocked".into(),
+            rule: None,
+        };
+        let out = KiroAdapter.hook_output("PreToolUse", Some(&deny));
+        assert_eq!(out.exit_code, 2);
+        assert_eq!(out.stderr, "blocked");
+        assert_eq!(KiroAdapter.hook_output("PreToolUse", None).exit_code, 0);
+        let allow = HookDecision {
+            action: HookAction::Allow,
+            reason: String::new(),
+            rule: None,
+        };
+        assert_eq!(
+            KiroAdapter
+                .hook_output("PreToolUse", Some(&allow))
+                .exit_code,
+            0
+        );
+        assert_eq!(KiroAdapter.hook_output("Stop", Some(&deny)).exit_code, 0);
+    }
+
+    #[test]
+    fn resume_and_state_directories_follow_kiro_contract() {
+        use crate::sandbox::SandboxPath;
+        assert_eq!(
+            KiroAdapter.resume_args("sess_123").unwrap(),
+            ["--resume-id", "sess_123"]
+        );
+        assert!(KiroAdapter.resume_args("").is_none());
+        let dirs = KiroAdapter.sandbox_state_dirs(Path::new("/tmp/example-home"));
+        assert_eq!(
+            dirs,
+            vec![
+                SandboxPath::Subpath(PathBuf::from("/tmp/example-home/.kiro")),
+                SandboxPath::Subpath(PathBuf::from(
+                    "/tmp/example-home/Library/Application Support/kiro-cli"
+                ))
+            ]
+        );
+    }
+
+    #[test]
+    fn kiro_detector_uses_lifecycle_hooks() {
+        use crate::hook::parse_hook;
+        for (event, expected) in [
+            ("userPromptSubmit", SessionState::Busy),
+            ("stop", SessionState::Idle),
+        ] {
+            let mut detector = KiroAdapter.detector(&spec(Path::new("/tmp/example")));
+            let hook = parse_hook("kiro", event, b"{}").unwrap();
+            assert_eq!(detector.on_hook(&hook).unwrap().state, expected);
+        }
+        let mut detector = KiroAdapter.detector(&spec(Path::new("/tmp/example")));
+        let spawn = parse_hook("kiro", "agentSpawn", b"{}").unwrap();
+        assert!(detector.on_hook(&spawn).is_none());
+    }
+
+    #[test]
+    fn native_resume_waits_on_the_kiro_session_lease() {
+        assert_eq!(
+            KiroAdapter.native_resume_lease(Path::new("/tmp/example-home"), "sess_abc"),
+            Some(PathBuf::from(
+                "/tmp/example-home/.kiro/session-leases/sess_abc.lease"
+            ))
+        );
+        assert!(
+            KiroAdapter
+                .native_resume_lease(Path::new("/tmp/example-home"), "../x")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reviewer_plan_is_read_only_and_uses_measured_cli_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = KiroAdapter
+            .oneshot_plan(
+                &spec(dir.path()),
+                "review prompt",
+                r#"{"type":"object","properties":{"verdict":{"type":"string"}}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            plan.args[..7],
+            [
+                "chat",
+                "--no-interactive",
+                "--agent-engine",
+                "v3",
+                "--workspace-trust",
+                "trusted",
+                "--agent"
+            ]
+        );
+        assert!(plan.args.last().unwrap().contains("review prompt"));
+        assert!(plan.args.last().unwrap().contains("JSON Schema"));
+        let agent: serde_json::Value = serde_json::from_str(&plan.files[0].contents).unwrap();
+        assert_eq!(agent["tools"], serde_json::json!(["read", "grep", "glob"]));
+        assert!(agent.get("allowedTools").is_none());
+        assert_eq!(
+            agent["permissions"]["rules"],
+            serde_json::json!([{"capability": "fs_read", "effect": "allow"}])
+        );
+        assert!(agent.get("hooks").is_none());
+        assert!(agent.get("mcpServers").is_none());
+        assert!(
+            plan.git_exclude
+                .iter()
+                .any(|p| p.ends_with("octryx-reviewer.json.bak"))
+        );
+    }
+
+    #[test]
+    fn kiro_reviewer_extracts_verdict_after_tool_lines() {
+        let output = "[sandbox] Sandbox is off\n[tool] Read File\n{\"verdict\":\"approved\",\"summary\":\"ok\",\"items\":[]}\n";
+        let parsed: serde_json::Value =
+            serde_json::from_str(&KiroAdapter.parse_oneshot_output(output).unwrap()).unwrap();
+        assert_eq!(parsed["verdict"], "approved");
+    }
+}

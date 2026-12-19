@@ -1,0 +1,11 @@
+{
+  "session_id": "session-1",
+  "transcript_path": "/work/transcript.jsonl",
+  "cwd": "/work",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "git push",
+    "description": "Push commits"
+  }
+}

@@ -1,0 +1,12 @@
+# Sessão real do Antigravity CLI 1.5.13, sanitizada.
+# Hooks (SessionStart, PreInvocation, Stop) de `agy -p` num repositório git temporário,
+# com o marcador _octryx dentro do grupo do hook. O TUI deste worktree pede para
+# gravar a pasta em trustedWorkspaces; isso não foi aceito.
+# A tela de permissão e o retorno ao prompt vêm do probe da Fase 0 da mesma versão
+# (pedido mkdir cancelado, diretório não criado).
+{"t_ms": 0, "kind": "hook", "data": {"harness": "agy", "name": "SessionStart", "payload": {"conversationId": "conversation-1", "hookEventName": "SessionStart", "cwd": "/work", "transcriptPath": "/work/transcript.jsonl", "artifactDirectoryPath": "/work/artifacts", "modelName": "model", "lastUserInput": "Responda apenas 42. Nao execute comandos."}}}
+{"t_ms": 1000, "kind": "hook", "data": {"harness": "agy", "name": "PreInvocation", "payload": {"conversationId": "conversation-1", "hookEventName": "PreInvocation", "cwd": "/work", "transcriptPath": "/work/transcript.jsonl", "artifactDirectoryPath": "/work/artifacts", "modelName": "model", "invocationNum": 0, "lastUserInput": "Responda apenas 42. Nao execute comandos."}}}
+{"t_ms": 8000, "kind": "hook", "data": {"harness": "agy", "name": "Stop", "payload": {"conversationId": "conversation-1", "hookEventName": "Stop", "cwd": "/work", "transcriptPath": "/work/transcript.jsonl", "artifactDirectoryPath": "/work/artifacts", "modelName": "model", "terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "continuationActive": false, "error": "", "executionNum": 0, "lastUserInput": "Responda apenas 42. Nao execute comandos."}}}
+{"t_ms": 9000, "kind": "screen", "data": {"text": "> execute o comando shell: mkdir /tmp/octryx-agy-perm\nRequesting permission for:\n   mkdir /tmp/octryx-agy-perm\nRun this command?\n> 1. Yes, run command\n  4. No, cancel\nesc to cancel", "cursor": [4, 1], "cols": 100}}
+{"t_ms": 10000, "kind": "screen", "data": {"text": "Interrupted · What should Antigravity CLI do instead?\n>\n? for shortcuts", "cursor": [1, 1], "cols": 100}}
+{"t_ms": 11000, "kind": "exit", "data": {"code": 0}}

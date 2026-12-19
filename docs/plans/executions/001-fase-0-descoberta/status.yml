@@ -1,0 +1,668 @@
+# EXEC-001 — Estado da execução
+#
+# Este arquivo faz o papel do Core e do event bus do Octryx nesta execução manual.
+# Regras completas em plan.md. Resumo:
+#   - Leia o arquivo de novo imediatamente antes de cada edição. Edite só campos pontuais.
+#   - Worker: altera apenas os campos da própria tarefa marcados como (worker) abaixo,
+#     acrescenta perguntas, eventos e o handoff.
+#   - Lead: altera status de revisão, o bloco `review` e responde perguntas.
+#   - `events` é append-only: só acrescente no fim.
+#
+# Estados da tarefa:
+#   CREATED | ASSIGNED | IN_PROGRESS | SUBMITTED | REVIEWING | CHANGES_REQUESTED
+#   APPROVED | BLOCKED | ESCALATED | CANCELLED
+#
+# Tipos de evento:
+#   execution.created | execution.paused | execution.resumed | execution.completed
+#   task.assigned | task.started | task.submitted | task.blocked | task.unblocked
+#   task.review_started | task.approved | task.changes_requested | task.escalated | task.cancelled
+#   question.asked | question.answered | note
+#
+# Datas: ISO 8601 com fuso, ex.: "2026-11-20T14:05:00-03:00"
+#
+# Campos de tarefa:
+#   status, round, started_at, submitted_at, commit, worker_notes, deliverables_done,
+#   evidence, blockers                                  -> (worker)
+#   status (transições de revisão), approved_at, review -> (lead)
+
+execution:
+  id: EXEC-001
+  title: "Fase 0 — Descoberta"
+  plan: docs/plans/executions/001-fase-0-descoberta/plan.md
+  tasks_file: docs/plans/executions/001-fase-0-descoberta/tasks.md
+  prompt: docs/plans/executions/001-fase-0-descoberta/prompt.md
+  branch: exec/001-fase-0
+  status: COMPLETED         # ACTIVE | PAUSED | COMPLETED
+  created_at: "2026-11-20T01:04:05-03:00"
+  updated_at: "2026-11-20T09:11:20-03:00"
+  participants:
+    lead:
+      harness: claude-code
+      role: "coordena, responde perguntas e revisa"
+    worker:
+      id: agy
+      harness: antigravity
+      model: gemini-4-hydrogen-high
+      role: "executa as tarefas"
+    human:
+      role: "leva mensagens entre lead e worker; decide escalonamentos"
+  exit_criteria: >-
+    Matriz de capacidades por harness (TASK-006 aprovada) e spike de PTY
+    funcionando com os três harnesses (TASK-002 e TASK-007 aprovadas).
+
+tasks:
+  - id: TASK-001
+    title: "Inicializar o repositório git"
+    assignee: agy
+    status: APPROVED
+    depends_on: []
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 15
+    deliverables:
+      - .gitignore
+      - "commit inicial em main"
+      - "branch exec/001-fase-0"
+    started_at: "2026-11-20T01:06:50-03:00"
+    submitted_at: "2026-11-20T01:07:10-03:00"
+    approved_at: "2026-11-20T09:05:00-03:00"
+    commit: "968c663"
+    worker_notes: "Repositório git inicializado na branch main com commit inicial limpo (53c1795) contendo todos os arquivos originais mais .gitignore, e branch exec/001-fase-0 criada."
+    deliverables_done:
+      - .gitignore
+      - "commit inicial em main (53c1795)"
+      - "branch exec/001-fase-0"
+    evidence:
+      - "git rev-parse --is-inside-work-tree -> true"
+      - "git log --oneline main -> 53c1795 chore: initial commit"
+      - "git branch --show-current -> exec/001-fase-0"
+    blockers: []
+    review:
+      verdict: approved       # approved | changes_requested
+      reviewed_at: "2026-11-20T09:05:00-03:00"
+      summary: "Checks conferidos: main com um único commit contendo todos os arquivos originais e o .gitignore; branch exec/001-fase-0 em uso; diff main..branch no commit da tarefa só no status.yml. .gitignore cobre todos os itens pedidos."
+      items: []               # { acceptance_ref, file, issue, severity, suggestion }
+
+  - id: TASK-002
+    title: "Spike pty-lab: pty-probe (spawn, tela, injeção, roteiro)"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-001]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 90
+    deliverables:
+      - spikes/pty-lab/Cargo.toml
+      - spikes/pty-lab/src/lib.rs
+      - "binário pty-probe"
+      - spikes/pty-lab/README.md
+      - "spikes/pty-lab/scripts/ (roteiro de exemplo)"
+      - "testes unitários e de integração"
+    started_at: "2026-11-20T01:07:35-03:00"
+    submitted_at: "2026-11-20T01:11:10-03:00"
+    approved_at: "2026-11-20T09:05:00-03:00"
+    commit: "75a22b9"
+    worker_notes: "Spike pty-lab implementado com portable-pty 0.9 e vt100 0.18. Suporta todos os 9 passos do roteiro, escapes \\n/\\t/\\\\/\\\"/\\r (preservando escapes de regex como \\s e \\?), geração de raw.log/timeline.jsonl/snapshots e encerramento de grupo de processos via killpg em Drop/erro/timeout."
+    deliverables_done:
+      - spikes/pty-lab/Cargo.toml
+      - spikes/pty-lab/Cargo.lock
+      - spikes/pty-lab/src/lib.rs
+      - spikes/pty-lab/src/keys.rs
+      - spikes/pty-lab/src/script.rs
+      - spikes/pty-lab/src/session.rs
+      - spikes/pty-lab/src/timeline.rs
+      - spikes/pty-lab/src/probe.rs
+      - spikes/pty-lab/src/bin/pty-probe.rs
+      - spikes/pty-lab/tests/integration_sh.rs
+      - spikes/pty-lab/scripts/sh-greeting.probe
+      - spikes/pty-lab/README.md
+    evidence:
+      - "cargo fmt --check -> exit 0"
+      - "cargo clippy --all-targets -- -D warnings -> exit 0"
+      - "cargo test -> 7 unit + 2 integration passed, 0 failed"
+      - "cargo run --bin pty-probe -- run --cols 100 --rows 30 --script scripts/sh-greeting.probe -- sh -c 'printf \"nome? \"; read n; echo \"ola $n\"' -> 8 passos, exit_code=0"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: "2026-11-20T09:05:00-03:00"
+      summary: "Checks reexecutados pelo lead em diretório de build separado: fmt ok, clippy -D warnings ok, 7 testes unitários + 2 de integração passando (inclusive kill de grupo sem órfãos). Commit restrito a spikes/pty-lab/** e status.yml. O pty-probe também foi usado pelo lead para dirigir o mini-mux na revisão da TASK-007, o que valida a ferramenta na prática."
+      items: []
+
+  - id: TASK-003
+    title: "Capacidades do Claude Code"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-002]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 90
+    deliverables:
+      - docs/research/harness-claude-code.md
+      - spikes/harness-probes/claude-code/
+    started_at: "2026-11-20T01:11:35-03:00"
+    submitted_at: "2026-11-20T01:19:10-03:00"
+    approved_at: "2026-11-20T09:05:00-03:00"
+    commit: "ecbac0e"
+    worker_notes: "Claude Code 2.1.329 avaliado em C01-C18 sem tocar ~/.claude/ (settings.json preservado em Nov 4 00:24). Destaque: configuração integral por sessão (--settings, --mcp-config --strict-mcp-config, --plugin-dir, --session-id), hooks ricos com session_id, stream-json bidirecional e conflito de Ctrl-o (alterna transcript detalhado; Ctrl-] livre)."
+    deliverables_done:
+      - docs/research/harness-claude-code.md
+      - spikes/harness-probes/claude-code/README.md
+      - spikes/harness-probes/claude-code/mcp-config.json
+      - spikes/harness-probes/claude-code/settings-hooks.json
+      - spikes/harness-probes/claude-code/test-plugin/
+      - spikes/harness-probes/claude-code/probe-startup.probe
+      - spikes/harness-probes/claude-code/probe-pty.probe
+      - spikes/harness-probes/claude-code/probe-queue.probe
+      - spikes/harness-probes/claude-code/evidence/
+      - spikes/harness-probes/common/test_mcp_server.py
+      - spikes/harness-probes/common/hook_recorder.py
+    evidence:
+      - "claude -p --output-format json e stream-json executados com sucesso (C01, C02)"
+      - "claude -p --input-format stream-json --output-format stream-json processou 2 turnos na mesma sessão (C03)"
+      - "hooks SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PermissionRequest, Stop e SessionEnd capturados em JSONL por sessão (C05, C06)"
+      - "test_mcp_server.py recebeu OCTRYX_PROBE_TOKEN via --mcp-config --strict-mcp-config (C04, C17)"
+      - "--plugin-dir injetou slash command /octryx-probe-plugin:octryx-ping por sessão (C07)"
+      - "pty-probe validou 120x40, 80x24, resize, paste multilinha, diálogo de permissão, Ctrl-o (conflito), Ctrl-] e Ctrl-\\ livres, e fila durante turno (C11-C15)"
+    blockers: []
+    capabilities:             # (worker) status por item: confirmado | parcial | nao_suportado | nao_verificado
+      C01: confirmado
+      C02: confirmado
+      C03: confirmado
+      C04: confirmado
+      C05: confirmado
+      C06: confirmado
+      C07: confirmado
+      C08: confirmado
+      C09: confirmado
+      C10: parcial
+      C11: confirmado
+      C12: confirmado
+      C13: confirmado
+      C14: confirmado
+      C15: confirmado
+      C16: confirmado
+      C17: confirmado
+      C18: confirmado
+    review:
+      verdict: approved
+      reviewed_at: "2026-11-20T09:05:00-03:00"
+      summary: "Relatório completo e bem evidenciado. Lead conferiu contra claude --help todas as flags citadas (--settings, --mcp-config, --strict-mcp-config, --plugin-dir, --session-id, --resume, --no-session-persistence, --json-schema, --tools, --permission-mode, --restricted): todas existem. Conflito de Ctrl-o reproduzido no snapshot 06 (\"ctrl+o to toggle\"). C06 testado de verdade nos dois cenários pedidos. Garantia de não alteração da config global declarada."
+      items:
+        - acceptance_ref: 2
+          file: docs/research/harness-claude-code.md
+          issue: "O hook Notification não disparou no teste de permissão; o mapeamento NeedsAttention depende de PermissionRequest. Não bloqueia."
+          severity: low
+          suggestion: "Na Fase 2, cobrir Notification num cenário de espera longa (idle prompt) para confirmar se serve como sinal complementar."
+
+  - id: TASK-004
+    title: "Capacidades do Codex"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-002]
+    round: 2
+    max_rounds: 3
+    suggested_minutes: 90
+    deliverables:
+      - docs/research/harness-codex.md
+      - spikes/harness-probes/codex/
+    started_at: "2026-11-20T09:01:35-03:00"
+    submitted_at: "2026-11-20T09:04:30-03:00"
+    approved_at: "2026-11-20T09:11:20-03:00"
+    commit: "046da74"
+    worker_notes: |
+      Round 2 da TASK-004 concluído resolvendo os 3 itens de revisão sem alterar ~/.codex/:
+      1. Documentados todos os 5 estados OSC 7501 observados (11 emissões em out/pty_r2/raw.log e evidence/osc7501_timeline.txt: 4x idle, 4x working, 1x blocked:app=codex:kind=permission, 1x done, 1x clear no Ctrl-c); atualizados Resumo, C06, C12, C14 e Estratégia de adapter para usar OSC 7501 blocked como fonte primária de NeedsAttention e regex vt100 como fallback.
+      2. Substituído caminho absoluto /Users/... por caminho relativo (./octryx_codex_perm_never_run) em probe-pty.probe, reexecutado probe-pty.probe (49 passos, out/pty_r2), atualizados snapshots 01..09 em evidence/ e verificado com grep zero ocorrências de caminho com usuário.
+      3. Marcado -c como caminho preferido na Estratégia de adapter e CODEX_HOME temporário (com symlink auth.json) como opção secundária sujeita a validação de segurança (permissões 0700, cleanup garantido, risco de exposição da credencial).
+    deliverables_done:
+      - docs/research/harness-codex.md
+      - spikes/harness-probes/codex/README.md
+      - spikes/harness-probes/codex/probe-startup.probe
+      - spikes/harness-probes/codex/probe-pty.probe
+      - spikes/harness-probes/codex/evidence/
+      - spikes/harness-probes/codex/evidence/osc7501_timeline.txt
+    evidence:
+      - "pty-probe reexecutado com probe-pty.probe atualizado: 49 passos, 11 emissões OSC 7501 (working/idle/blocked:kind=permission/done/clear) gravadas em evidence/osc7501_timeline.txt"
+      - "grep -rnE 'rogerpereira|/Users/' docs/research/harness-codex.md spikes/harness-probes/codex/evidence spikes/harness-probes/codex/*.probe spikes/harness-probes/codex/README.md -> CODEX_CLEAN (0 ocorrências)"
+      - "pgrep -fl octryx-codex-probe -> NO_ORPHANS"
+    blockers: []
+    capabilities:
+      C01: confirmado
+      C02: confirmado
+      C03: confirmado
+      C04: confirmado
+      C05: parcial
+      C06: parcial
+      C07: parcial
+      C08: confirmado
+      C09: confirmado
+      C10: parcial
+      C11: confirmado
+      C12: confirmado
+      C13: confirmado
+      C14: confirmado
+      C15: confirmado
+      C16: confirmado
+      C17: parcial
+      C18: confirmado
+    review:
+      verdict: approved
+      reviewed_at: "2026-11-20T09:11:20-03:00"
+      summary: "Rodada 2 resolve os 3 itens. Lead conferiu as contagens OSC 7501 contra out/pty_r2/raw.log (4 idle, 4 working, 1 blocked:kind=permission, 1 done, 1 clear): batem. A timeline mostra blocked 2 ms antes de o diálogo aparecer na tela, o que confirma OSC 7501 como fonte primária de NeedsAttention. Caminhos com nome de usuário removidos; CODEX_HOME rebaixado a opção secundária a validar em segurança."
+      items: []
+      previous_rounds:
+        - round: 1
+          verdict: changes_requested
+          reviewed_at: '2026-11-20T09:05:00-03:00'
+          summary: 'Relatório forte (flags conferidas: exec --json, --ephemeral, --output-schema, --sandbox, queue --thread --message). Mas os próprios logs brutos do probe mostram um sinal de estado que o relatório não documenta e que muda a conclusão sobre NeedsAttention. Também há caminhos com o nome de usuário nas evidências.'
+          items:
+          - acceptance_ref: 5
+            file: docs/research/harness-codex.md
+            issue: spikes/harness-probes/codex/out/pty/raw.log contém, além de working/idle/done, as sequências OSC 7501 'state=blocked:app=codex:kind=permission' e 'state=clear'. O relatório (C06, C12, C14 e 'Estratégia de adapter') afirma que NeedsAttention no Codex só é detectável por regex na tela, o que os logs contradizem.
+            severity: high
+            suggestion: 'Documentar todos os estados OSC 7501 observados (contagem e contexto de cada um: quando aparece blocked/kind=permission, o que significa clear), atualizar C06/C12/C14 e a estratégia de adapter para usar OSC 7501 blocked como fonte primária de NeedsAttention, deixando a regex como fallback. Se possível, rodar um probe que dispare o diálogo de permissão e mostre a sequência blocked → clear na timeline.'
+          - acceptance_ref: 7
+            file: spikes/harness-probes/codex/evidence/
+            issue: Snapshots 04 a 09 e probe-pty.probe contêm o caminho absoluto com o nome de usuário local (/Users/<usuario>/...). O repositório é destinado a ser open source.
+            severity: low
+            suggestion: Substituir o caminho do home por '~' nos arquivos versionados (evidence/ e probe-pty.probe); no roteiro, preferir caminho relativo ou variável.
+          - acceptance_ref: 8
+            file: docs/research/harness-codex.md
+            issue: A estratégia recomenda CODEX_HOME temporário com symlink para ~/.codex/auth.json. Funciona, mas expõe a credencial a um diretório controlado pelo Octryx e precisa de análise de segurança.
+            severity: low
+            suggestion: 'Não muda o veredito: só marcar na estratégia que é uma opção a validar em segurança (permissões do diretório, limpeza garantida, risco de vazamento), com -c como caminho preferido quando suficiente.'
+
+  - id: TASK-005
+    title: "Capacidades do Antigravity"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-002]
+    round: 2
+    max_rounds: 3
+    suggested_minutes: 90
+    deliverables:
+      - docs/research/harness-antigravity.md
+      - spikes/harness-probes/antigravity/
+    started_at: "2026-11-20T09:05:07-03:00"
+    submitted_at: "2026-11-20T09:05:36-03:00"
+    approved_at: "2026-11-20T09:11:20-03:00"
+    commit: "b0e7a81"
+    worker_notes: |
+      Round 2 da TASK-005 concluído resolvendo os 2 itens de revisão sem reescrever histórico:
+      1. Mascarados e-mail e plano da conta Google como `<email>` e `<plano>` nos 9 snapshots (`01_idle_120x40.txt` a `09_after_midturn_queue.txt`), preservando todo o restante intacto (`9 files changed, 9 insertions(+), 9 deletions(-)`).
+      2. Verificado que nenhuma ocorrência restou em qualquer arquivo versionado da tarefa com: `grep -rnE '([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|Google AI|rogerpereira|/Users/)' docs/research/harness-antigravity.md spikes/harness-probes/antigravity/evidence spikes/harness-probes/antigravity/README.md spikes/harness-probes/antigravity/*.probe spikes/harness-probes/antigravity/*.py spikes/harness-probes/antigravity/*.sh` (exit 1 / 0 matches).
+      3. Conferidas todas as referências aos snapshots 01..09 em docs/research/harness-antigravity.md (C11..C16): todas permanecem exatas e com sentido intacto.
+    deliverables_done:
+      - docs/research/harness-antigravity.md
+      - spikes/harness-probes/antigravity/README.md
+      - spikes/harness-probes/antigravity/probe-acp.py
+      - spikes/harness-probes/antigravity/probe-workspace-hooks.sh
+      - spikes/harness-probes/antigravity/probe-startup.probe
+      - spikes/harness-probes/antigravity/probe-pty.probe
+      - spikes/harness-probes/antigravity/probe-queue.probe
+      - spikes/harness-probes/antigravity/evidence/
+    evidence:
+      - "git diff --stat spikes/harness-probes/antigravity/evidence -> 9 files changed, 9 insertions(+), 9 deletions(-) (apenas linha do banner mascarada para <email> / <plano>)"
+      - "grep -rnE '([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}|Google AI|rogerpereira|/Users/)' docs/research/harness-antigravity.md spikes/harness-probes/antigravity/evidence spikes/harness-probes/antigravity/README.md spikes/harness-probes/antigravity/*.probe spikes/harness-probes/antigravity/*.py spikes/harness-probes/antigravity/*.sh -> 0 ocorrências"
+    blockers: []
+    capabilities:
+      C01: confirmado
+      C02: confirmado
+      C03: confirmado
+      C04: parcial
+      C05: parcial
+      C06: confirmado
+      C07: parcial
+      C08: confirmado
+      C09: confirmado
+      C10: parcial
+      C11: confirmado
+      C12: confirmado
+      C13: confirmado
+      C14: confirmado
+      C15: confirmado
+      C16: confirmado
+      C17: confirmado
+      C18: confirmado
+    review:
+      verdict: approved
+      reviewed_at: "2026-11-20T09:11:20-03:00"
+      summary: "Rodada 2 resolve os itens. Lead varreu toda a árvore HEAD (fora docs/plans): nenhum e-mail, plano ou caminho com nome de usuário. O mascaramento troca só a linha do banner em cada snapshot. O dado ainda existe no histórico do commit c7ff8dc (Q-001, decisão do humano)."
+      items: []
+      previous_rounds:
+        - round: 1
+          verdict: changes_requested
+          reviewed_at: '2026-11-20T09:05:00-03:00'
+          summary: 'Conteúdo técnico muito bom: a descoberta de que --settings rejeita hooks foi reproduzida pelo lead ("Error: --settings: unknown setting \"hooks\"") e a avaliação do ACP é útil. Porém as evidências versionadas expõem dados pessoais da conta, o que viola a regra de mascarar saídas sensíveis.'
+          items:
+          - acceptance_ref: 6
+            file: spikes/harness-probes/antigravity/evidence/
+            issue: 'Os 9 snapshots (01 a 09) contêm o e-mail da conta Google do usuário e o plano contratado, exibidos no banner do agy. Regra violada: plan.md, ''Regras de segurança'' (mascarar saídas sensíveis).'
+            severity: high
+            suggestion: 'Mascarar em todos os snapshots (ex.: ''<email>'' e ''<plano>''), mantendo o restante intacto. Procurar o mesmo padrão em qualquer outro arquivo versionado da tarefa (README, relatório, roteiros). Registrar em worker_notes o comando usado para verificar que não restou nenhuma ocorrência. Não reescreva o histórico: a limpeza do commit c7ff8dc no histórico é decisão do humano (ver Q-001).'
+          - acceptance_ref: 1
+            file: docs/research/harness-antigravity.md
+            issue: Não há problema de conteúdo; só confirmar após o mascaramento que nenhuma evidência citada no relatório perdeu sentido.
+            severity: low
+            suggestion: Revisar as referências aos snapshots depois do mascaramento.
+
+  - id: TASK-006
+    title: "Matriz consolidada de capacidades"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-003, TASK-004, TASK-005]
+    round: 2
+    max_rounds: 3
+    suggested_minutes: 45
+    deliverables:
+      - docs/research/harness-capability-matrix.md
+    started_at: "2026-11-20T09:06:15-03:00"
+    submitted_at: "2026-11-20T09:07:01-03:00"
+    approved_at: "2026-11-20T09:11:20-03:00"
+    commit: "26b28a3"
+    worker_notes: |
+      Round 2 da TASK-006 concluído refletindo a descoberta completa de OSC 7501 da TASK-004 round 2:
+      - Atualizadas a matriz C12/C14, a seção §2.1 (Codex), §2.3, a resposta da questão 1 da §21 (§3, citando raw.log, timeline.jsonl e spikes/harness-probes/codex/evidence/osc7501_timeline.txt), §4 (item 2 + ressalva de segurança do CODEX_HOME) e §6 (Proposta #2).
+      - Codex passa a usar OSC 7501 como fonte primária de Busy/Idle/NeedsAttention no PTY (state=blocked:app=codex:kind=permission), deixando regex vt100 apenas como fallback.
+    deliverables_done:
+      - docs/research/harness-capability-matrix.md
+    evidence:
+      - "Tabela C01-C18 x 3 harnesses, §2.1, §3 (§21 Q1), §4 e §6 atualizados com OSC 7501 completo (working/blocked:kind=permission/idle/done/clear)"
+      - "Referência verificada para spikes/harness-probes/codex/evidence/osc7501_timeline.txt"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: "2026-11-20T09:11:20-03:00"
+      summary: "Rodada 2 atualiza C12/C14, §2.1, §2.3, a resposta da questão 1 da §21, §4 e §6 de forma consistente com a nova evidência da TASK-004."
+      items: []
+      previous_rounds:
+        - round: 1
+          verdict: changes_requested
+          reviewed_at: '2026-11-20T09:05:00-03:00'
+          summary: Matriz clara, links corretos e propostas bem justificadas (a recomendação de Ctrl-] e a análise de Ctrl-\ como SIGQUIT são boas). Precisa refletir a correção da TASK-004 sobre OSC 7501 blocked.
+          items:
+          - acceptance_ref: 2
+            file: docs/research/harness-capability-matrix.md
+            issue: §2.1 (linha do Codex) e §4 afirmam que NeedsAttention no Codex depende de regex na tela. Com o OSC 7501 'state=blocked:...:kind=permission', o Codex passa a ter os três estados pelo fluxo do PTY.
+            severity: high
+            suggestion: Depois da rodada 2 da TASK-004, atualizar §2.1, a coluna C06/C14 se mudar, e §6 'Propostas' (OSC 7501 como fonte primária de Busy/Idle/NeedsAttention no Codex).
+          - acceptance_ref: 3
+            file: docs/research/harness-capability-matrix.md
+            issue: Resposta da questão 1 da §21 diz que o Codex precisa de leitura de tela para NeedsAttention.
+            severity: medium
+            suggestion: Corrigir a resposta com base na nova evidência e citar o raw.log/timeline correspondente.
+
+  - id: TASK-007
+    title: "Spike mini-mux: passthrough e tecla de prefixo"
+    assignee: agy
+    status: APPROVED
+    depends_on: [TASK-002]
+    round: 1
+    max_rounds: 3
+    suggested_minutes: 90
+    deliverables:
+      - spikes/pty-lab/src/bin/mini-mux.rs
+      - spikes/pty-lab/MINI-MUX.md
+      - "testes da máquina de estados do prefixo"
+    started_at: "2026-11-20T01:41:00-03:00"
+    submitted_at: "2026-11-20T01:46:02-03:00"
+    approved_at: "2026-11-20T09:05:00-03:00"
+    commit: "7234204"
+    worker_notes: |
+      Spike mini-mux implementado em spikes/pty-lab (src/mux.rs + src/bin/mini-mux.rs + extensão de src/session.rs e src/probe.rs).
+      - Máquina de estados pura PrefixStateMachine (src/mux.rs) com Ctrl-] (0x1d) padrão: passthrough, PrefixPending, seleção 1..9, overlay 'l' (render_session_list_overlay), escape <prefix><prefix> e quit 'q'.
+      - Binário mini-mux com terminal raw (cfmakeraw + Drop restore), tela alternativa, SIGWINCH/SIGTERM, redesenho imediato via vt100::Screen::state_formatted(), resposta automática de DSR CSI 6 n em background e limpeza via killpg.
+      - Teste real simultâneo com Claude Code e Codex em mini-mux via pty-probe (scripts/mini-mux-two-harnesses.probe): 43 passos passados sem órfãos.
+    deliverables_done:
+      - spikes/pty-lab/src/bin/mini-mux.rs
+      - spikes/pty-lab/src/mux.rs
+      - spikes/pty-lab/scripts/mini-mux-two-harnesses.probe
+      - spikes/pty-lab/MINI-MUX.md
+    evidence:
+      - "cd spikes/pty-lab && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -> 13 unit + 2 integration passed, 0 failed"
+      - "pty-probe --script spikes/pty-lab/scripts/mini-mux-two-harnesses.probe --cols 100 --rows 30 --out-dir spikes/pty-lab/out/mini-mux-harnesses -> 43 passos, exit_code=Some(0), sem órfãos"
+    blockers: []
+    review:
+      verdict: approved
+      reviewed_at: "2026-11-20T09:05:00-03:00"
+      summary: "Checks reexecutados: fmt, clippy e 13 unitários + 2 integração ok. Teste independente do lead: pty-probe dirigindo mini-mux --prefix C-] com duas sessões sh (80x20): troca 1→2→1 com redesenho imediato da tela correta, entrada indo só para a sessão visível, overlay 'l' com estados, saída por 'q' com exit 0 e nenhum processo órfão."
+      items:
+        - acceptance_ref: 6
+          file: docs/plans/executions/001-fase-0-descoberta/status.yml
+          issue: "worker_notes diz que o PrefixStateMachine usa Ctrl-] como padrão, mas o binário mini-mux tem --prefix com padrão C-o (o 0x1d só aparece num teste). O código segue a spec; a nota é que está imprecisa. No primeiro teste do lead, enviar C-] sem --prefix fez a tecla ser repassada ao shell."
+          severity: low
+          suggestion: "Nenhuma ação nesta execução. Na Fase 2, o padrão passa a seguir a decisão de arquitetura sobre a tecla de prefixo."
+
+# Perguntas entre participantes (simulação de ask/reply).
+# Formato:
+#   - id: Q-001
+#     task: TASK-003
+#     from: worker
+#     to: lead
+#     asked_at: "..."
+#     blocking: true
+#     body: "..."
+#     status: open            # open | answered
+#     answer: null            # (lead)
+#     answered_at: null       # (lead)
+questions:
+  - id: Q-001
+    task: TASK-005
+    from: lead
+    to: human
+    asked_at: "2026-11-20T09:05:00-03:00"
+    blocking: false
+    body: "O commit c7ff8dc (TASK-005) gravou no histórico do git o e-mail da sua conta Google e o plano, nos snapshots do agy. O worker vai mascarar os arquivos num commit novo, mas o dado continua no histórico. Como o repositório ainda não foi publicado, dá para reescrever o histórico da branch antes do primeiro push. Quer que isso seja feito ao final da execução (operação feita pelo lead, com sua confirmação) ou prefere manter o histórico como está?"
+    status: answered
+    answer: "Humano: reescrever o histórico sem o e-mail. Executado pelo lead com git filter-branch nos commits da branch exec/001-fase-0 (main não continha o dado); hashes atualizados neste arquivo depois da reescrita."
+    answered_at: "2026-11-20T09:14:48-03:00"
+
+# Log append-only (simulação do event bus). Só acrescente no fim.
+events:
+  - ts: "2026-11-20T01:04:05-03:00"
+    from: lead
+    task: null
+    type: execution.created
+    note: "EXEC-001 criada com 7 tarefas, todas atribuídas ao worker agy."
+  - ts: "2026-11-20T01:06:50-03:00"
+    from: worker
+    task: TASK-001
+    type: task.started
+    note: "Iniciando TASK-001: criação do .gitignore, git init e branch exec/001-fase-0."
+  - ts: "2026-11-20T01:07:10-03:00"
+    from: worker
+    task: TASK-001
+    type: task.submitted
+    note: "TASK-001 entregue na branch exec/001-fase-0 com main em 53c1795."
+  - ts: "2026-11-20T01:07:35-03:00"
+    from: worker
+    task: TASK-002
+    type: task.started
+    note: "Iniciando TASK-002: spike pty-lab com pty-probe."
+  - ts: "2026-11-20T01:11:10-03:00"
+    from: worker
+    task: TASK-002
+    type: task.submitted
+    note: "pty-probe implementado com todos os passos, raw.log, timeline.jsonl, snapshots, 7 unit tests e 2 integration tests passando."
+  - ts: "2026-11-20T01:11:35-03:00"
+    from: worker
+    task: TASK-003
+    type: task.started
+    note: "Iniciando TASK-003: pesquisa e probes de capacidades do Claude Code (C01-C18)."
+  - ts: "2026-11-20T01:19:10-03:00"
+    from: worker
+    task: TASK-003
+    type: task.submitted
+    note: "Relatório harness-claude-code.md e probes/snapshots reproduzíveis entregues (C01-C18 avaliados, C10 parcial por leitura de docs sem teste longo)."
+  - ts: "2026-11-20T01:19:45-03:00"
+    from: worker
+    task: TASK-004
+    type: task.started
+    note: "Iniciando TASK-004: pesquisa e probes de capacidades do Codex (C01-C18)."
+  - ts: "2026-11-20T01:29:40-03:00"
+    from: worker
+    task: TASK-004
+    type: task.submitted
+    note: "Relatório harness-codex.md, avaliação do app-server, teste do codex queue e probes/snapshots PTY entregues."
+  - ts: "2026-11-20T01:30:50-03:00"
+    from: worker
+    task: TASK-005
+    type: task.started
+    note: "Iniciando TASK-005: pesquisa e probes de capacidades do Antigravity (C01-C18)."
+  - ts: "2026-11-20T01:38:40-03:00"
+    from: worker
+    task: TASK-005
+    type: task.submitted
+    note: "Relatório harness-antigravity.md, avaliação do agy acp, hooks em .agents/ e probes/snapshots PTY entregues."
+  - ts: "2026-11-20T01:39:15-03:00"
+    from: worker
+    task: TASK-006
+    type: task.started
+    note: "Iniciando TASK-006: consolidação da matriz de capacidades e recomendações arquiteturais."
+  - ts: "2026-11-20T01:40:15-03:00"
+    from: worker
+    task: TASK-006
+    type: task.submitted
+    note: "Matriz consolidada docs/research/harness-capability-matrix.md entregue com recomendação de Ctrl-] e propostas para a arquitetura."
+  - ts: "2026-11-20T01:41:00-03:00"
+    from: worker
+    task: TASK-007
+    type: task.started
+    note: "Iniciando TASK-007: spike mini-mux (passthrough, prefixo, troca de sessão, testes e teste com dois harnesses reais)."
+  - ts: "2026-11-20T01:46:02-03:00"
+    from: worker
+    task: TASK-007
+    type: task.submitted
+    note: "Spike mini-mux entregue com PrefixStateMachine, testes unitários, MINI-MUX.md e validação real simultânea de Claude + Codex sem órfãos."
+  - ts: "2026-11-20T09:05:00-03:00"
+    from: lead
+    task: null
+    type: note
+    note: "Revisão em lote de TASK-001 a TASK-007: escopo dos commits conferido (nada fora dos allowed_paths, arquivos protegidos intactos), checks reexecutados, flags e três achados centrais reproduzidos de forma independente."
+  - ts: "2026-11-20T09:05:00-03:00"
+    from: lead
+    task: TASK-001
+    type: task.approved
+    note: "Repositório e branch conforme o contrato."
+  - ts: "2026-11-20T09:05:00-03:00"
+    from: lead
+    task: TASK-002
+    type: task.approved
+    note: "Checks ok; pty-probe usado pelo lead na revisão da TASK-007."
+  - ts: "2026-11-20T09:05:00-03:00"
+    from: lead
+    task: TASK-003
+    type: task.approved
+    note: "Flags conferidas no --help; conflito de Ctrl-o reproduzido."
+  - ts: "2026-11-20T09:05:00-03:00"
+    from: lead
+    task: TASK-004
+    type: task.changes_requested
+    note: "OSC 7501 state=blocked/kind=permission presente nos raw.log e não documentado; muda a conclusão sobre NeedsAttention. Mascarar caminhos com nome de usuário."
+  - ts: "2026-11-20T09:05:00-03:00"
+    from: lead
+    task: TASK-005
+    type: task.changes_requested
+    note: "Snapshots versionados expõem e-mail e plano da conta Google do usuário; mascarar."
+  - ts: "2026-11-20T09:05:00-03:00"
+    from: lead
+    task: TASK-006
+    type: task.changes_requested
+    note: "Atualizar detecção de estado do Codex e resposta da §21 após a rodada 2 da TASK-004."
+  - ts: "2026-11-20T09:05:00-03:00"
+    from: lead
+    task: TASK-007
+    type: task.approved
+    note: "Teste independente com duas sessões sh: troca, redesenho, overlay e saída limpa sem órfãos."
+  - ts: "2026-11-20T09:05:00-03:00"
+    from: lead
+    task: TASK-005
+    type: question.asked
+    note: "Q-001 ao humano: reescrever o histórico para remover o e-mail do commit c7ff8dc antes do primeiro push?"
+  - ts: "2026-11-20T09:01:35-03:00"
+    from: worker
+    task: TASK-004
+    type: task.started
+    note: "Iniciando round 2 da TASK-004: investigar OSC 7501 state=blocked/clear nos raw.log, rodar probe de permissão e limpar caminhos com nome de usuário."
+  - ts: "2026-11-20T09:04:30-03:00"
+    from: worker
+    task: TASK-004
+    type: task.submitted
+    note: "Round 2 da TASK-004 entregue: OSC 7501 (inclusive blocked:kind=permission e clear) documentado como fonte primária, caminho relativo no probe, snapshots limpos e ressalva de segurança no CODEX_HOME."
+  - ts: "2026-11-20T09:05:07-03:00"
+    from: worker
+    task: TASK-005
+    type: task.started
+    note: "Iniciando round 2 da TASK-005: mascarar e-mail e plano da conta Google nos snapshots e revisar referências em docs/research/harness-antigravity.md."
+  - ts: "2026-11-20T09:05:36-03:00"
+    from: worker
+    task: TASK-005
+    type: task.submitted
+    note: "Round 2 da TASK-005 entregue: <email> e <plano> mascarados nos 9 snapshots de evidence/, varredura grep com 0 ocorrências e referências conferidas em harness-antigravity.md."
+  - ts: "2026-11-20T09:06:15-03:00"
+    from: worker
+    task: TASK-006
+    type: task.started
+    note: "Iniciando round 2 da TASK-006: atualizar matriz §2.1, §3 (§21 Q1), §4 e §6 com OSC 7501 blocked do Codex."
+  - ts: "2026-11-20T09:07:01-03:00"
+    from: worker
+    task: TASK-006
+    type: task.submitted
+    note: "Round 2 da TASK-006 entregue: matriz atualizada (§1, §2.1, §2.3, §3/Q1, §4 e §6) com OSC 7501 completo como fonte primária de Busy/Idle/NeedsAttention no Codex."
+
+  - ts: "2026-11-20T09:11:20-03:00"
+    from: lead
+    task: TASK-004
+    type: task.approved
+    note: "Rodada 2: OSC 7501 completo conferido contra o raw.log; caminhos limpos."
+  - ts: "2026-11-20T09:11:20-03:00"
+    from: lead
+    task: TASK-005
+    type: task.approved
+    note: "Rodada 2: dados pessoais mascarados; árvore HEAD sem ocorrências."
+  - ts: "2026-11-20T09:11:20-03:00"
+    from: lead
+    task: TASK-006
+    type: task.approved
+    note: "Rodada 2: matriz consistente com a correção da TASK-004."
+  - ts: "2026-11-20T09:11:20-03:00"
+    from: lead
+    task: null
+    type: execution.completed
+    note: "Critério de saída da Fase 0 atingido: 7/7 tarefas aprovadas. Pendente apenas Q-001 (limpeza do histórico), que não bloqueia."
+
+  - ts: "2026-11-20T09:14:48-03:00"
+    from: human
+    task: TASK-005
+    type: question.answered
+    note: "Q-001: reescrever o histórico sem o e-mail."
+
+# Preenchido pelo worker ao parar (sem tarefas elegíveis, fim de sessão ou bloqueio).
+handoff:
+  updated_at: "2026-11-20T09:07:30-03:00"
+  from: agy
+  done:
+    - "TASK-001 (968c663, APPROVED): repositório Git inicializado na main (53c1795) com .gitignore e branch exec/001-fase-0"
+    - "TASK-002 (75a22b9, APPROVED): spike spikes/pty-lab (pty-probe CLI, script parser, VT100 timeline, testes sh)"
+    - "TASK-003 (ecbac0e, APPROVED): pesquisa e probes reais do Claude Code 2.1.329 (docs/research/harness-claude-code.md)"
+    - "TASK-004 (round 2 046da74, SUBMITTED): OSC 7501 completo (working/idle/blocked:kind=permission/done/clear) como fonte primária, caminho relativo no probe, snapshots sem /Users e ressalva de segurança para CODEX_HOME"
+    - "TASK-005 (round 2 b0e7a81, SUBMITTED): <email> e <plano> mascarados nos 9 snapshots de evidence/ (varredura grep limpa) e referências revisadas em harness-antigravity.md"
+    - "TASK-006 (round 2 26b28a3, SUBMITTED): matriz consolidada C01-C18 atualizada com OSC 7501 completo no Codex (§1, §2.1, §2.3, §3/Q1, §4 e §6)"
+    - "TASK-007 (7234204, APPROVED): spike mini-mux com PrefixStateMachine, overlay 'l', testes unitários e validação simultânea Claude + Codex"
+  in_progress: []
+  next:
+    - "Revisão final (lead / Claude Code) das rodadas 2 de TASK-004, TASK-005 e TASK-006"
+    - "Resposta do humano à Q-001 sobre reescrita do histórico (commit c7ff8dc da TASK-005) antes do primeiro push"
+    - "Deliberação sobre as propostas em docs/research/harness-capability-matrix.md §6 antes de atualizar docs/architecture.md e iniciar Fase 1"
+  pending_decisions:
+    - "Q-001 (para humano): reescrever histórico git do commit c7ff8dc para remover e-mail antes do primeiro push ou manter histórico como está"
+    - "Confirmar estratégia de detecção de estado por harness: hooks/plugin no Claude; OSC 7501 completo (inclusive blocked:kind=permission) + notify filtrado por thread-id no Codex; .agents/hooks.json + regex vt100 (ou ACP) no agy — matriz §2.1 e §6"
+    - "Confirmar Ctrl-] (0x1d) como prefixo padrão do multiplexador PTY em razão do conflito de Ctrl-o nos 3 harnesses — matriz §5 e §6"
+    - "Decidir se o Core incorporará resposta proxy automática a CSI 6 n em background e estratégia para agy como lead no repo principal (.agents/ em .git/info/exclude vs ACP) — matriz §6"
+  protocol_learnings:
+    - "Registrar o hash de commit de TASK-00X no commit da tarefa seguinte funcionou bem até a tarefa final da rodada, que precisa de um commit chore(status) para registrar seu hash e atualizar o handoff."
+    - "Em rodadas de revisão (CHANGES_REQUESTED), o lead editou o status.yml no working tree sem commitar; o worker incorporou as revisões no commit da rodada 2 da TASK-004 sem perda de estado porque leu o arquivo antes de editar."
+    - "Probes em CLI real exigem explícito cwd no PTY: portable-pty no macOS inicia o filho em $HOME se CommandBuilder::cwd não for definido (corrigido em spikes/pty-lab/src/session.rs na TASK-007)."
+    - "Probes contra Codex exigem resposta imediata a DSR CSI 6 n (~2s de trava sem resposta) e os logs brutos (raw.log / timeline.jsonl) devem ser auditados linha a linha (onde OSC 7501 state=blocked:app=codex:kind=permission e state=clear estavam registrados)."
+    - "Executar varredura grep automática por e-mails, planos e caminhos locais antes de commitar snapshots de TUI evita vazamento em commits intermediários."
+  notes: "Rodadas 2 de TASK-004, TASK-005 e TASK-006 concluídas e submetidas na branch exec/001-fase-0 sem bloqueios nem reescrita de histórico."

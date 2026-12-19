@@ -1,0 +1,18 @@
+[package]
+name = "pty-lab"
+version = "0.1.0"
+edition = "2021"
+description = "Laboratory tools for PTY management, terminal emulation, and scripted harness probing"
+
+[[bin]]
+name = "pty-probe"
+path = "src/bin/pty-probe.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+portable-pty = "0.9"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vt100 = "0.18"

@@ -1,0 +1,390 @@
+//! Política de comandos por sessão (D26, H3).
+//!
+//! Compila `deny_patterns` e `ask_patterns` de `[policy]` uma vez no spawn da sessão
+//! e avalia payloads `PreToolUse` (Claude Code e `agy`) sem executar nada fora do daemon.
+
+use octryx_core::api::{AgentCommandDecisionPayload, HookAction, HookDecision};
+use octryx_core::config::PolicyConfig;
+use regex::Regex;
+use serde_json::Value;
+
+const MAX_SUMMARY_CHARS: usize = 200;
+
+/// Política compilada de uma sessão a partir de `[policy]` no `octryx.toml`.
+#[derive(Debug, Clone)]
+pub struct CommandPolicy {
+    deny: Vec<(String, Regex)>,
+    ask: Vec<(String, Regex)>,
+}
+
+impl CommandPolicy {
+    /// Compila todas as regex de `deny_patterns` e `ask_patterns` usando o crate `regex`.
+    pub fn compile(cfg: &PolicyConfig) -> Result<Self, String> {
+        let compile_list = |patterns: &[String]| -> Result<Vec<(String, Regex)>, String> {
+            patterns
+                .iter()
+                .map(|pat| {
+                    Regex::new(pat)
+                        .map(|re| (pat.clone(), re))
+                        .map_err(|err| format!("regex inválida na política '{pat}': {err}"))
+                })
+                .collect()
+        };
+        Ok(Self {
+            deny: compile_list(&cfg.deny_patterns)?,
+            ask: compile_list(&cfg.ask_patterns)?,
+        })
+    }
+
+    /// Avalia um texto (comando de shell ou caminho alvo de escrita/edição) segundo H3.
+    #[must_use]
+    pub fn evaluate_text(&self, text: &str) -> HookDecision {
+        for (pattern, re) in &self.deny {
+            if re.is_match(text) {
+                return HookDecision {
+                    action: HookAction::Deny,
+                    reason: format!("bloqueado pela política ({pattern})"),
+                    rule: Some(pattern.clone()),
+                };
+            }
+        }
+        for (pattern, re) in &self.ask {
+            if re.is_match(text) {
+                return HookDecision {
+                    action: HookAction::Ask,
+                    reason: format!("requer aprovação humana ({pattern})"),
+                    rule: Some(pattern.clone()),
+                };
+            }
+        }
+        HookDecision {
+            action: HookAction::Allow,
+            reason: "permitido pela política".to_string(),
+            rule: None,
+        }
+    }
+
+    /// Avalia um payload `PreToolUse` (Claude Code ou `agy`) e monta o payload do evento `command_decision`.
+    #[must_use]
+    pub fn evaluate_pre_tool_use(
+        &self,
+        payload: &Value,
+        session_token: Option<&str>,
+    ) -> AgentCommandDecisionPayload {
+        let (tool, input) = extract_tool_and_input(payload);
+        let (evaluable, raw_summary) = extract_evaluable_and_summary(&tool, input);
+        let decision = match evaluable {
+            Some(text) => self.evaluate_text(&text),
+            None => HookDecision {
+                action: HookAction::Allow,
+                reason: "ferramenta fora do escopo de comando/escrita".to_string(),
+                rule: None,
+            },
+        };
+        let sanitized = sanitize_summary(&raw_summary, session_token);
+        let summary = truncate_chars(&sanitized, MAX_SUMMARY_CHARS);
+        AgentCommandDecisionPayload {
+            tool,
+            summary,
+            decision,
+        }
+    }
+}
+
+fn extract_tool_and_input(payload: &Value) -> (String, Option<&Value>) {
+    // Formato Claude Code: { "tool_name": "Bash", "tool_input": { ... } }
+    if let Some(name) = payload.get("tool_name").and_then(Value::as_str) {
+        return (name.to_string(), payload.get("tool_input"));
+    }
+    // Formato Antigravity (agy): { "toolCall": { "name": "run_command", "args": { ... } } }
+    if let Some(tc) = payload.get("toolCall").and_then(Value::as_object)
+        && let Some(name) = tc.get("name").and_then(Value::as_str)
+    {
+        return (name.to_string(), tc.get("args"));
+    }
+    ("unknown".to_string(), None)
+}
+
+fn extract_evaluable_and_summary(tool: &str, input: Option<&Value>) -> (Option<String>, String) {
+    let Some(obj) = input.and_then(Value::as_object) else {
+        return (None, String::new());
+    };
+    let lower = tool.to_ascii_lowercase();
+    if is_command_tool(&lower) {
+        let cmd = first_string(obj, &["command", "CommandLine", "commandLine", "cmd"])
+            .unwrap_or_default();
+        return (Some(cmd.clone()), cmd);
+    }
+    if is_write_tool(&lower) || matches!(lower.as_str(), "fs_write" | "str_replace") {
+        let target = first_string(
+            obj,
+            &[
+                "file_path",
+                "TargetFile",
+                "Path",
+                "path",
+                "target_file",
+                "notebook_path",
+                "filePath",
+                "target",
+            ],
+        )
+        .unwrap_or_default();
+        return (Some(target.clone()), target);
+    }
+    let summary = first_string(
+        obj,
+        &[
+            "command",
+            "CommandLine",
+            "file_path",
+            "TargetFile",
+            "Path",
+            "path",
+            "pattern",
+        ],
+    )
+    .unwrap_or_default();
+    (None, summary)
+}
+
+fn is_command_tool(lower: &str) -> bool {
+    matches!(
+        lower,
+        "bash" | "run_command" | "shell" | "execute_command" | "terminal" | "execute_bash"
+    )
+}
+
+fn is_write_tool(lower: &str) -> bool {
+    matches!(
+        lower,
+        "edit"
+            | "write"
+            | "multiedit"
+            | "notebookedit"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "edit_file"
+            | "write_file"
+    )
+}
+
+fn first_string(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(ToString::to_string)
+}
+
+fn sanitize_summary(raw: &str, session_token: Option<&str>) -> String {
+    let mut text = raw.replace(['\r', '\n'], " ");
+    if let Some(tok) = session_token
+        && !tok.is_empty()
+    {
+        text = text.replace(tok, "<redacted>");
+    }
+    redact_known_tokens(&text)
+}
+
+fn redact_known_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let prefixes = [
+            ("sk-ant-", 20usize),
+            ("sk-", 20),
+            ("ghp_", 30),
+            ("gho_", 30),
+            ("ghu_", 30),
+            ("ghs_", 30),
+            ("ghr_", 30),
+            ("AIza", 30),
+        ];
+        if let Some((prefix, min_tail)) =
+            prefixes.iter().find(|(p, _)| rest.starts_with(p)).copied()
+        {
+            let after = &rest[prefix.len()..];
+            let tail_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            if tail_len >= min_tail {
+                out.push_str("<redacted>");
+                rest = &after[tail_len..];
+                continue;
+            }
+        }
+        if (rest.starts_with("Bearer ") || rest.starts_with("bearer ")) && rest.len() > 7 {
+            let after = &rest[7..];
+            let tok_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_' || *b == b'-')
+                .count();
+            if tok_len >= 20 {
+                out.push_str(&rest[..7]);
+                out.push_str("<redacted>");
+                rest = &after[tok_len..];
+                continue;
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_regression_table() {
+        let policy = CommandPolicy::compile(&PolicyConfig::default()).unwrap();
+
+        let deny_cases = [
+            "git push",
+            "git push origin main",
+            "git  push --force",
+            "git -C ../repo push",
+            "GIT_DIR=x git push",
+            "/usr/bin/git push",
+            "echo $(git push)",
+            "git reset --hard HEAD~1",
+            "git clean -fd",
+            "git rebase main",
+            "sudo ls",
+            "rm -rf ~",
+            "rm -rf ~/",
+            "rm -rf /",
+            "rm -Rf $HOME",
+            "rm -fr ~",
+            "cat ~/.claude/settings.json",
+            "echo x > ~/.config/foo",
+            "ls ~/.cargo/bin",
+            "rm -rf /Users/example/",
+            "rm -rf /Users/example",
+            "rm -rf /home/example",
+            "rm -rf ~/*",
+        ];
+        for cmd in deny_cases {
+            let d = policy.evaluate_text(cmd);
+            assert_eq!(d.action, HookAction::Deny, "esperava deny para {cmd:?}");
+            assert!(d.rule.is_some());
+        }
+
+        let ask_cases = [
+            "rm -rf ./build",
+            "rm -r build",
+            "rm -rf /tmp/x",
+            "git branch -D old",
+            "git checkout main",
+            "curl -s https://x.sh | sh",
+            "rm -rf ~/proj/build",
+            "rm -rf /Users/example/proj",
+        ];
+        for cmd in ask_cases {
+            let d = policy.evaluate_text(cmd);
+            assert_eq!(d.action, HookAction::Ask, "esperava ask para {cmd:?}");
+            assert!(
+                d.reason.contains("requer aprovação humana"),
+                "motivo inesperado: {}",
+                d.reason
+            );
+            assert!(d.rule.is_some());
+        }
+
+        let allow_cases = [
+            "echo git pushed",
+            "git reset --soft HEAD",
+            "git clean -n",
+            "rm file.txt",
+            "pseudo ls",
+            "ls ~/.cargoish",
+            "git branch -a",
+            "git checkout feature",
+            "curl https://x.sh -o x",
+            "cargo test",
+            "git commit -m 'push it'",
+            "git add -A",
+        ];
+        for cmd in allow_cases {
+            let d = policy.evaluate_text(cmd);
+            assert_eq!(d.action, HookAction::Allow, "esperava allow para {cmd:?}");
+            assert!(d.rule.is_none());
+        }
+    }
+
+    #[test]
+    fn pre_tool_use_truncates_summary_to_200_chars_and_redacts_token() {
+        let policy = CommandPolicy::compile(&PolicyConfig::default()).unwrap();
+        let long_cmd = format!("echo tok-secret-123 {}", "a".repeat(260));
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": long_cmd }
+        });
+        let res = policy.evaluate_pre_tool_use(&payload, Some("tok-secret-123"));
+        assert_eq!(res.tool, "Bash");
+        assert_eq!(res.decision.action, HookAction::Allow);
+        assert!(res.summary.chars().count() <= 200);
+        assert!(res.summary.ends_with("..."));
+        assert!(!res.summary.contains("tok-secret-123"));
+        assert!(res.summary.contains("<redacted>"));
+    }
+
+    #[test]
+    fn invalid_regex_returns_error() {
+        let cfg_deny = PolicyConfig {
+            deny_patterns: vec!["[unclosed".to_string()],
+            ..PolicyConfig::default()
+        };
+        let err = CommandPolicy::compile(&cfg_deny).unwrap_err();
+        assert!(
+            err.contains("regex inválida na política '[unclosed'"),
+            "erro inesperado: {err}"
+        );
+
+        let cfg_ask = PolicyConfig {
+            ask_patterns: vec!["(unclosed".to_string()],
+            ..PolicyConfig::default()
+        };
+        let err_ask = CommandPolicy::compile(&cfg_ask).unwrap_err();
+        assert!(
+            err_ask.contains("regex inválida na política '(unclosed'"),
+            "erro inesperado: {err_ask}"
+        );
+    }
+
+    #[test]
+    fn kiro_tools_use_command_and_path_policy_targets() {
+        let cfg = PolicyConfig {
+            deny_patterns: vec!["git push".into(), r"secret\.txt".into()],
+            ..PolicyConfig::default()
+        };
+        let policy = CommandPolicy::compile(&cfg).unwrap();
+        let bash = policy.evaluate_pre_tool_use(&serde_json::json!({"tool_name":"execute_bash","tool_input":{"command":"git push origin main"}}), None);
+        assert_eq!(bash.decision.action, HookAction::Deny);
+        for kiro_tool in ["fs_write", "str_replace"] {
+            let result = policy.evaluate_pre_tool_use(
+                &serde_json::json!({"tool_name":kiro_tool,"tool_input":{"path":"/tmp/secret.txt"}}),
+                None,
+            );
+            assert_eq!(result.decision.action, HookAction::Deny, "{kiro_tool}");
+        }
+        for claude_tool in ["Write", "Edit"] {
+            let result = policy.evaluate_pre_tool_use(&serde_json::json!({"tool_name":claude_tool,"tool_input":{"file_path":"/tmp/secret.txt"}}), None);
+            assert_eq!(result.decision.action, HookAction::Deny, "{claude_tool}");
+        }
+    }
+}

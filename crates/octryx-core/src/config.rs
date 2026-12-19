@@ -1,0 +1,593 @@
+//! Tipos e serialização TOML para configuração do projeto em `octryx.toml` (§17, D23).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Configuração raiz de um repositório Octryx (`octryx.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OctryxConfig {
+    /// Limites globais da execução.
+    pub run: RunConfig,
+    /// Guardrails determinísticos por task e run.
+    pub guardrails: GuardrailsConfig,
+    /// Preferências da interface no terminal.
+    pub ui: UiConfig,
+    /// Comportamento de pausa e checkpoint.
+    pub pause: PauseConfig,
+    /// Ciclo de vida do daemon local.
+    pub daemon: DaemonConfig,
+    /// Perfis de harnesses configurados por nome (`claude`, `codex`, `agy`, `cursor`, etc.).
+    pub agents: BTreeMap<String, AgentProfile>,
+    /// Configuração de papéis específicos (ex.: `reviewer`).
+    pub roles: RolesConfig,
+    /// Timeouts de comunicação MCP.
+    pub mcp: McpConfig,
+    /// Política de comandos (D26) e de modais de inicialização (D27).
+    pub policy: PolicyConfig,
+    /// Notificações ao humano (Fase 4a).
+    pub notify: NotifyConfig,
+    /// Execução dos checks (Fase 4a).
+    pub checks: ChecksConfig,
+}
+
+impl Default for OctryxConfig {
+    fn default() -> Self {
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "claude".to_string(),
+            AgentProfile {
+                command: "claude".to_string(),
+                adapter: "claude-code".to_string(),
+                env_allow: claude_env_allow(),
+                sandbox_writable: Vec::new(),
+            },
+        );
+        agents.insert(
+            "codex".to_string(),
+            AgentProfile {
+                command: "codex".to_string(),
+                adapter: "codex".to_string(),
+                env_allow: base_env_allow(),
+                sandbox_writable: Vec::new(),
+            },
+        );
+        agents.insert(
+            "agy".to_string(),
+            AgentProfile {
+                command: "agy".to_string(),
+                adapter: "antigravity".to_string(),
+                env_allow: base_env_allow(),
+                sandbox_writable: Vec::new(),
+            },
+        );
+        agents.insert(
+            "kiro".to_string(),
+            AgentProfile {
+                command: "kiro-cli".to_string(),
+                adapter: "kiro".to_string(),
+                env_allow: claude_env_allow(),
+                sandbox_writable: Vec::new(),
+            },
+        );
+        agents.insert(
+            "cursor".to_string(),
+            AgentProfile {
+                command: "agent".to_string(),
+                adapter: "pty-generic".to_string(),
+                env_allow: claude_env_allow(),
+                sandbox_writable: vec!["~/.cursor".to_string()],
+            },
+        );
+
+        Self {
+            run: RunConfig::default(),
+            guardrails: GuardrailsConfig::default(),
+            ui: UiConfig::default(),
+            pause: PauseConfig::default(),
+            daemon: DaemonConfig::default(),
+            agents,
+            roles: RolesConfig::default(),
+            mcp: McpConfig::default(),
+            policy: PolicyConfig::default(),
+            notify: NotifyConfig::default(),
+            checks: ChecksConfig::default(),
+        }
+    }
+}
+
+impl OctryxConfig {
+    /// Serializa a configuração em formato TOML legível.
+    pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
+    }
+
+    /// Faz o parse de um documento `octryx.toml`.
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(raw)
+    }
+
+    /// Gera o conteúdo TOML padrão criado por `octryx init` (decisão D23 / §17).
+    #[must_use]
+    pub fn default_template_toml() -> String {
+        let raw = Self::default()
+            .to_toml_string()
+            .expect("configuração padrão deve serializar em TOML");
+        // O padrão fica comentado: o usuário descomenta para trocar (`read-only` ou `none`).
+        raw.replace(
+            "codex_lead_sandbox = \"workspace-write\"",
+            "# codex_lead_sandbox = \"workspace-write\"  # or \"read-only\" or \"none\"",
+        )
+        .replace(
+            "sandbox_writable = [\"~/.cursor\"]",
+            "sandbox_writable = [\"~/.cursor\"] # Add the real agent state directory here if it differs.",
+        )
+    }
+}
+
+/// Variáveis mínimas comuns para sessões em PTY:
+/// - `HOME`, `PATH`: localização dos binários e credenciais locais (`~/.codex/auth.json`,
+///   `~/.gemini/`); empiricamente em `PtySession`, `codex` e `agy` autenticam com ambos.
+/// - `TERM`, `LANG`, `TMPDIR`: renderização TUI, locale UTF-8 e diretório temporário.
+fn base_env_allow() -> Vec<String> {
+    vec![
+        "HOME".to_string(),
+        "PATH".to_string(),
+        "TERM".to_string(),
+        "LANG".to_string(),
+        "TMPDIR".to_string(),
+    ]
+}
+
+/// Conjunto mínimo para Claude Code (e perfis genéricos):
+/// além de `base_env_allow()`, `USER` é obrigatório — empiricamente em `PtySession`,
+/// `claude` com `HOME`+`PATH` (ou mesmo com `LOGNAME`+`TERM`) exibe "Not logged in · run /login",
+/// enquanto adicionar `USER` restaura a leitura do OAuth no Keychain do macOS.
+fn claude_env_allow() -> Vec<String> {
+    vec![
+        "HOME".to_string(),
+        "PATH".to_string(),
+        "USER".to_string(),
+        "TERM".to_string(),
+        "LANG".to_string(),
+        "TMPDIR".to_string(),
+    ]
+}
+
+/// Seção `[run]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunConfig {
+    pub max_concurrent: u32,
+    pub budget_minutes: u32,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 2,
+            budget_minutes: 180,
+        }
+    }
+}
+
+/// Seção `[guardrails]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuardrailsConfig {
+    pub max_rounds: u32,
+    pub max_minutes: u32,
+    pub max_total_minutes: u32,
+    pub same_failure_threshold: u32,
+    pub invalid_verdict_threshold: u32,
+    pub max_causal_depth: u32,
+    pub max_messages_per_minute: u32,
+}
+
+impl Default for GuardrailsConfig {
+    fn default() -> Self {
+        Self {
+            max_rounds: 3,
+            max_minutes: 45,
+            max_total_minutes: 120,
+            same_failure_threshold: 2,
+            invalid_verdict_threshold: 3,
+            max_causal_depth: 8,
+            max_messages_per_minute: 20,
+        }
+    }
+}
+
+/// Modo de abertura de janelas para workers em `[ui]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenWorkersMode {
+    #[default]
+    None,
+    Window,
+}
+
+/// Seção `[ui]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    pub prefix_key: String,
+    pub open_workers: OpenWorkersMode,
+    pub status_line: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            prefix_key: "C-]".to_string(),
+            open_workers: OpenWorkersMode::None,
+            status_line: true,
+        }
+    }
+}
+
+/// Seção `[pause]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PauseConfig {
+    pub grace_seconds: u32,
+    pub keep_checkpoints: bool,
+}
+
+impl Default for PauseConfig {
+    fn default() -> Self {
+        Self {
+            grace_seconds: 120,
+            keep_checkpoints: false,
+        }
+    }
+}
+
+/// Seção `[daemon]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DaemonConfig {
+    pub idle_shutdown_minutes: u32,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            idle_shutdown_minutes: 10,
+        }
+    }
+}
+
+/// Perfil individual em `[agents.<nome>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentProfile {
+    pub command: String,
+    pub adapter: String,
+    #[serde(default)]
+    pub env_allow: Vec<String>,
+    /// Raízes adicionais graváveis pelo sandbox do SO para este perfil.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_writable: Vec<String>,
+}
+
+/// Modo de execução de um papel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Oneshot,
+    Interactive,
+}
+
+/// Seção `[roles]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RolesConfig {
+    pub reviewer: ReviewerRoleConfig,
+}
+
+/// Seção `[roles.reviewer]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewerRoleConfig {
+    pub profile: String,
+    pub mode: ExecutionMode,
+    pub read_only: bool,
+}
+
+impl Default for ReviewerRoleConfig {
+    fn default() -> Self {
+        Self {
+            profile: "claude".to_string(),
+            mode: ExecutionMode::Oneshot,
+            read_only: true,
+        }
+    }
+}
+
+/// Seção `[mcp]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    pub wait_for_events_timeout_seconds: u32,
+    pub server_timeout_seconds: u32,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            wait_for_events_timeout_seconds: 45,
+            server_timeout_seconds: 300,
+        }
+    }
+}
+
+/// Seção `[policy]` (D26, D27).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// Regex (sobre o comando ou alvo) que sempre bloqueiam.
+    pub deny_patterns: Vec<String>,
+    /// Regex que exigem aprovação humana.
+    pub ask_patterns: Vec<String>,
+    /// Pastas, além dos worktrees gerenciados, em que "confiar nesta pasta?" é aceito automaticamente.
+    pub trusted_workdirs: Vec<String>,
+    /// Máximo de respostas automáticas a modais por sessão (proteção contra laço).
+    pub max_auto_responses: u32,
+    /// Prazo, em segundos, para o humano decidir um pedido `ask`; depois vira negação.
+    #[serde(default = "default_approval_timeout_seconds")]
+    pub approval_timeout_seconds: u64,
+    /// Sandbox do Codex quando ele é o **lead** (o Codex não tem hook de pré-execução, então o
+    /// sandbox nativo é a única proteção). O worker Codex sempre usa `workspace-write`.
+    #[serde(default)]
+    pub codex_lead_sandbox: CodexSandboxMode,
+    /// Modo do sandbox de SO aplicado aos workers.
+    pub worker_sandbox: WorkerSandboxMode,
+    /// Caminhos que o worker não pode ler dentro do sandbox de SO.
+    pub sandbox_deny_read: Vec<String>,
+}
+
+/// Modo do sandbox de SO aplicado aos workers (`[policy] worker_sandbox`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerSandboxMode {
+    /// Ativa no macOS e segue sem sandbox em outros sistemas.
+    #[default]
+    Auto,
+    /// Exige o sandbox de SO disponível.
+    Os,
+    /// Desativa o sandbox de SO.
+    None,
+}
+
+/// Modo de sandbox aplicado ao lead Codex (`[policy] codex_lead_sandbox`, M1 da EXEC-010).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodexSandboxMode {
+    /// `-s workspace-write`, com o diretório git como raiz gravável (padrão).
+    #[default]
+    WorkspaceWrite,
+    /// `-s read-only`.
+    ReadOnly,
+    /// Nenhuma flag de sandbox: vale o que estiver no `~/.codex/config.toml` do usuário.
+    None,
+}
+
+impl CodexSandboxMode {
+    /// Valor passado ao `-s` do Codex; `None` quando o Octryx não acrescenta a flag.
+    #[must_use]
+    pub fn codex_flag(self) -> Option<&'static str> {
+        match self {
+            Self::WorkspaceWrite => Some("workspace-write"),
+            Self::ReadOnly => Some("read-only"),
+            Self::None => Option::None,
+        }
+    }
+}
+
+fn default_approval_timeout_seconds() -> u64 {
+    120
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        Self {
+            deny_patterns: v(&[
+                r"\bgit\b[^|;&\n]*\spush\b",
+                r"\bgit\s+reset\s+--hard\b",
+                r"\bgit\s+clean\s+-[a-zA-Z]*f",
+                r"\bgit\s+(rebase|filter-branch|filter-repo)\b",
+                r"\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*\s+(/|~|\$HOME|/Users/[^/\s]+|/home/[^/\s]+)/?\*?(\s|$)",
+                r"\bsudo\b",
+                r"(~|\$HOME|/Users/[^/\s]+)/\.(claude|codex|gemini|cursor|config|cargo)(/|\s|$)",
+            ]),
+            ask_patterns: v(&[
+                r"\bgit\s+branch\s+-[dD]\b",
+                r"\bgit\s+checkout\s+(main|master)\b",
+                r"\brm\s+-[a-zA-Z]*[rR]",
+                r"\bcurl\b[^|]*\|\s*(ba)?sh\b",
+            ]),
+            trusted_workdirs: Vec::new(),
+            max_auto_responses: 5,
+            approval_timeout_seconds: default_approval_timeout_seconds(),
+            codex_lead_sandbox: CodexSandboxMode::default(),
+            worker_sandbox: WorkerSandboxMode::default(),
+            sandbox_deny_read: v(&["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc"]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_lead_sandbox_defaults_to_workspace_write_when_absent() {
+        let cfg = OctryxConfig::from_toml_str("[policy]\napproval_timeout_seconds = 30\n").unwrap();
+        assert_eq!(
+            cfg.policy.codex_lead_sandbox,
+            CodexSandboxMode::WorkspaceWrite
+        );
+        let cfg = OctryxConfig::from_toml_str("").unwrap();
+        assert_eq!(
+            cfg.policy.codex_lead_sandbox,
+            CodexSandboxMode::WorkspaceWrite
+        );
+    }
+
+    #[test]
+    fn codex_lead_sandbox_parses_each_value_and_rejects_invalid() {
+        for (raw, mode) in [
+            ("workspace-write", CodexSandboxMode::WorkspaceWrite),
+            ("read-only", CodexSandboxMode::ReadOnly),
+            ("none", CodexSandboxMode::None),
+        ] {
+            let cfg =
+                OctryxConfig::from_toml_str(&format!("[policy]\ncodex_lead_sandbox = \"{raw}\"\n"))
+                    .unwrap();
+            assert_eq!(cfg.policy.codex_lead_sandbox, mode);
+        }
+        let err = OctryxConfig::from_toml_str("[policy]\ncodex_lead_sandbox = \"full\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("codex_lead_sandbox") || err.contains("unknown variant"),
+            "{err}"
+        );
+        assert!(
+            err.contains("workspace-write"),
+            "o erro deve listar os valores válidos: {err}"
+        );
+    }
+
+    #[test]
+    fn init_template_comments_the_codex_lead_sandbox_default() {
+        let template = OctryxConfig::default_template_toml();
+        assert!(template.contains("# codex_lead_sandbox = \"workspace-write\""));
+        assert!(template.contains("# or \"read-only\" or \"none\""));
+        assert!(!template.contains("\ncodex_lead_sandbox"));
+        let parsed = OctryxConfig::from_toml_str(&template).unwrap();
+        assert_eq!(
+            parsed.policy.codex_lead_sandbox,
+            CodexSandboxMode::WorkspaceWrite
+        );
+        assert_eq!(parsed.agents["cursor"].sandbox_writable, ["~/.cursor"]);
+        assert!(template.contains("sandbox_writable = [\"~/.cursor\"] # Add the real agent state directory here if it differs."));
+    }
+
+    #[test]
+    fn worker_sandbox_config_defaults_parses_values_and_rejects_invalid_values() {
+        let defaults = OctryxConfig::default();
+        assert_eq!(defaults.policy.worker_sandbox, WorkerSandboxMode::Auto);
+        assert_eq!(
+            defaults.policy.sandbox_deny_read,
+            ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc"]
+        );
+        for (value, expected) in [
+            ("auto", WorkerSandboxMode::Auto),
+            ("os", WorkerSandboxMode::Os),
+            ("none", WorkerSandboxMode::None),
+        ] {
+            let parsed =
+                OctryxConfig::from_toml_str(&format!("[policy]\nworker_sandbox = \"{value}\"\n"))
+                    .unwrap();
+            assert_eq!(parsed.policy.worker_sandbox, expected);
+        }
+        let error = OctryxConfig::from_toml_str("[policy]\nworker_sandbox = \"full\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("worker_sandbox") || error.contains("unknown variant"),
+            "{error}"
+        );
+
+        let parsed = OctryxConfig::from_toml_str("[agents.cursor]\ncommand = \"agent\"\nadapter = \"pty-generic\"\nsandbox_writable = [\"~/.grok\"]\n").unwrap();
+        assert_eq!(parsed.agents["cursor"].sandbox_writable, ["~/.grok"]);
+        assert!(OctryxConfig::from_toml_str("[agents.cursor]\ncommand = \"agent\"\nadapter = \"pty-generic\"\nsandbox_writable = \"~/.grok\"\n").is_err());
+    }
+
+    #[test]
+    fn default_profiles_include_empirical_auth_and_pty_env_allow() {
+        let cfg = OctryxConfig::default();
+
+        let claude = &cfg.agents["claude"].env_allow;
+        for var in ["HOME", "PATH", "USER", "TERM", "LANG", "TMPDIR"] {
+            assert!(
+                claude.iter().any(|v| v == var),
+                "perfil claude deve permitir {var}"
+            );
+        }
+
+        for name in ["codex", "agy"] {
+            let allow = &cfg.agents[name].env_allow;
+            for var in ["HOME", "PATH", "TERM", "LANG", "TMPDIR"] {
+                assert!(
+                    allow.iter().any(|v| v == var),
+                    "perfil {name} deve permitir {var}"
+                );
+            }
+        }
+
+        let cursor = &cfg.agents["cursor"].env_allow;
+        for var in ["HOME", "PATH", "USER", "TERM", "LANG", "TMPDIR"] {
+            assert!(
+                cursor.iter().any(|v| v == var),
+                "perfil cursor deve permitir {var}"
+            );
+        }
+    }
+}
+
+/// Seção `[notify]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotifyConfig {
+    /// Comando (argv) executado para notificar; `{title}` e `{message}` são substituídos.
+    /// Vazio desliga as notificações.
+    pub command: Vec<String>,
+    /// Tipos de evento de task que notificam (`escalated`, `blocked`, `approved`).
+    pub on: Vec<String>,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            command: vec![
+                "osascript".to_string(),
+                "-e".to_string(),
+                "display notification \"{message}\" with title \"{title}\"".to_string(),
+            ],
+            on: vec![
+                "escalated".to_string(),
+                "blocked".to_string(),
+                "approved".to_string(),
+                "hook_failure".to_string(),
+            ],
+        }
+    }
+}
+
+/// Seção `[checks]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChecksConfig {
+    /// Timeout de cada comando de check, em segundos.
+    pub timeout_seconds: u32,
+    /// Roda a varredura de segredos e dados pessoais (D19) nos arquivos alterados.
+    pub sensitive_scan: bool,
+    /// Linhas finais da saída guardadas por comando.
+    pub output_tail_lines: u32,
+}
+
+impl Default for ChecksConfig {
+    fn default() -> Self {
+        Self {
+            timeout_seconds: 300,
+            sensitive_scan: true,
+            output_tail_lines: 40,
+        }
+    }
+}

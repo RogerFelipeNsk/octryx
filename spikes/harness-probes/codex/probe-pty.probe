@@ -1,0 +1,68 @@
+# Probe completo do Codex em modo interativo (C06 notify, C12, C13, C14, C15)
+wait_text "Ask Codex to do anything" 15000
+wait_idle 800 10000
+snapshot 01_idle_120x40
+
+# C12: testar resize para 80x24 e volta para 120x40
+resize 80 24
+sleep 2500
+wait_idle 500 5000
+snapshot 02_resized_80x24
+resize 120 40
+sleep 2500
+wait_idle 500 5000
+
+# C13: testar bracketed paste multilinha
+paste "linha1\nlinha2"
+sleep 400
+snapshot 03_after_multiline_paste
+
+# Limpa as duas linhas do input
+key C-u
+sleep 100
+key Backspace
+sleep 100
+key C-u
+sleep 300
+
+# C14: acionar pedido de permissao com -a on-request -s read-only (escrita fora do sandbox)
+send "execute o comando bash: mkdir ./octryx_codex_perm_never_run"
+sleep 200
+key Enter
+wait_text "(Would you like to|Approve|Allow|Yes, proceed|esc to cancel|Run command|Do you want)" 25000
+wait_idle 500 5000
+snapshot 04_permission_dialog
+
+# Cancela sem aprovar
+key Esc
+wait_idle 1000 10000
+snapshot 05_after_cancel_perm
+
+# C06: turno completo para confirmar notify no modo interativo
+send "quanto e 40 mais 2? responda apenas o numero"
+sleep 200
+key Enter
+wait_text "\b42\b" 25000
+wait_idle 1200 10000
+snapshot 06_after_turn
+
+# C15: testar conflito de Ctrl-o, Ctrl-] e Ctrl-\
+key C-o
+sleep 400
+snapshot 07_after_ctrl_o
+key C-o
+sleep 300
+
+key C-]
+sleep 300
+snapshot 08_after_ctrl_rbracket
+
+key "C-\\"
+sleep 300
+snapshot 09_after_ctrl_backslash
+
+# Sair limpo
+key C-c
+sleep 200
+key C-c
+expect_exit 8000

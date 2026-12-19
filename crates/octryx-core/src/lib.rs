@@ -1,0 +1,30 @@
+//! Tipos de domínio, subjects, validação de contratos, máquina de estados e schemas do Octryx.
+
+pub mod api;
+pub mod config;
+pub mod domain;
+pub mod error;
+pub mod ids;
+pub mod schemas;
+pub mod session;
+pub mod state;
+pub mod subject;
+
+pub use config::{
+    AgentProfile, CodexSandboxMode, DaemonConfig, ExecutionMode, GuardrailsConfig, McpConfig,
+    OctryxConfig, OpenWorkersMode, PauseConfig, ReviewerRoleConfig, RolesConfig, RunConfig,
+    UiConfig, WorkerSandboxMode,
+};
+
+pub use domain::{
+    Event, EventBuilder, EventDraft, Limits, Message, MessageKind, MessageRefs, Severity, Task,
+    TaskStatus, Verdict, VerdictItem, VerdictKind,
+};
+pub use error::{FieldError, TaskValidationError, ValidationError};
+pub use ids::{EventId, Participant, RunId, SessionId, TaskId};
+pub use session::{
+    OscSequence, ScreenView, SessionRole, SessionState, StartupDialog, StartupDialogKind,
+    StateChange, StateSource,
+};
+pub use state::{ApplyError, TaskState, TransitionError, transition};
+pub use subject::{Subject, SubjectFilter};

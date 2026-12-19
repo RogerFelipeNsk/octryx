@@ -1,0 +1,1088 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use octryx_adapters::{
+    Adapter, AdapterError, PlannedFile, SessionSpec, SpawnPlan, StateDetector, TrustEntry,
+};
+use octryx_bus::{EventBus, SqliteBus, SystemClock};
+use octryx_core::api::{
+    AgentSpawnResult, AgentStatusResult, ERR_FORBIDDEN, InboxReadResult, METHOD_AGENT_SPAWN,
+    METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_WHOAMI, METHOD_INBOX_READ,
+    METHOD_MSG_SEND, METHOD_RUN_LIST, METHOD_SESSION_KILL, METHOD_SESSION_SPAWN,
+    METHOD_TASK_RESUME, SessionSpawnParams, TaskGuardrailPayload, WhoAmIResult,
+};
+use octryx_core::{
+    Limits, OscSequence, Participant, ScreenView, SessionId, SessionRole, SessionState,
+    StartupDialog, StateChange, SubjectFilter, Task, TaskId, TaskStatus,
+};
+use octryxd::{CoreService, DaemonConfig, SessionService, start_daemon};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("falha ao rodar git");
+    assert!(
+        out.status.success(),
+        "git {:?} falhou em {}: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_git_repo_with_commit(dir: &Path) {
+    git_in(dir, &["init", "--quiet", "-b", "main"]);
+    git_in(dir, &["config", "user.name", "Octryx Test"]);
+    git_in(dir, &["config", "user.email", "octryx@example.com"]);
+    fs::write(dir.join("README.md"), "repo inicial\n").unwrap();
+    git_in(dir, &["add", "README.md"]);
+    git_in(dir, &["commit", "--quiet", "-m", "initial"]);
+}
+
+struct RpcClient {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+    next_id: u64,
+}
+
+impl RpcClient {
+    async fn connect(sock: &Path) -> Self {
+        let stream = UnixStream::connect(sock).await.unwrap();
+        let (r, w) = stream.into_split();
+        Self {
+            reader: BufReader::new(r),
+            writer: w,
+            next_id: 1,
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await.unwrap();
+        self.writer.flush().await.unwrap();
+
+        let mut resp_line = String::new();
+        self.reader.read_line(&mut resp_line).await.unwrap();
+        serde_json::from_str(&resp_line).unwrap()
+    }
+}
+
+async fn wait_for_file(path: &Path) -> String {
+    for _ in 0..150 {
+        if let Ok(text) = fs::read_to_string(path)
+            && !text.trim().is_empty()
+        {
+            return text.trim().to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("arquivo {} não foi gravado", path.display());
+}
+
+#[tokio::test]
+async fn agent_spawn_creates_managed_worktree_assigns_task_resolves_lead_and_keeps_worktree() {
+    let data_dir = TempDir::new().unwrap();
+    let out_tmp = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = repo_tmp.path();
+    init_git_repo_with_commit(repo);
+
+    // Fake harness para o lead e para o worker (com perfil claude-code para testar managed_worktree).
+    let lead_script = repo.join("lead_fake.py");
+    fs::write(
+        &lead_script,
+        r#"#!/usr/bin/env python3
+import os, sys, time
+with open(os.environ["LEAD_TOK_OUT"], "w") as f:
+    f.write(os.environ.get("OCTRYX_SESSION_TOKEN", ""))
+sys.stdout.write("Lead ready\n")
+sys.stdout.flush()
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lead_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let worker_script = repo.join("worker_claude_fake.py");
+    fs::write(
+        &worker_script,
+        r#"#!/usr/bin/env python3
+import os, sys, time
+with open(os.environ["WORKER_TOK_OUT"], "w") as f:
+    f.write(os.environ.get("OCTRYX_SESSION_TOKEN", ""))
+with open(os.environ["WORKER_CWD_OUT"], "w") as f:
+    f.write(os.getcwd())
+sys.stdout.write("Quick safety check\n")
+sys.stdout.flush()
+line = sys.stdin.readline()
+with open(os.environ["WORKER_STDIN_OUT"], "w") as f:
+    f.write(line)
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&worker_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Note: octryx.toml fica no workdir do lead sem commit, testando fallback de config no agent.spawn.
+    fs::write(
+        repo.join("octryx.toml"),
+        format!(
+            r#"[agents.custom]
+command = "{}"
+adapter = "pty-generic"
+env_allow = ["PATH", "LEAD_TOK_OUT"]
+
+[agents.claude]
+command = "{}"
+adapter = "claude-code"
+env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_CWD_OUT", "WORKER_STDIN_OUT"]
+"#,
+            lead_script.display(),
+            worker_script.display()
+        ),
+    )
+    .unwrap();
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+
+    let lead_tok_file = data_dir.path().join("lead.tok");
+    let worker_tok_file = out_tmp.path().join("worker.tok");
+    let worker_cwd_file = out_tmp.path().join("worker.cwd");
+    let worker_stdin_file = out_tmp.path().join("worker.stdin");
+
+    let mut lead_env = BTreeMap::new();
+    lead_env.insert(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_default(),
+    );
+    lead_env.insert(
+        "LEAD_TOK_OUT".to_string(),
+        lead_tok_file.display().to_string(),
+    );
+    lead_env.insert(
+        "WORKER_TOK_OUT".to_string(),
+        worker_tok_file.display().to_string(),
+    );
+    lead_env.insert(
+        "WORKER_CWD_OUT".to_string(),
+        worker_cwd_file.display().to_string(),
+    );
+    lead_env.insert(
+        "WORKER_STDIN_OUT".to_string(),
+        worker_stdin_file.display().to_string(),
+    );
+
+    let spawn_lead = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile": "custom",
+                "role": "lead",
+                "workdir": repo,
+                "session_id": "lead-a3",
+                "env": lead_env,
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .await;
+    assert!(
+        spawn_lead.get("error").is_none(),
+        "spawn lead falhou: {spawn_lead:?}"
+    );
+    let lead_tok = wait_for_file(&lead_tok_file).await;
+
+    // 1. Lead cria task via agent.task_create (D22: requests.task.create com source = lead-a3).
+    let task_create_resp = rpc
+        .call(
+            METHOD_AGENT_TASK_CREATE,
+            serde_json::json!({
+                "token": lead_tok,
+                "task": {
+                    "id": "TASK-WT-1",
+                    "goal": "Implementar feature no worktree",
+                    "acceptance": ["Compila e testa"],
+                    "allowed_paths": ["src/**"],
+                }
+            }),
+        )
+        .await;
+    assert!(
+        task_create_resp.get("error").is_none(),
+        "agent.task_create falhou: {task_create_resp:?}"
+    );
+    assert_eq!(task_create_resp["result"]["task_id"], "TASK-WT-1");
+
+    let req_events = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("requests.task.create").unwrap(),
+            Some(1),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(req_events.len(), 1);
+    assert_eq!(
+        req_events[0].event.source,
+        Participant::Agent("lead-a3".into())
+    );
+
+    let created_events = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.TASK-WT-1.created").unwrap(),
+            Some(1),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_events.len(), 1);
+    assert_eq!(created_events[0].event.source, Participant::Core);
+    assert_eq!(
+        created_events[0].event.causation_id,
+        Some(req_events[0].event.id)
+    );
+
+    // 2. Lead chama agent.spawn com task_id e prompt.
+    let agent_spawn_resp = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({
+                "token": lead_tok,
+                "profile": "claude",
+                "task_id": "TASK-WT-1",
+                "prompt": "Trabalhe na TASK-WT-1",
+            }),
+        )
+        .await;
+    assert!(
+        agent_spawn_resp.get("error").is_none(),
+        "agent.spawn falhou: {agent_spawn_resp:?}"
+    );
+    let spawned: AgentSpawnResult =
+        serde_json::from_value(agent_spawn_resp["result"].clone()).unwrap();
+    assert_eq!(
+        spawned.worktree,
+        data_dir
+            .path()
+            .join("worktrees")
+            .join(spawned.session_id.as_str())
+    );
+    assert_eq!(spawned.branch, format!("octryx/{}", spawned.session_id));
+    assert!(spawned.worktree.is_dir());
+
+    let worker_tok = wait_for_file(&worker_tok_file).await;
+    let worker_cwd = wait_for_file(&worker_cwd_file).await;
+    assert_eq!(
+        fs::canonicalize(&worker_cwd).unwrap(),
+        fs::canonicalize(&spawned.worktree).unwrap()
+    );
+
+    // Verifica que a task foi atribuída ao worker e iniciada (CREATED -> ASSIGNED -> IN_PROGRESS, rodada 1)
+    // e que `.octryx/task.json` foi gravado e excluído do git.
+    let task_state = daemon
+        .bus()
+        .get_task_state(&TaskId::new("TASK-WT-1").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task_state.status, TaskStatus::InProgress);
+    assert_eq!(task_state.round, 1);
+    assert_eq!(
+        task_state.assignee,
+        Some(Participant::Agent(spawned.session_id.as_str().to_string()))
+    );
+    assert!(spawned.worktree.join(".octryx/task.json").is_file());
+    assert!(
+        git_in(&spawned.worktree, &["status", "--porcelain"]).is_empty(),
+        ".octryx/ deve estar excluído do git"
+    );
+
+    // Verifica que managed_worktree = true permitiu resposta automática ao modal FolderTrust.
+    let startup_events = {
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = daemon
+                .bus()
+                .list(
+                    &SubjectFilter::parse(&format!("agents.{}.startup_dialog", spawned.session_id))
+                        .unwrap(),
+                    Some(1),
+                    10,
+                )
+                .await
+                .unwrap();
+            if !found.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        found
+    };
+    assert_eq!(startup_events.len(), 1);
+    assert_eq!(startup_events[0].event.payload["action"], "responded");
+    assert_eq!(startup_events[0].event.payload["kind"], "folder_trust");
+
+    // 3. Worker vê lead_session_id no whoami e consegue enviar mensagem para "lead" (I3).
+    let worker_who: WhoAmIResult = serde_json::from_value(
+        rpc.call(
+            METHOD_AGENT_WHOAMI,
+            serde_json::json!({ "token": worker_tok }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        worker_who.lead_session_id,
+        Some(SessionId::new("lead-a3").unwrap())
+    );
+
+    // Worker não pode chamar agent.task_create -> ERR_FORBIDDEN.
+    let forbidden_resp = rpc
+        .call(
+            METHOD_AGENT_TASK_CREATE,
+            serde_json::json!({
+                "token": worker_tok,
+                "task": {
+                    "id": "TASK-NOPE",
+                    "goal": "proibido",
+                    "acceptance": ["x"],
+                    "allowed_paths": ["*"],
+                }
+            }),
+        )
+        .await;
+    assert_eq!(forbidden_resp["error"]["code"], ERR_FORBIDDEN);
+
+    let send_to_lead = rpc
+        .call(
+            METHOD_MSG_SEND,
+            serde_json::json!({
+                "token": worker_tok,
+                "to": "lead",
+                "kind": "progress",
+                "body": "Comecei a task",
+            }),
+        )
+        .await;
+    assert!(
+        send_to_lead.get("error").is_none(),
+        "send to=lead falhou: {send_to_lead:?}"
+    );
+
+    let lead_inbox: InboxReadResult = serde_json::from_value(
+        rpc.call(METHOD_INBOX_READ, serde_json::json!({ "token": lead_tok }))
+            .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(lead_inbox.items.len(), 1);
+    assert_eq!(lead_inbox.items[0].from, spawned.session_id.as_str());
+    assert_eq!(lead_inbox.items[0].body, "Comecei a task");
+
+    // 4. agent.status lista o lead e o worker criado por ele (e ambos veem a run).
+    let lead_status: AgentStatusResult = serde_json::from_value(
+        rpc.call(
+            METHOD_AGENT_STATUS,
+            serde_json::json!({ "token": lead_tok }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(lead_status.sessions.len(), 2);
+    assert_eq!(lead_status.sessions[0].session_id.as_str(), "lead-a3");
+    assert_eq!(lead_status.sessions[1].session_id, spawned.session_id);
+    let run_id = lead_status.run_id.as_deref().expect("lead status run_id");
+    let runs: Vec<Value> = serde_json::from_value(
+        rpc.call(
+            METHOD_RUN_LIST,
+            serde_json::json!({ "include_ended": false }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert!(runs.iter().any(|run| run["run_id"] == run_id));
+
+    let worker_status: AgentStatusResult = serde_json::from_value(
+        rpc.call(
+            METHOD_AGENT_STATUS,
+            serde_json::json!({ "token": worker_tok }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(worker_status.sessions.len(), 2);
+    assert_eq!(worker_status.run_id.as_deref(), Some(run_id));
+
+    // Uma sessão worker iniciada sem run continua sem o campo no JSON.
+    let solo_tok_file = out_tmp.path().join("solo-worker.tok");
+    let mut solo_env = lead_env.clone();
+    solo_env.insert(
+        "LEAD_TOK_OUT".to_string(),
+        solo_tok_file.display().to_string(),
+    );
+    let solo_spawn = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile": "custom",
+                "role": "worker",
+                "workdir": repo,
+                "session_id": "solo-worker-a3",
+                "env": solo_env,
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .await;
+    assert!(
+        solo_spawn.get("error").is_none(),
+        "spawn solo: {solo_spawn:?}"
+    );
+    let solo_token = wait_for_file(&solo_tok_file).await;
+    let solo_status: AgentStatusResult = serde_json::from_value(
+        rpc.call(
+            METHOD_AGENT_STATUS,
+            serde_json::json!({ "token": solo_token }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(solo_status.run_id, None);
+    let solo_status_json = serde_json::to_value(&solo_status).unwrap();
+    assert!(solo_status_json.get("run_id").is_none());
+    let solo_kill = rpc
+        .call(
+            METHOD_SESSION_KILL,
+            serde_json::json!({ "session_id": "solo-worker-a3" }),
+        )
+        .await;
+    assert!(solo_kill.get("error").is_none());
+
+    // 5. Encerra o worker: worktree e branch continuam existindo (I7) e agent.status reflete Exited.
+    let kill_resp = rpc
+        .call(
+            METHOD_SESSION_KILL,
+            serde_json::json!({ "session_id": spawned.session_id }),
+        )
+        .await;
+    assert!(kill_resp.get("error").is_none());
+
+    assert!(
+        spawned.worktree.is_dir(),
+        "worktree gerenciado deveria continuar existindo após saída da sessão"
+    );
+    let branches = git_in(repo, &["branch", "--list", &spawned.branch]);
+    assert!(
+        branches.contains(&spawned.branch),
+        "branch {} deveria permanecer no repo: {branches:?}",
+        spawned.branch
+    );
+
+    let after_kill_status: AgentStatusResult = serde_json::from_value(
+        rpc.call(
+            METHOD_AGENT_STATUS,
+            serde_json::json!({ "token": lead_tok }),
+        )
+        .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(after_kill_status.sessions.len(), 2);
+    assert!(after_kill_status.sessions[1].state.is_exited());
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_duplicate() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let data_dir = TempDir::new().unwrap();
+        let repo_tmp = TempDir::new().unwrap();
+        let repo = repo_tmp.path();
+        init_git_repo_with_commit(repo);
+
+        let lead_script = repo.join("lead-a6.sh");
+        fs::write(
+            &lead_script,
+            "#!/bin/sh\nprintf '%s' \"$OCTRYX_SESSION_TOKEN\" > \"$LEAD_TOK_OUT\"\nprintf 'lead-ready\\n'\nwhile IFS= read -r line; do printf 'lead:%s\\n' \"$line\"; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&lead_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let worker_script = repo.join("worker-a6.sh");
+        fs::write(
+            &worker_script,
+            "#!/bin/sh\nprintf 'worker-ready\\n'\n[ ! -f committed-before-resume.txt ] || printf 'committed-visible\\n'\n[ ! -f uncommitted-before-resume.txt ] || printf 'uncommitted-visible\\n'\nwhile IFS= read -r line; do printf 'received:%s\\nworker-ready\\n' \"$line\"; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&worker_script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            repo.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[agents.lead]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
+                lead_script.display(),
+                worker_script.display()
+            ),
+        )
+        .unwrap();
+
+        let daemon = start_daemon(DaemonConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            rebuild_projections: false,
+        })
+        .await
+        .unwrap();
+        let core = CoreService::with_clock(Arc::clone(daemon.bus()), Arc::new(SystemClock));
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let lead_token_path = data_dir.path().join("lead.token");
+        let spawn_lead = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "lead",
+                    "role": "lead",
+                    "workdir": repo,
+                    "session_id": "lead-a6",
+                    "env": {"PATH": std::env::var("PATH").unwrap_or_default(),
+                            "LEAD_TOK_OUT": lead_token_path},
+                    "cols": 80,
+                    "rows": 24,
+                }),
+            )
+            .await;
+        assert!(spawn_lead.get("error").is_none(), "{spawn_lead:?}");
+        let lead_token = wait_for_file(&lead_token_path).await;
+
+        let task_id = TaskId::new("TASK-A6-REUSE").unwrap();
+        core.create_task(Task {
+            id: task_id.clone(),
+            run_id: None,
+            parent: None,
+            assignee: None,
+            repo: repo.display().to_string(),
+            base_ref: "main".to_string(),
+            goal: "continue after a guardrail".to_string(),
+            context: None,
+            acceptance: vec!["preserve both files".to_string()],
+            allowed_paths: vec!["**".to_string()],
+            checks: Vec::new(),
+            limits: Limits::default(),
+        })
+        .await
+        .unwrap();
+        let first = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({"token": lead_token, "profile": "worker", "task_id": task_id}),
+            )
+            .await;
+        assert!(first.get("error").is_none(), "{first:?}");
+        let first: AgentSpawnResult = serde_json::from_value(first["result"].clone()).unwrap();
+        let first_worker_info = daemon.sessions().get(&first.session_id).await.unwrap();
+        assert_eq!(first_worker_info.workdir, first.worktree);
+
+        let committed = first.worktree.join("committed-before-resume.txt");
+        fs::write(&committed, "committed work\n").unwrap();
+        git_in(&first.worktree, &["add", "committed-before-resume.txt"]);
+        git_in(
+            &first.worktree,
+            &["commit", "--quiet", "-m", "committed before resume"],
+        );
+        let uncommitted = first.worktree.join("uncommitted-before-resume.txt");
+        fs::write(&uncommitted, "uncommitted work\n").unwrap();
+
+        daemon
+            .sessions()
+            .kill(&first.session_id, Some(100))
+            .await
+            .unwrap();
+        core.block_task_with_guardrail(
+            task_id.clone(),
+            &TaskGuardrailPayload {
+                guardrail: "round_timeout".to_string(),
+                reason: "worker turn timed out".to_string(),
+                round: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let resume = rpc
+            .call(
+                METHOD_TASK_RESUME,
+                serde_json::json!({"task_id": task_id, "reason": "continue the work"}),
+            )
+            .await;
+        assert!(resume.get("error").is_none(), "{resume:?}");
+        let resumed_state = core.get_task(&task_id).await.unwrap();
+
+        let lead_messages = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("msgs.lead-a6").unwrap(),
+                Some(1),
+                20,
+            )
+            .await
+            .unwrap();
+        assert!(lead_messages.iter().any(|event| {
+            event.event.payload["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("spawn_agent") && body.contains(task_id.as_str()))
+        }));
+
+        let resumed_spawn = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({"token": lead_token, "profile": "worker", "task_id": task_id}),
+            )
+            .await;
+        assert!(
+            resumed_spawn.get("error").is_none(),
+            "reatribuição falhou: {resumed_spawn:?}"
+        );
+        let resumed_spawn: AgentSpawnResult =
+            serde_json::from_value(resumed_spawn["result"].clone()).unwrap();
+        assert_eq!(resumed_spawn.worktree, first.worktree);
+        assert_eq!(resumed_spawn.branch, first.branch);
+        assert!(committed.is_file());
+        assert_eq!(fs::read_to_string(&uncommitted).unwrap(), "uncommitted work\n");
+
+        let state = core.get_task(&task_id).await.unwrap();
+        assert_eq!(state.status, TaskStatus::InProgress);
+        assert_eq!(state.round, resumed_state.round);
+        assert_eq!(state.rounds_total, resumed_state.rounds_total);
+        assert_eq!(
+            state.assignee,
+            Some(Participant::Agent(resumed_spawn.session_id.as_str().to_string()))
+        );
+        let reassigned = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("tasks.TASK-A6-REUSE.reassigned").unwrap(),
+                Some(1),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reassigned.len(), 1);
+        assert_eq!(reassigned[0].event.source, Participant::Core);
+        assert_eq!(
+            reassigned[0].event.payload["from"],
+            serde_json::to_value(Participant::Agent(first.session_id.as_str().to_string()))
+                .unwrap()
+        );
+        assert_eq!(
+            reassigned[0].event.payload["to"],
+            serde_json::to_value(Participant::Agent(resumed_spawn.session_id.as_str().to_string()))
+                .unwrap()
+        );
+
+        let task_pty = daemon
+            .sessions()
+            .get_live_pty(&resumed_spawn.session_id)
+            .unwrap();
+        let expected = [
+            "continuação após a saída do worker anterior",
+            "committed-visible",
+            "uncommitted-visible",
+        ];
+        assert!(tokio::task::spawn_blocking(move || {
+            task_pty.wait_for_ring(Duration::from_secs(5), |ring| {
+                let output = String::from_utf8_lossy(ring);
+                expected.iter().all(|part| output.contains(part))
+            })
+        })
+        .await
+        .unwrap());
+
+        let live_duplicate = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({"token": lead_token, "profile": "worker", "task_id": task_id}),
+            )
+            .await;
+        assert!(live_duplicate.get("error").is_some(), "{live_duplicate:?}");
+        assert!(live_duplicate["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("worker responsável"));
+        let assign_requests = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("requests.task.assign").unwrap(),
+                Some(1),
+                20,
+            )
+            .await
+            .unwrap();
+        assert!(assign_requests.iter().any(|event| {
+            event.event.task_id.as_ref() == Some(&task_id)
+                && event.event.payload["accepted"] == false
+                && event.event.payload["error_kind"] == "worker_alive"
+        }));
+        assert!(assign_requests.iter().any(|event| {
+            event.event.task_id.as_ref() == Some(&task_id)
+                && event.event.payload["accepted"] == true
+                && event.event.payload["from"]
+                    == serde_json::to_value(Participant::Agent(
+                        first.session_id.as_str().to_string(),
+                    ))
+                    .unwrap()
+                && event.event.payload["to"]
+                    == serde_json::to_value(Participant::Agent(
+                        resumed_spawn.session_id.as_str().to_string(),
+                    ))
+                    .unwrap()
+        }));
+
+        daemon.bus().recover_task_projections(true).await.unwrap();
+        let rebuilt = core.get_task(&task_id).await.unwrap();
+        assert_eq!(rebuilt.status, TaskStatus::InProgress);
+        assert_eq!(rebuilt.assignee, state.assignee);
+
+        let missing_wt_task = TaskId::new("TASK-A6-MISSING-WT").unwrap();
+        core.create_task(Task {
+            id: missing_wt_task.clone(),
+            run_id: None,
+            parent: None,
+            assignee: None,
+            repo: repo.display().to_string(),
+            base_ref: "main".to_string(),
+            goal: "continue in a new worktree if the previous one disappeared".to_string(),
+            context: None,
+            acceptance: vec!["reassignment succeeds".to_string()],
+            allowed_paths: vec!["**".to_string()],
+            checks: Vec::new(),
+            limits: Limits::default(),
+        })
+        .await
+        .unwrap();
+        let first_missing = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({
+                    "token": lead_token,
+                    "profile": "worker",
+                    "task_id": missing_wt_task,
+                }),
+            )
+            .await;
+        assert!(first_missing.get("error").is_none(), "{first_missing:?}");
+        let first_missing: AgentSpawnResult =
+            serde_json::from_value(first_missing["result"].clone()).unwrap();
+        daemon
+            .sessions()
+            .kill(&first_missing.session_id, Some(100))
+            .await
+            .unwrap();
+        fs::remove_dir_all(&first_missing.worktree).unwrap();
+        core.block_task_with_guardrail(
+            missing_wt_task.clone(),
+            &TaskGuardrailPayload {
+                guardrail: "round_timeout".to_string(),
+                reason: "worker turn timed out".to_string(),
+                round: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let resume_missing = rpc
+            .call(
+                METHOD_TASK_RESUME,
+                serde_json::json!({
+                    "task_id": missing_wt_task,
+                    "reason": "resume without previous worktree",
+                }),
+            )
+            .await;
+        assert!(resume_missing.get("error").is_none(), "{resume_missing:?}");
+        let new_missing = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({
+                    "token": lead_token,
+                    "profile": "worker",
+                    "task_id": missing_wt_task,
+                }),
+            )
+            .await;
+        assert!(new_missing.get("error").is_none(), "{new_missing:?}");
+        let new_missing: AgentSpawnResult =
+            serde_json::from_value(new_missing["result"].clone()).unwrap();
+        assert_ne!(new_missing.worktree, first_missing.worktree);
+        assert_ne!(new_missing.branch, first_missing.branch);
+        assert!(new_missing.worktree.is_dir());
+        assert_eq!(
+            core.get_task(&missing_wt_task).await.unwrap().assignee,
+            Some(Participant::Agent(new_missing.session_id.as_str().to_string()))
+        );
+
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .expect("task A6 timed out");
+}
+
+struct NoopDetector;
+
+impl StateDetector for NoopDetector {
+    fn on_output(&mut self, _bytes: &[u8]) -> Option<StateChange> {
+        None
+    }
+    fn on_osc(&mut self, _osc: &OscSequence) -> Option<StateChange> {
+        None
+    }
+    fn on_screen(&mut self, _screen: &dyn ScreenView) -> Option<StateChange> {
+        None
+    }
+    fn on_hook(&mut self, _event: &octryx_adapters::HookEvent) -> Option<StateChange> {
+        None
+    }
+    fn on_silence(&mut self, _elapsed: Duration) -> Option<StateChange> {
+        None
+    }
+    fn on_exit(&mut self, code: Option<i32>) -> Option<StateChange> {
+        Some(StateChange {
+            state: SessionState::Exited { code },
+            source: octryx_core::StateSource::Process,
+            detail: "exit".to_string(),
+        })
+    }
+    fn on_startup_screen(&mut self, _screen: &dyn ScreenView) -> Option<StartupDialog> {
+        None
+    }
+}
+
+struct FakeTrustAdapter {
+    trust_file: PathBuf,
+    preexisting_key: String,
+    script: PathBuf,
+}
+
+impl Adapter for FakeTrustAdapter {
+    fn id(&self) -> &str {
+        "fake-trust"
+    }
+
+    fn prepare(&self, _spec: &SessionSpec) -> Result<SpawnPlan, AdapterError> {
+        let mut env = BTreeMap::new();
+        env.insert("SHELL".to_string(), "/bin/sh".to_string());
+        Ok(SpawnPlan {
+            program: self.script.display().to_string(),
+            args: Vec::new(),
+            env,
+            files: Vec::<PlannedFile>::new(),
+            git_exclude: Vec::new(),
+            warnings: Vec::new(),
+        })
+    }
+
+    fn detector(&self, _spec: &SessionSpec) -> Box<dyn StateDetector> {
+        Box::new(NoopDetector)
+    }
+
+    fn version_args(&self) -> &'static [&'static str] {
+        &["--version"]
+    }
+
+    fn check_version(&self, output: &str) -> octryx_adapters::VersionCheck {
+        octryx_adapters::VersionCheck::compare("1.0.0", output)
+    }
+
+    fn trust_entries(&self, spec: &SessionSpec) -> Vec<TrustEntry> {
+        vec![
+            TrustEntry {
+                config_file: self.trust_file.clone(),
+                key: self.preexisting_key.clone(),
+            },
+            TrustEntry {
+                config_file: self.trust_file.clone(),
+                key: spec.workdir.display().to_string(),
+            },
+        ]
+    }
+
+    fn trust_entry_exists(&self, entry: &TrustEntry) -> Result<bool, AdapterError> {
+        let Ok(raw) = fs::read_to_string(&entry.config_file) else {
+            return Ok(false);
+        };
+        let val: Value = serde_json::from_str(&raw).map_err(|e| AdapterError::InvalidAdapter {
+            reason: e.to_string(),
+        })?;
+        Ok(val
+            .get("trusted")
+            .and_then(Value::as_object)
+            .is_some_and(|map| map.contains_key(&entry.key)))
+    }
+
+    fn forget_trust(&self, entry: &TrustEntry) -> Result<(), AdapterError> {
+        let raw = fs::read_to_string(&entry.config_file)?;
+        let mut val: Value =
+            serde_json::from_str(&raw).map_err(|e| AdapterError::InvalidAdapter {
+                reason: e.to_string(),
+            })?;
+        if let Some(map) = val.get_mut("trusted").and_then(Value::as_object_mut) {
+            map.remove(&entry.key);
+        }
+        fs::write(
+            &entry.config_file,
+            serde_json::to_string_pretty(&val).unwrap(),
+        )?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn trust_cleanup_i8_removes_only_entries_created_during_session() {
+    let data_dir = TempDir::new().unwrap();
+    let workdir_tmp = TempDir::new().unwrap();
+    let workdir = workdir_tmp.path();
+    let trust_file = data_dir.path().join("fake-harness-config.json");
+
+    let preexisting_key = "/Users/example/preexisting-project".to_string();
+    fs::write(
+        &trust_file,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "trusted": {
+                preexisting_key.clone(): true
+            },
+            "otherSetting": 42
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Script simula o harness gravando o workdir atual no arquivo de confiança ao aceitar o modal.
+    let script = workdir.join("write_trust.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, os
+path = os.environ["TRUST_FILE"]
+with open(path, "r") as f:
+    data = json.load(f)
+data.setdefault("trusted", {})[os.environ["TRUST_KEY"]] = True
+with open(path, "w") as f:
+    json.dump(data, f, indent=2)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        workdir.join("octryx.toml"),
+        format!(
+            "[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TRUST_FILE\", \"TRUST_KEY\"]\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+
+    let bus: Arc<dyn EventBus> =
+        Arc::new(SqliteBus::open(data_dir.path().join("octryx.db")).unwrap());
+    let service = SessionService::new(
+        Arc::clone(&bus),
+        Arc::new(SystemClock),
+        data_dir.path().to_path_buf(),
+    );
+
+    let adapter = Box::new(FakeTrustAdapter {
+        trust_file: trust_file.clone(),
+        preexisting_key: preexisting_key.clone(),
+        script: script.clone(),
+    });
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_default(),
+    );
+    env.insert("TRUST_FILE".to_string(), trust_file.display().to_string());
+    env.insert("TRUST_KEY".to_string(), workdir.display().to_string());
+
+    let sid = SessionId::new("sess-i8").unwrap();
+    service
+        .spawn_with_adapter(
+            SessionSpawnParams {
+                profile: "custom".to_string(),
+                role: SessionRole::Worker,
+                workdir: workdir.to_path_buf(),
+                session_id: Some(sid.clone()),
+                task_id: None,
+                extra_args: vec![],
+                env,
+                cols: 80,
+                rows: 24,
+                managed_worktree: true,
+            },
+            adapter,
+        )
+        .await
+        .unwrap();
+
+    // Aguarda a sessão encerrar naturalmente e o supervisor executar forget_trust.
+    for _ in 0..100 {
+        let info = service.get(&sid).await.unwrap();
+        if info.state.is_exited() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let final_info = service.get(&sid).await.unwrap();
+    assert!(final_info.state.is_exited());
+
+    let after_raw = fs::read_to_string(&trust_file).unwrap();
+    let after: Value = serde_json::from_str(&after_raw).unwrap();
+    let trusted = after["trusted"].as_object().unwrap();
+
+    assert_eq!(
+        trusted.get(&preexisting_key).and_then(Value::as_bool),
+        Some(true),
+        "entrada pré-existente deveria ser preservada: {after_raw}"
+    );
+    assert!(
+        !trusted.contains_key(&workdir.display().to_string()),
+        "entrada gravada durante a sessão deveria ser removida por I8: {after_raw}"
+    );
+    assert_eq!(after["otherSetting"], 42);
+
+    service.shutdown_all().await;
+}
