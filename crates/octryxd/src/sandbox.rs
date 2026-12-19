@@ -6,12 +6,21 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use octryx_adapters::{Adapter, GitWriteSet, SandboxKind, SandboxSpec, generate_profile};
+use octryx_adapters::{
+    Adapter, GitWriteSet, SandboxKind, SandboxSpec, generate_landlock_rules, generate_profile,
+};
 use octryx_core::WorkerSandboxMode;
 use octryx_core::api::{SessionSandbox, SessionSandboxKind};
 use tracing::warn;
 
 pub(crate) const DEFAULT_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SandboxPlatform {
+    Macos,
+    Linux { abi2: bool },
+    Other,
+}
 
 #[derive(Debug)]
 pub(crate) struct WorkerSandboxPlan {
@@ -22,7 +31,7 @@ pub(crate) struct WorkerSandboxPlan {
 /// Resolve o modo de sandbox para um worker. `is_macos` e `exec_path` são parâmetros para teste.
 pub(crate) fn resolve_worker_sandbox(
     mode: WorkerSandboxMode,
-    is_macos: bool,
+    platform: SandboxPlatform,
     exec_path: &Path,
 ) -> Result<WorkerSandboxPlan, String> {
     match mode {
@@ -31,28 +40,60 @@ pub(crate) fn resolve_worker_sandbox(
             warn!(%reason, "worker sem sandbox de sistema");
             Ok(none_plan(reason))
         }
-        WorkerSandboxMode::Auto if !is_macos => {
+        WorkerSandboxMode::Auto
+            if matches!(
+                platform,
+                SandboxPlatform::Other | SandboxPlatform::Linux { abi2: false }
+            ) =>
+        {
             let reason =
                 "sandbox de sistema indisponível neste sistema (worker_sandbox=auto)".to_string();
             warn!(%reason, "worker sem sandbox de sistema");
             Ok(none_plan(reason))
         }
-        WorkerSandboxMode::Os if !is_macos => {
-            Err("worker_sandbox=os exige macOS e /usr/bin/sandbox-exec".to_string())
+        WorkerSandboxMode::Os if matches!(platform, SandboxPlatform::Other) => {
+            Err("worker_sandbox=os não é suportado nesta plataforma".to_string())
         }
-        WorkerSandboxMode::Auto if !exec_path.is_file() => {
+        WorkerSandboxMode::Os if matches!(platform, SandboxPlatform::Linux { abi2: false }) => {
+            Err("worker_sandbox=os exige Landlock ABI 2 ou superior".to_string())
+        }
+        WorkerSandboxMode::Auto | WorkerSandboxMode::Os
+            if matches!(platform, SandboxPlatform::Linux { abi2: true })
+                && !exec_path.is_file() =>
+        {
+            if mode == WorkerSandboxMode::Os {
+                Err(format!(
+                    "worker_sandbox=os exige octryx-sandbox ao lado do daemon: {}",
+                    exec_path.display()
+                ))
+            } else {
+                let reason = format!(
+                    "octryx-sandbox ausente ao lado do daemon: {}; worker_sandbox=auto seguiu sem sandbox",
+                    exec_path.display()
+                );
+                warn!(%reason, "worker sem sandbox de sistema");
+                Ok(none_plan(reason))
+            }
+        }
+        WorkerSandboxMode::Auto if platform == SandboxPlatform::Macos && !exec_path.is_file() => {
             let reason =
                 format!("{DEFAULT_SANDBOX_EXEC} ausente; worker_sandbox=auto seguiu sem sandbox");
             warn!(%reason, "worker sem sandbox de sistema");
             Ok(none_plan(reason))
         }
-        WorkerSandboxMode::Os if !exec_path.is_file() => Err(format!(
-            "worker_sandbox=os exige sandbox-exec executável em {}",
-            exec_path.display()
-        )),
+        WorkerSandboxMode::Os if platform == SandboxPlatform::Macos && !exec_path.is_file() => {
+            Err(format!(
+                "worker_sandbox=os exige sandbox-exec executável em {}",
+                exec_path.display()
+            ))
+        }
         WorkerSandboxMode::Auto | WorkerSandboxMode::Os => Ok(WorkerSandboxPlan {
             info: SessionSandbox {
-                kind: SessionSandboxKind::MacosSeatbelt,
+                kind: if matches!(platform, SandboxPlatform::Linux { .. }) {
+                    SessionSandboxKind::LinuxLandlock
+                } else {
+                    SessionSandboxKind::MacosSeatbelt
+                },
                 reason: None,
             },
             exec_path: Some(exec_path.to_path_buf()),
@@ -70,8 +111,23 @@ fn none_plan(reason: String) -> WorkerSandboxPlan {
     }
 }
 
-pub(crate) fn platform_is_macos() -> bool {
-    cfg!(target_os = "macos")
+pub(crate) fn platform() -> SandboxPlatform {
+    if cfg!(target_os = "macos") {
+        SandboxPlatform::Macos
+    } else if cfg!(target_os = "linux") {
+        SandboxPlatform::Linux {
+            abi2: crate::landlock::landlock_abi().is_some(),
+        }
+    } else {
+        SandboxPlatform::Other
+    }
+}
+
+pub(crate) fn default_launcher_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("octryx-sandbox")))
+        .unwrap_or_else(|| PathBuf::from("octryx-sandbox"))
 }
 
 pub(crate) fn apply_sandbox_exec(
@@ -153,6 +209,35 @@ pub(crate) fn write_profile(
         ));
     }
     Ok(profile_path)
+}
+
+pub(crate) fn write_rules(
+    data_dir: &Path,
+    tag: &str,
+    spec: &SandboxSpec,
+) -> Result<PathBuf, String> {
+    let dir = data_dir.join("sandbox");
+    fs::create_dir_all(&dir).map_err(|e| format!("falha ao criar diretório de regras: {e}"))?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o700))
+        .map_err(|e| format!("falha ao proteger diretório de regras: {e}"))?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("falha ao canonicalizar diretório de regras: {e}"))?;
+    let path = dir.join(format!("{tag}.json"));
+    let bytes = serde_json::to_vec(
+        &generate_landlock_rules(spec)
+            .map_err(|e| format!("falha ao gerar regras Landlock: {e}"))?,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("falha ao criar regras '{}': {e}", path.display()))?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("falha ao escrever regras: {e}"))?;
+    Ok(path)
 }
 
 pub(crate) fn remove_profile(profile_path: Option<&Path>) {
@@ -246,27 +331,87 @@ mod tests {
         let existing = Path::new("/usr/bin/true");
         let missing = Path::new("/tmp/example-missing-sandbox-exec");
         assert_eq!(
-            resolve_worker_sandbox(WorkerSandboxMode::Auto, false, missing)
+            resolve_worker_sandbox(WorkerSandboxMode::Auto, SandboxPlatform::Other, missing)
                 .unwrap()
                 .info
                 .kind,
             SessionSandboxKind::None
         );
-        assert!(resolve_worker_sandbox(WorkerSandboxMode::Os, false, existing).is_err());
-        assert!(resolve_worker_sandbox(WorkerSandboxMode::Os, true, missing).is_err());
+        assert!(
+            resolve_worker_sandbox(WorkerSandboxMode::Os, SandboxPlatform::Other, existing)
+                .is_err()
+        );
+        assert!(
+            resolve_worker_sandbox(WorkerSandboxMode::Os, SandboxPlatform::Macos, missing).is_err()
+        );
         assert_eq!(
-            resolve_worker_sandbox(WorkerSandboxMode::None, true, missing)
+            resolve_worker_sandbox(WorkerSandboxMode::None, SandboxPlatform::Macos, missing)
                 .unwrap()
                 .info
                 .kind,
             SessionSandboxKind::None
         );
         assert_eq!(
-            resolve_worker_sandbox(WorkerSandboxMode::Auto, true, existing)
+            resolve_worker_sandbox(WorkerSandboxMode::Auto, SandboxPlatform::Macos, existing)
                 .unwrap()
                 .info
                 .kind,
             SessionSandboxKind::MacosSeatbelt
+        );
+    }
+
+    #[test]
+    fn linux_worker_sandbox_requires_abi_two_and_launcher() {
+        let launcher = Path::new("/usr/bin/true");
+        let absent = Path::new("/tmp/example-missing-octryx-sandbox");
+        assert_eq!(
+            resolve_worker_sandbox(
+                WorkerSandboxMode::Auto,
+                SandboxPlatform::Linux { abi2: true },
+                launcher
+            )
+            .unwrap()
+            .info
+            .kind,
+            SessionSandboxKind::LinuxLandlock
+        );
+        assert_eq!(
+            resolve_worker_sandbox(
+                WorkerSandboxMode::Auto,
+                SandboxPlatform::Linux { abi2: false },
+                launcher
+            )
+            .unwrap()
+            .info
+            .kind,
+            SessionSandboxKind::None
+        );
+        assert!(
+            resolve_worker_sandbox(
+                WorkerSandboxMode::Os,
+                SandboxPlatform::Linux { abi2: false },
+                launcher
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_worker_sandbox(
+                WorkerSandboxMode::Auto,
+                SandboxPlatform::Linux { abi2: true },
+                absent
+            )
+            .unwrap()
+            .info
+            .kind,
+            SessionSandboxKind::None
+        );
+        assert!(
+            resolve_worker_sandbox(
+                WorkerSandboxMode::Os,
+                SandboxPlatform::Linux { abi2: true },
+                absent
+            )
+            .is_err()
         );
     }
 

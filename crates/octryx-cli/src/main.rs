@@ -1012,6 +1012,7 @@ fn format_session_line(info: &SessionInfo) -> String {
         .map_or_else(String::new, |warning| format!("  warning={warning}"));
     let sandbox = match info.sandbox.kind {
         SessionSandboxKind::MacosSeatbelt => "macos-seatbelt",
+        SessionSandboxKind::LinuxLandlock => "linux-landlock",
         SessionSandboxKind::None => "none",
     };
     format!(
@@ -1041,6 +1042,7 @@ fn print_session_details(info: &SessionInfo) {
     let warning = info.warning.as_deref().unwrap_or("-");
     let sandbox_kind = match info.sandbox.kind {
         SessionSandboxKind::MacosSeatbelt => "macos-seatbelt",
+        SessionSandboxKind::LinuxLandlock => "linux-landlock",
         SessionSandboxKind::None => "none",
     };
     let sandbox_reason = info.sandbox.reason.as_deref().unwrap_or("-");

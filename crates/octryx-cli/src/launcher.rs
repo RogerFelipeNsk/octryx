@@ -94,7 +94,7 @@ pub async fn ensure_daemon(data_dir: &Path) -> Result<()> {
     }
 }
 
-fn find_octryxd() -> Result<PathBuf> {
+pub(crate) fn find_octryxd() -> Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let sibling = exe.with_file_name("octryxd");
         if sibling.is_file() {

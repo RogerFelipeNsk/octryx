@@ -14,9 +14,11 @@ trap 'rm -rf "$src"' EXIT
 (cd "$root" && git ls-files -co --exclude-standard -z | xargs -0 tar -cf - ) | tar -xf - -C "$src"
 (cd "$src" && git init -q && git add -A && git -c user.name=x -c user.email=x@example.com commit -qm snapshot)
 [ "$#" -gt 0 ] || set -- scripts/check.sh
+# A cópia entra só leitura e é copiada para o disco do container: o compartilhamento de pastas
+# do Docker Desktop (fakeowner) não funciona com Landlock, e os testes de sandbox leem a árvore.
 "$engine" run --rm --init \
-    -v "$src:/octryx/src" \
+    -v "$src:/octryx/host:ro" \
     -v octryx-linux-cargo:/octryx/cargo \
     -v octryx-linux-target:/octryx/target \
     -e CARGO_TARGET_DIR=/octryx/target -e CARGO_HOME=/octryx/cargo \
-    "$image" "$@"
+    "$image" sh -c 'cp -R --preserve=mode /octryx/host/. /octryx/src && exec "$@"' sh "$@"

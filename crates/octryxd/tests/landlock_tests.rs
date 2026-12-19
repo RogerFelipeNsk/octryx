@@ -9,6 +9,35 @@ use tempfile::TempDir;
 fn launcher() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_octryx-sandbox"))
 }
+
+#[test]
+fn landlock_probe_reports_kernel_abi_two_or_newer() {
+    let mut child = Command::new(launcher())
+        .arg("--probe")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "landlock --probe timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .starts_with("landlock abi>=2")
+    );
+}
 fn rules_file(dir: &TempDir, rules: &LandlockRules) -> PathBuf {
     let path = dir.path().join("rules.json");
     std::fs::write(&path, serde_json::to_vec(rules).unwrap()).unwrap();

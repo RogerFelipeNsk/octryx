@@ -18,8 +18,8 @@ use octryx_checks::{
     ChecksRequest, CommandWrapper, failure_signature, run_checks_cancellable_with_wrapper,
 };
 use octryx_core::api::{
-    CheckResult, ENV_ALLOWED_REF, SESSION_TOKEN_ENV, TaskChecksPayload, TaskGuardrailPayload,
-    TaskVerdictPayload,
+    CheckResult, ENV_ALLOWED_REF, SESSION_TOKEN_ENV, SessionSandboxKind, TaskChecksPayload,
+    TaskGuardrailPayload, TaskVerdictPayload,
 };
 use octryx_core::config::OctryxConfig;
 use octryx_core::{
@@ -35,8 +35,8 @@ use crate::guardrails::{
     TaskEpochHistory, dispatch_notification, evaluate_post_checks, evaluate_post_verdict_changes,
 };
 use crate::sandbox::{
-    DEFAULT_SANDBOX_EXEC, effective_home, expand_home_path, git_sandbox_env, platform_is_macos,
-    remove_profile, resolve_worker_sandbox, write_profile,
+    DEFAULT_SANDBOX_EXEC, default_launcher_path, effective_home, expand_home_path, git_sandbox_env,
+    platform, remove_profile, resolve_worker_sandbox, write_profile, write_rules,
 };
 use crate::service::CoreService;
 use crate::sessions::{SessionError, SessionService, build_adapter};
@@ -90,7 +90,6 @@ fn prepare_cycle_sandbox(
 ) -> Result<Option<CycleSandbox>, String> {
     match params.config.policy.worker_sandbox {
         WorkerSandboxMode::None => return Ok(None),
-        WorkerSandboxMode::Auto if !platform_is_macos() => return Ok(None),
         WorkerSandboxMode::Auto | WorkerSandboxMode::Os => {}
     }
     let exec_path = params
@@ -100,12 +99,15 @@ fn prepare_cycle_sandbox(
         .read()
         .expect("sandbox_exec_override rwlock poisoned")
         .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SANDBOX_EXEC));
-    let selected = resolve_worker_sandbox(
-        params.config.policy.worker_sandbox,
-        platform_is_macos(),
-        &exec_path,
-    )?;
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "linux") {
+                default_launcher_path()
+            } else {
+                PathBuf::from(DEFAULT_SANDBOX_EXEC)
+            }
+        });
+    let selected =
+        resolve_worker_sandbox(params.config.policy.worker_sandbox, platform(), &exec_path)?;
     let Some(exec_path) = selected.exec_path else {
         return Ok(None);
     };
@@ -141,11 +143,12 @@ fn prepare_cycle_sandbox(
         SandboxKind::Reviewer => "reviewer",
         SandboxKind::Checks => "checks",
     };
-    let profile_path = write_profile(
-        &params.data_dir,
-        &format!("cycle-{profile_tag}-{}", Uuid::new_v4().simple()),
-        &spec,
-    )?;
+    let tag = format!("cycle-{profile_tag}-{}", Uuid::new_v4().simple());
+    let profile_path = if selected.info.kind == SessionSandboxKind::LinuxLandlock {
+        write_rules(&params.data_dir, &tag, &spec)?
+    } else {
+        write_profile(&params.data_dir, &tag, &spec)?
+    };
 
     let mut sandbox_env = BTreeMap::new();
     for key in ["HOME", "TMPDIR"] {
@@ -166,7 +169,15 @@ fn prepare_cycle_sandbox(
     Ok(Some(CycleSandbox {
         wrapper: CommandWrapper {
             program: exec_path,
-            args: vec!["-f".to_string(), profile_path.display().to_string()],
+            args: if selected.info.kind == SessionSandboxKind::LinuxLandlock {
+                vec![
+                    "--rules".into(),
+                    profile_path.display().to_string(),
+                    "--".into(),
+                ]
+            } else {
+                vec!["-f".to_string(), profile_path.display().to_string()]
+            },
             env: sandbox_env,
         },
         profile_path,

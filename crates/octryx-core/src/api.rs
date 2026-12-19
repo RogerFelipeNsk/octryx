@@ -44,6 +44,8 @@ pub const ERR_SESSION_EXITED: i64 = -32013;
 pub enum SessionSandboxKind {
     /// Sandbox Seatbelt do macOS.
     MacosSeatbelt,
+    /// Sandbox Landlock do Linux.
+    LinuxLandlock,
     /// Nenhum sandbox de sistema aplicado.
     #[default]
     None,

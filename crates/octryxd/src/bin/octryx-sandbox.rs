@@ -21,6 +21,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::process::CommandExt;
 
     let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--probe")) {
+        if args.next().is_some() {
+            return Err("--probe não aceita argumentos adicionais".into());
+        }
+        if let Some(abi) = octryxd::landlock::landlock_abi() {
+            println!("landlock abi>={abi}");
+            return Ok(());
+        }
+        return Err("Landlock ABI 2 indisponível".into());
+    }
+    let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--rules")) {
         return Err("uso: octryx-sandbox --rules <arquivo> -- <programa> [args...]".into());
     }

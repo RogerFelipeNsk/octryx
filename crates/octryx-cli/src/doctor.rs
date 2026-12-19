@@ -167,6 +167,72 @@ async fn check_sandbox(checks: &mut Vec<DoctorCheck>) {
         WorkerSandboxMode::Os => "os",
         WorkerSandboxMode::None => "none",
     };
+    if cfg!(target_os = "linux") {
+        let daemon = crate::launcher::find_octryxd().ok();
+        let launcher = daemon
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.join("octryx-sandbox")));
+        let Some(launcher) = launcher.filter(|p| p.is_file()) else {
+            checks.push(DoctorCheck::new(
+                "sandbox",
+                CheckStatus::Aviso,
+                "octryx-sandbox ausente ao lado de octryxd; worker_sandbox=auto segue sem sandbox",
+            ));
+            return;
+        };
+        match tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            Command::new(&launcher).arg("--probe").output(),
+        )
+        .await
+        {
+            Ok(Ok(output))
+                if output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .starts_with("landlock abi>=2") =>
+            {
+                checks.push(DoctorCheck::new(
+                    "sandbox",
+                    CheckStatus::Ok,
+                    format!(
+                        "{}: {}",
+                        launcher.display(),
+                        String::from_utf8_lossy(&output.stdout).trim()
+                    ),
+                ))
+            }
+            Ok(Ok(output)) if worker_sandbox == WorkerSandboxMode::Os => {
+                checks.push(DoctorCheck::new(
+                    "sandbox",
+                    CheckStatus::Erro,
+                    format!(
+                        "Landlock ABI indisponível: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ),
+                ))
+            }
+            Ok(Ok(output)) => checks.push(DoctorCheck::new(
+                "sandbox",
+                CheckStatus::Aviso,
+                format!(
+                    "Landlock indisponível; worker_sandbox=auto segue sem sandbox: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            )),
+            Ok(Err(error)) => checks.push(DoctorCheck::new(
+                "sandbox",
+                CheckStatus::Erro,
+                format!("falha ao executar {} --probe: {error}", launcher.display()),
+            )),
+            Err(_) => checks.push(DoctorCheck::new(
+                "sandbox",
+                CheckStatus::Erro,
+                format!("{} --probe excedeu timeout", launcher.display()),
+            )),
+        }
+        return;
+    }
     if !cfg!(target_os = "macos") {
         checks.push(DoctorCheck::new(
             "sandbox",
