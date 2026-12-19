@@ -643,6 +643,16 @@ impl SessionService {
 
     /// Sobrescreve o prazo do temporizador de `round_timeout` (usado em testes sem polling).
     #[doc(hidden)]
+    fn forget_new_run(&self, is_new_lead_run: bool, run_id: Option<&RunId>) {
+        if is_new_lead_run && let Some(rid) = run_id {
+            self.inner
+                .runs
+                .write()
+                .expect("runs rwlock poisoned")
+                .remove(rid);
+        }
+    }
+
     pub fn set_round_timeout_override(&self, timeout: Duration) {
         *self
             .inner
@@ -1177,9 +1187,34 @@ impl SessionService {
             sups.insert(session_id.clone(), supervisor_handle);
         }
 
+        // A run entra em memória antes de o processo subir: um lead rápido pode chamar
+        // run.end (ou outra tool da run) antes de o spawn terminar. O evento `started` continua
+        // depois, para uma falha de spawn não deixar run fantasma no log.
+        if is_new_lead_run && let Some(ref rid) = run_id {
+            self.inner
+                .runs
+                .write()
+                .expect("runs rwlock poisoned")
+                .insert(
+                    rid.clone(),
+                    RunRuntimeState {
+                        run_id: rid.clone(),
+                        status: octryx_core::api::RunStatus::Active,
+                        lead_session_id: session_id.clone(),
+                        lead_profile: params.profile.clone(),
+                        workdir: params.workdir.clone(),
+                        managed_worktree: params.managed_worktree,
+                        worker_sessions: Vec::new(),
+                        all_sessions: vec![session_id.clone()],
+                        manifest: None,
+                        pause_intervals: Vec::new(),
+                    },
+                );
+        }
         let pty = match self.inner.manager.spawn(session_id.clone(), pty_spec) {
             Ok(pty) => pty,
             Err(err) => {
+                self.forget_new_run(is_new_lead_run, run_id.as_ref());
                 self.rollback_failed_spawn(&session_id, &token, &plan, &spec)
                     .await;
                 return Err(map_pty_err(err));
@@ -1203,6 +1238,7 @@ impl SessionService {
             .await
         {
             let _ = self.inner.manager.kill(&session_id);
+            self.forget_new_run(is_new_lead_run, run_id.as_ref());
             self.rollback_failed_spawn(&session_id, &token, &plan, &spec)
                 .await;
             return Err(err.into());
@@ -1234,6 +1270,7 @@ impl SessionService {
         .await
         {
             let _ = self.inner.manager.kill(&session_id);
+            self.forget_new_run(is_new_lead_run, run_id.as_ref());
             self.rollback_failed_spawn(&session_id, &token, &plan, &spec)
                 .await;
             return Err(err);
@@ -1257,29 +1294,11 @@ impl SessionService {
             .await
             {
                 let _ = self.inner.manager.kill(&session_id);
+                self.forget_new_run(is_new_lead_run, run_id.as_ref());
                 self.rollback_failed_spawn(&session_id, &token, &plan, &spec)
                     .await;
                 return Err(err);
             }
-            self.inner
-                .runs
-                .write()
-                .expect("runs rwlock poisoned")
-                .insert(
-                    rid.clone(),
-                    RunRuntimeState {
-                        run_id: rid.clone(),
-                        status: octryx_core::api::RunStatus::Active,
-                        lead_session_id: session_id.clone(),
-                        lead_profile: params.profile.clone(),
-                        workdir: params.workdir.clone(),
-                        managed_worktree: params.managed_worktree,
-                        worker_sessions: Vec::new(),
-                        all_sessions: vec![session_id.clone()],
-                        manifest: None,
-                        pause_intervals: Vec::new(),
-                    },
-                );
         }
 
         let _ = ready_tx.send(());
