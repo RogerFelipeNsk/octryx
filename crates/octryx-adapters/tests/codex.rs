@@ -59,6 +59,11 @@ fn spawn_plan_sets_env_vars_and_skill_in_the_worktree() {
     );
 
     let plan = adapter.prepare(&spec).unwrap();
+    assert!(
+        plan.warnings
+            .iter()
+            .all(|w| !w.contains("fica vazio no plano"))
+    );
     assert_eq!(plan.program, "codex");
     assert_eq!(
         config(&plan.args, "mcp_servers.octryx.command="),

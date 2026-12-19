@@ -203,16 +203,14 @@ impl Adapter for CodexAdapter {
             });
             git_exclude.push(format!(".agents/skills/{name}/"));
         }
+        debug!(session = %spec.session_id, token_env = %spec.token_env, "token de sessão será inserido pelo launcher");
         Ok(SpawnPlan {
             program: "codex".to_string(),
             args,
             env: crate::plan::token_and_shell_env(&spec.token_env),
             files,
             git_exclude,
-            warnings: vec![format!(
-                "env[{}] fica vazio no plano; o launcher grava o token da sessão antes do spawn. env_vars lista só o nome, para o MCP do Codex receber essa variável",
-                spec.token_env
-            )],
+            warnings: Vec::new(),
         })
     }
 

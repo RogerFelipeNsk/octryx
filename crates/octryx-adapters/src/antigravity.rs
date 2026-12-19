@@ -106,10 +106,8 @@ impl Adapter for AntigravityAdapter {
         let user_hooks = user_owns_hooks(&spec.workdir, session);
         let mut files = Vec::new();
         let mut git_exclude = Vec::new();
-        let mut warnings = vec![format!(
-            "env[{}] fica vazio no plano; o launcher grava o token da sessão antes do spawn. O agy repassa o ambiente do processo ao MCP e aos hooks",
-            spec.token_env
-        )];
+        debug!(session = %spec.session_id, token_env = %spec.token_env, "token de sessão será inserido pelo launcher; agy repassa o ambiente ao MCP e aos hooks");
+        let mut warnings = Vec::new();
         if user_hooks {
             warnings.push(
                 ".agents/hooks.json já existe sem o marcador desta sessão; o arquivo foi preservado e o detector usa a tela para Busy e Idle"

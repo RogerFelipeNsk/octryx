@@ -147,6 +147,7 @@ impl Adapter for KiroAdapter {
         let path = PathBuf::from(format!(".kiro/agents/{name}.json"));
         let agent = serde_json::to_string_pretty(&json!({
             "name": name, "description": format!("Octryx read-only reviewer {}", spec.session_id),
+            "includeMcpJson": false,
             // Forma nativa da V3 (medido no 3.8.2): o Kiro carrega sem reescrever o arquivo, o
             // que é obrigatório porque o revisor roda com o worktree só leitura no sandbox (o
             // formato legado com `allowedTools` sai com "needs upgrading", código 4).
@@ -258,7 +259,7 @@ fn agent_json(spec: &SessionSpec, name: &str) -> Result<String, AdapterError> {
     // reescrever o arquivo nem criar `.bak`. Libera tudo: o guardrail é o hook `preToolUse`
     // + sandbox de SO, e o MCP do Octryx já restringe as tools pelo papel do token.
     let permissions = json!({"rules": [{"capability": "all", "effect": "allow"}]});
-    let mut value = json!({"name":name,"description":format!("Octryx session {}", spec.session_id),"tools":["*"],"permissions":permissions,"mcpServers":{"octryx":{"command":spec.octryx_bin.display().to_string(),"args":["mcp"]}},"hooks":hooks,"_octryx":spec.session_id});
+    let mut value = json!({"name":name,"description":format!("Octryx session {}", spec.session_id),"includeMcpJson":false,"tools":["*"],"permissions":permissions,"mcpServers":{"octryx":{"command":spec.octryx_bin.display().to_string(),"args":["mcp"]}},"hooks":hooks,"_octryx":spec.session_id});
     if let Some(briefing) = crate::commands::role_briefing(spec.role) {
         value["prompt"] = json!(briefing);
     }
@@ -295,9 +296,11 @@ mod tests {
         lead.role = SessionRole::Lead;
         let plan = KiroAdapter.prepare(&lead).unwrap();
         let agent: serde_json::Value = serde_json::from_str(&plan.files[0].contents).unwrap();
+        assert_eq!(agent["includeMcpJson"], false);
         assert!(agent["prompt"].as_str().unwrap().contains("LEAD"));
         let plan = KiroAdapter.prepare(&spec(dir.path())).unwrap();
         let agent: serde_json::Value = serde_json::from_str(&plan.files[0].contents).unwrap();
+        assert_eq!(agent["includeMcpJson"], false);
         assert!(agent["prompt"].as_str().unwrap().contains("WORKER"));
     }
 
@@ -311,6 +314,7 @@ mod tests {
         let file = &plan.files[0];
         let agent: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
         assert_eq!(agent["name"], "octryx-worker");
+        assert_eq!(agent["includeMcpJson"], false);
         assert_eq!(agent["mcpServers"]["octryx"]["args"][0], "mcp");
         assert_eq!(agent["hooks"].as_array().unwrap().len(), 4);
         assert_eq!(agent["_octryx"], "sess-k1");
@@ -335,6 +339,16 @@ mod tests {
                 .iter()
                 .any(|p| p.ends_with("octryx-worker.json.bak"))
         );
+    }
+
+    #[test]
+    fn reviewer_agent_disables_global_mcp_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = KiroAdapter
+            .oneshot_plan(&spec(dir.path()), "review", "{}")
+            .unwrap();
+        let agent: serde_json::Value = serde_json::from_str(&plan.files[0].contents).unwrap();
+        assert_eq!(agent["includeMcpJson"], false);
     }
 
     #[test]

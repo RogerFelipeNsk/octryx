@@ -51,6 +51,11 @@ fn spawn_plan_writes_only_session_dir() {
     assert!(adapter.check_version("2.1.400").warning.is_some());
 
     let plan = adapter.prepare(&spec).unwrap();
+    assert!(
+        plan.warnings
+            .iter()
+            .all(|w| !w.contains("fica vazio no plano"))
+    );
     assert_eq!(plan.program, "claude");
     assert!(plan.git_exclude.is_empty());
     assert!(

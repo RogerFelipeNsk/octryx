@@ -310,6 +310,20 @@ pub(crate) fn take_resume_flag(args: Vec<String>) -> (bool, Option<String>, Vec<
     (resume, run_id, rest)
 }
 
+fn validate_resume_id(profile: &str, id: &str) -> Result<RunId> {
+    if !id.starts_with("run-") {
+        let hint = if profile == "claude" {
+            format!(" (ex.: `claude --resume {id}`)")
+        } else {
+            String::new()
+        };
+        bail!(
+            "'{id}' não é id de run do Octryx (run-…). Veja `octryx runs`; para retomar só a conversa do harness use o próprio harness{hint}"
+        );
+    }
+    RunId::new(id.to_string()).with_context(|| format!("id de run inválido: {id}"))
+}
+
 fn paused_at(run: &RunInfo) -> Option<chrono::DateTime<chrono::Utc>> {
     run.manifest.as_ref().map(|m| m.paused_at)
 }
@@ -384,6 +398,9 @@ pub async fn run(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
     };
     let extra_args = extra_args.to_vec();
     let (resume, resume_run, extra_args) = take_resume_flag(extra_args);
+    let resume_run = resume_run
+        .map(|id| validate_resume_id(profile, &id))
+        .transpose()?;
     let workdir = std::env::current_dir().context("falha ao obter diretório atual")?;
     require_known_profile(profile, &workdir)?;
     let data_dir = crate::client::resolve_data_dir(data_dir)?;
@@ -393,7 +410,7 @@ pub async fn run(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
     let (cols, rows) = term::size();
     if resume {
         let run_id = match resume_run {
-            Some(id) => RunId::new(id)?,
+            Some(id) => id,
             None => {
                 let runs = list_runs(&mut control).await?;
                 pick_latest_paused(&runs, &workdir)?
@@ -929,6 +946,26 @@ mod tests {
         let (on, _, rest) = take_resume_flag(vec!["--model".into(), "opus".into()]);
         assert!(!on);
         assert_eq!(rest, vec!["--model", "opus"]);
+    }
+
+    #[tokio::test]
+    async fn resume_harness_id_is_rejected_before_daemon_connection() {
+        let err = run(
+            Some(PathBuf::from("/tmp/octryx-resume-test")),
+            vec!["claude".into(), "--resume".into(), "session-abc".into()],
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("'session-abc' não é id de run do Octryx (run-…)"),
+            "{message}"
+        );
+        assert!(message.contains("Veja `octryx runs`"), "{message}");
+        assert!(
+            message.contains("`claude --resume session-abc`"),
+            "{message}"
+        );
     }
 
     #[test]

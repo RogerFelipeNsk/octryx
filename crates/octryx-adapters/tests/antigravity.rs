@@ -57,6 +57,11 @@ fn spawn_plan_writes_agents_and_cleanup_restores_the_worktree() {
     );
 
     let plan = adapter.prepare(&spec).unwrap();
+    assert!(
+        plan.warnings
+            .iter()
+            .all(|w| !w.contains("fica vazio no plano"))
+    );
     assert_eq!(plan.program, "agy");
     assert_eq!(plan.args[0], "--settings");
     let settings: Value = serde_json::from_str(&plan.args[1]).unwrap();

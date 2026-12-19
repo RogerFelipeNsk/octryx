@@ -152,6 +152,7 @@ impl Adapter for ClaudeAdapter {
             args.push("--append-system-prompt".to_string());
             args.push(briefing.to_string());
         }
+        debug!(session = %spec.session_id, token_env = %spec.token_env, "token de sessão será inserido pelo launcher");
         args.extend(spec.extra_args.iter().cloned());
         Ok(SpawnPlan {
             program: "claude".to_string(),
@@ -159,10 +160,7 @@ impl Adapter for ClaudeAdapter {
             env: crate::plan::token_and_shell_env(&spec.token_env),
             files,
             git_exclude: Vec::new(),
-            warnings: vec![format!(
-                "env[{}] fica vazio no plano; o launcher grava o token da sessão antes do spawn",
-                spec.token_env
-            )],
+            warnings: Vec::new(),
         })
     }
 
