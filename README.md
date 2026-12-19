@@ -12,24 +12,29 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/status-v1-7c3aed?style=flat-square" alt="Status: v1">
+  <img src="https://img.shields.io/badge/platform-macOS-informational?style=flat-square" alt="Platform: macOS">
+  <img src="https://img.shields.io/badge/rust-2024_edition-orange?style=flat-square" alt="Rust 2024 edition">
+  <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square" alt="License: MIT or Apache-2.0">
 </p>
 
 ---
 
 Octryx is a local orchestration runtime for AI coding agents. You pick any supported harness as **lead**. The lead plans and delegates; workers execute in visible terminals; a oneshot reviewer scores each delivery; a deterministic core owns state, checks, limits and security.
 
-It is **vendor-agnostic**. Claude Code, Codex CLI and Antigravity (`agy`) are first-class. Other CLIs can run through the generic PTY adapter.
+It is **vendor-agnostic**. Claude Code, Codex CLI, Antigravity (`agy`) and Kiro CLI have dedicated adapters and can take any role. Other CLIs, such as Cursor's `cursor-agent`, run as workers through the generic PTY adapter.
 
 > [!NOTE]
-> This README describes **what the v1 binary actually does**. The living design, including the decision log, is in [`docs/architecture.md`](docs/architecture.md).
+> This README describes **what the binary actually does today**. The living design, including the decision log, is in [`docs/architecture.md`](docs/architecture.md). The design docs, plans and reports under [`docs/`](docs/) are written in Portuguese.
 
 ---
 
 ## Table of Contents
 
 - [Why Octryx?](#why-octryx)
+- [Supported harnesses and platforms](#supported-harnesses-and-platforms)
 - [Install from source](#install-from-source)
 - [Quick start](#quick-start)
+- [Configuration](#configuration)
 - [The execution cycle](#the-execution-cycle)
 - [Pause, resume and end](#pause-resume-and-end)
 - [Prefix shortcuts](#prefix-shortcuts)
@@ -56,19 +61,37 @@ Octryx treats agents as **components of a coordinated run**:
 
 Agents talk through typed events and MCP tools. The human can watch, take over, approve a command, pause the run or kill everything.
 
+## Supported harnesses and platforms
+
+| Harness | Adapter | Lead | Worker | Reviewer | Native resume | Tested version |
+| --- | --- | --- | --- | --- | --- | --- |
+| Claude Code (`claude`) | `claude-code` | ✅ | ✅ | ✅ | `claude --resume` | 2.1.353 |
+| Codex CLI (`codex`) | `codex` | ✅ | ✅ | ✅ | `codex resume` | 0.179.0 |
+| Antigravity (`agy`) | `antigravity` | ✅ | ✅ | ✅ | `agy --conversation` | 1.6.1 |
+| Kiro CLI (`kiro-cli`) | `kiro` | ✅ | ✅ | ✅ | `kiro-cli chat --resume-id` | 3.8.2 |
+| Cursor (`cursor-agent`) or any other CLI | `pty-generic` | — | ✅ | — | — | — |
+
+Guardrails differ per harness; see [Guardrails by harness and role](#guardrails-by-harness-and-role). Newer harness versions usually work, but these are the ones validated end to end. `octryx doctor` reports the installed versions.
+
+| Platform | Status |
+| --- | --- |
+| **macOS** | Supported and validated with the real harnesses, including the OS sandbox (Seatbelt) for workers, review and checks. |
+| **Linux** | Builds, but not validated yet and without an OS sandbox: `worker_sandbox = "auto"` runs workers unsandboxed. Linux support with a Landlock sandbox is in progress. |
+| **Windows** | Not supported (Octryx needs Unix PTYs and Unix sockets). |
+
 ## Install from source
 
-Rust (stable) and the harness CLIs you want to use (`claude`, `codex`, `agy`).
+You need Git, Rust 1.85 or newer (the workspace uses the 2024 edition; tested with 1.100) and the harness CLIs you want to use, already installed and logged in.
 
 ```bash
-git clone <this-repository>
+git clone https://github.com/RogerFelipeNsk/octryx.git
 cd octryx
 cargo build --release --workspace
 ```
 
 The binaries land in `target/release/octryx` (CLI and launcher) and `target/release/octryxd` (daemon). Put that directory on `PATH`, or invoke them by path.
 
-Build and test the tree with `scripts/check.sh`.
+Build and test the tree with `scripts/check.sh` (format, clippy, tests).
 
 ## Quick start
 
@@ -79,6 +102,8 @@ octryx init
 ```
 
 That writes `octryx.toml` with the default profiles (`claude`, `codex`, `agy`, `kiro`, `cursor`), policy, guardrails and notify settings. Commit it on the base branch so later diffs stay in scope.
+
+The default reviewer is Claude Code (`[roles.reviewer] profile = "claude"`). If you do not use Claude Code, point it at another profile before the first run, for example `profile = "codex"`.
 
 Start a lead. Profile names (`claude`, `codex`, `agy`, `kiro`, `cursor`, or any other key in `octryx.toml`) are a clap *external subcommand*: they are not listed under `octryx --help` Commands. The launcher starts `octryxd` if needed, spawns the harness in a PTY, and intercepts `Ctrl-]`:
 
@@ -94,13 +119,48 @@ eval "$(octryx shell-init)"
 claude --octryx
 ```
 
-`octryx spawn`, `octryx attach` and `octryx sessions` exist for the same sessions if you are not using the launcher.
+`octryx spawn`, `octryx attach`, `octryx sessions` and `octryx kill` work on the same sessions if you are not using the launcher.
+
+### Slash commands and MCP tools
+
+Octryx injects slash commands into the lead session and an MCP server (`octryx mcp`) into every agent session:
+
+| Slash command | What it does |
+| --- | --- |
+| `/dispatch` | Fill in a task contract and start a worker |
+| `/ask` | Ask another session a question and wait for the reply |
+| `/status` | Sessions of the run |
+| `/pause` | Pause the run |
+| `/end` | End the run |
+
+| Role | MCP tools |
+| --- | --- |
+| Lead | `create_task`, `spawn_agent`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `pause_run`, `end_run`, `handoff_done` |
+| Worker | `submit`, `report_progress`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `handoff_done` |
+| Reviewer | none (oneshot, read-only) |
 
 ### `/dispatch`
 
 Inside the lead harness, `/dispatch` is a slash command Octryx injects for the session. The lead fills in the task contract (`goal`, `acceptance`, `allowed_paths`, `checks`) and calls the MCP tools `create_task` and `spawn_agent`. The core validates the contract; an incomplete one is rejected with the reason.
 
 Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx/<session>`. The worktree stays after the session for a human merge.
+
+## Configuration
+
+`octryx init` writes every section with its default value. The ones you are most likely to change:
+
+| Section | Keys |
+| --- | --- |
+| `[agents.<name>]` | `command`, `adapter`, `env_allow`, `sandbox_writable`: one profile per harness; the name is what you type after `octryx`. Extra harness flags go on the command line (`octryx codex -c …`) |
+| `[roles.reviewer]` | `profile`: which harness reviews each delivery |
+| `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run |
+| `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
+| `[policy]` | `deny_patterns`, `ask_patterns`, `approval_timeout_seconds`, `worker_sandbox`, `sandbox_deny_read`, `codex_lead_sandbox` |
+| `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
+| `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
+| `[ui]` | `prefix_key`, `open_workers`, `status_line` |
+| `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`); `command = []` turns notifications off |
+| `[daemon]` | `idle_shutdown_minutes` |
 
 ## The execution cycle
 
@@ -123,7 +183,7 @@ A run can stop in the middle of a round without losing the worktree or pending i
 | Resume | `octryx claude --resume` (latest paused run in this directory) or `octryx claude --resume run-sess-lead` |
 | End | `octryx end run-sess-lead`, lead slash `/end`, or MCP `end_run` |
 
-Pause asks each agent for a handoff, snapshots worktrees onto `refs/octryx/checkpoints/…` without touching the working tree, and records a manifest. Resume prefers native harness resume (`claude --resume`, `codex resume`, `agy --conversation`) and falls back to a briefing file. After a daemon crash the run is recovered as paused (`daemon_crash`) and can be resumed the same way.
+Pause asks each agent for a handoff, snapshots worktrees onto `refs/octryx/checkpoints/…` without touching the working tree, and records a manifest. Resume prefers native harness resume (`claude --resume`, `codex resume`, `agy --conversation`, `kiro-cli chat --resume-id`) and falls back to a briefing file. You can resume with a different lead harness than the one that paused (`octryx codex --resume`). After a daemon crash the run is recovered as paused (`daemon_crash`) and can be resumed the same way.
 
 `octryx runs` lists active runs; `octryx runs --all` includes ended ones. `octryx stop --all` is the kill switch for every live session.
 
@@ -189,7 +249,7 @@ Run `octryx doctor` before a run to check harness versions and duplicate binarie
 
 ## Security model
 
-Octryx is a **local, same-user** runtime. It is not a sandbox, a container or a multi-tenant service.
+Octryx is a **local, same-user** runtime. It is not a container or a multi-tenant service. On macOS it adds an OS sandbox that limits what workers, review and checks can write; it does not isolate them from the rest of your user account.
 
 **What v1 does:**
 
@@ -299,6 +359,7 @@ Agent output that flows to another agent is untrusted input. Prompt injection is
 | Post-v1 — Real-validation findings | `octryx doctor`, broken global hook warning, folder trust kept for the whole run, `run_id` in the MCP `status` tool ([report](docs/reports/exec-012-achados.md)) |
 | Post-v1 — OS sandbox | macOS Seatbelt for workers, oneshot review and checks, validated with the four harnesses ([report](docs/reports/exec-013-sandbox.md)) |
 | Post-v1 — Kiro CLI | Kiro as lead, worker and reviewer with `[policy]`, OS sandbox and native resume; agy MCP tools fixed; Codex workers never wait for approval inside the sandbox ([report](docs/reports/exec-014-kiro.md)) |
+| In progress | Linux: portable test suite and a Landlock sandbox for workers, review and checks |
 | Next | Tauri desktop app (phase 5). See the [roadmap](docs/architecture.md#19-roadmap-e-critérios-de-saída) |
 
 **v1 is complete** with EXEC-009: Control API caller identification, the human approval queue wired end-to-end, a git ref guard on managed worktrees, the `Ctrl-] a/e/t` shortcuts, and this README ([report](docs/reports/v1-fechamento.md)).
@@ -321,7 +382,13 @@ Code lives under [`crates/`](crates/): `octryx-core`, `octryx-bus`, `octryx-pty`
 
 ## Contributing
 
-Useful work right now is against the v1 surface: adapters as harnesses change, deterministic tests, threat-model gaps, and reports in `docs/reports/`. The real-session driver and its fake-harness self-test are documented in [`scripts/real/`](scripts/real/README.md). Open an issue to start a discussion.
+Useful work right now: adapters as harnesses change, deterministic tests, threat-model gaps, and Linux validation. Before opening a pull request, run `scripts/check.sh` and `scripts/check-sensitive.sh --all` (secret and personal-data scan). Tests never call real harnesses; the real-session driver and its fake-harness self-test are documented in [`scripts/real/`](scripts/real/README.md). Open an issue to start a discussion.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Octryx by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
 ---
 
@@ -337,9 +404,3 @@ Useful work right now is against the v1 surface: adapters as harnesses change, d
 <p align="center">
   <strong>Octryx — Command the swarm.</strong>
 </p>
-
-## License
-
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Octryx by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
