@@ -230,6 +230,8 @@ Before a worker runs a matching tool, a pre-execution hook asks the core. `[poli
 - **ask** — queued for a human;
 - **allow** — runs.
 
+One exception to the harness-config rule: a plain read (`cat`, `head`, `tail`, `less`, `grep`, `rg`, …) of a Markdown file in those folders, such as `cat ~/.codex/RTK.md` from a global AGENTS.md, is allowed. A redirect, a write command, a non-Markdown file (`auth.json`, `settings.json`) or a `..` in the path keeps the deny.
+
 Ask opens a pending request. Decide it with:
 
 ```bash
