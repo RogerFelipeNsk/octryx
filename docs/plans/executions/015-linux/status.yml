@@ -4,18 +4,18 @@ execution:
   title: "Linux: suíte portável e sandbox Landlock nos workers"
   integration_branch: exec/015-linux
   previous: EXEC-014
-  status: IN_PROGRESS
+  status: DONE
   created_at: "2026-12-19T00:00:00-03:00"
   participants:
     lead: {harness: claude-code}
     worker-a: {harness: codex, model: gpt-6-luna, worktree: "~/Projects/RogerFelipe/octryx-wt-015", branch: exec/015-a}
 tasks:
-  - {id: TASK-X1, title: "Regras Landlock a partir do SandboxSpec", status: TODO, round: null, commit: null}
-  - {id: TASK-X2, title: "Lançador octryx-sandbox", status: TODO, round: null, commit: null}
-  - {id: TASK-X3, title: "Integração no daemon", status: TODO, round: null, commit: null}
-  - {id: TASK-X4, title: "Documentação", status: TODO, round: null, commit: null}
+  - {id: TASK-X1, title: "Regras Landlock a partir do SandboxSpec", status: DONE, round: 2, commit: e7a2115}
+  - {id: TASK-X2, title: "Lançador octryx-sandbox", status: DONE, round: 1, commit: c2db1ea}
+  - {id: TASK-X3, title: "Integração no daemon", status: DONE, round: 2, commit: 55985f9}
+  - {id: TASK-X4, title: "Documentação", status: DONE, round: null, commit: null, note: "feita pelo lead"}
 lead_tasks:
-  - {id: L1, title: "Suíte no Linux em container", status: DONE, note: "scripts/linux; kill POSIX; testes portáveis (a6dc5ac)"}
-  - {id: L2, title: "Validação Linux de cada tarefa", status: TODO}
-  - {id: L3, title: "Relatório, roadmap, merge", status: TODO}
+  - {id: L1, title: "Suíte no Linux em container", status: DONE, note: "scripts/linux; kill POSIX; testes portáveis (3d7e535)"}
+  - {id: L2, title: "Validação Linux de cada tarefa", status: DONE, note: "macOS 394/0, Linux 391/0; landlock_worker_tests escrito pelo lead"}
+  - {id: L3, title: "Relatório, roadmap, merge", status: DONE, note: "docs/reports/exec-015-linux.md"}
 blockers: []

@@ -76,7 +76,7 @@ Guardrails differ per harness; see [Guardrails by harness and role](#guardrails-
 | Platform | Status |
 | --- | --- |
 | **macOS** | Supported and validated with the real harnesses, including the OS sandbox (Seatbelt) for workers, review and checks. |
-| **Linux** | Builds, but not validated yet and without an OS sandbox: `worker_sandbox = "auto"` runs workers unsandboxed. Linux support with a Landlock sandbox is in progress. |
+| **Linux** | Supported, with the OS sandbox built on **Landlock** (ABI 2+, kernel 5.19 or newer) for workers, review and checks. The test suite runs in a Linux container (`scripts/linux/check.sh`); the real harnesses have not been validated on Linux yet. See [Landlock on Linux](#landlock-on-linux) for the limits. |
 | **Windows** | Not supported (Octryx needs Unix PTYs and Unix sockets). |
 
 ## Install from source
@@ -91,7 +91,9 @@ cargo build --release --workspace
 
 The binaries land in `target/release/octryx` (CLI and launcher) and `target/release/octryxd` (daemon). Put that directory on `PATH`, or invoke them by path.
 
-Build and test the tree with `scripts/check.sh` (format, clippy, tests).
+Build and test the tree with `scripts/check.sh` (format, clippy, tests). From macOS, `scripts/linux/check.sh` runs the same checks in a Linux container (Docker, or `CONTAINER=podman`).
+
+`cargo install --path crates/octryxd` installs `octryxd` and, on Linux, the `octryx-sandbox` launcher next to it. Keep them together: the daemon looks for the launcher in its own folder.
 
 ## Quick start
 
@@ -249,7 +251,7 @@ Run `octryx doctor` before a run to check harness versions and duplicate binarie
 
 ## Security model
 
-Octryx is a **local, same-user** runtime. It is not a container or a multi-tenant service. On macOS it adds an OS sandbox that limits what workers, review and checks can write; it does not isolate them from the rest of your user account.
+Octryx is a **local, same-user** runtime. It is not a container or a multi-tenant service. On macOS (Seatbelt) and Linux (Landlock) it adds an OS sandbox that limits what workers, review and checks can write; it does not isolate them from the rest of your user account.
 
 **What v1 does:**
 
@@ -257,7 +259,7 @@ Octryx is a **local, same-user** runtime. It is not a container or a multi-tenan
 - The core, not the lead, transitions task state. Worker-written messages are marked as data, not instructions.
 - Command policy (deny / ask / allow) plus harness-side deny lists. Human approval for `ask`.
 - Workers in managed worktrees get their own branch. Merge to the main line is a human step after `approved`.
-- On macOS, every worker, the oneshot reviewer and task checks run inside Seatbelt. Workers and checks can write in the worktree; the reviewer cannot. Workers can update only their own managed branch in the shared Git directory.
+- On macOS (Seatbelt) and Linux (Landlock), every worker, the oneshot reviewer and task checks run inside the OS sandbox. Workers and checks can write in the worktree; the reviewer cannot. Workers can update only their own managed branch in the shared Git directory.
 - `env_allow` per profile; reviewer sessions are oneshot and read-only.
 - Secret and personal-data scan on every delivery (`scripts/check-sensitive.sh` equivalent). Example paths such as `/Users/example/project` are allowed in docs and tests.
 - Process groups and `octryx stop --all` so children are not left behind.
@@ -270,28 +272,40 @@ The guardrails are not the same for every harness, because each one exposes diff
 
 | Harness | Lead | Worker | Reviewer (oneshot) |
 | --- | --- | --- | --- |
-| **Claude Code** | Static deny list (`permissions.deny`) + pre-execution hook: `[policy]` deny / ask / allow with the approval queue | macOS Seatbelt plus the git guard | `--permission-mode plan`, tools `Read`, `Grep`, `Glob`, plus macOS Seatbelt |
-| **Codex** | **Codex sandbox** `-s workspace-write` (default, `[policy] codex_lead_sandbox`) with the git directory writable. **No** `[policy]` rules: Codex has no pre-execution hook | macOS Seatbelt plus the git guard. Inside Seatbelt, Codex uses `-s danger-full-access --ask-for-approval never`: its sandbox cannot nest and it cannot wait for approval | `codex exec -s read-only` plus macOS Seatbelt |
-| **agy** | Static deny list (`--settings`) + pre-execution hook with `[policy]` and the approval queue | macOS Seatbelt plus the git guard | `agy --mode plan` plus macOS Seatbelt |
-| **Kiro** | `preToolUse` hook: `[policy]` deny / ask / allow with the approval queue (deny exits 2) | macOS Seatbelt plus the git guard | Dedicated read-only agent (tools `read`, `grep`, `glob`) plus macOS Seatbelt |
-| **Cursor / generic PTY** | None (only `env_allow`) | macOS Seatbelt plus the git guard | Not supported: set `[roles.reviewer] profile` to another harness |
+| **Claude Code** | Static deny list (`permissions.deny`) + pre-execution hook: `[policy]` deny / ask / allow with the approval queue | OS sandbox plus the git guard | `--permission-mode plan`, tools `Read`, `Grep`, `Glob`, plus OS sandbox |
+| **Codex** | **Codex sandbox** `-s workspace-write` (default, `[policy] codex_lead_sandbox`) with the git directory writable. **No** `[policy]` rules: Codex has no pre-execution hook | OS sandbox plus the git guard. Inside the OS sandbox, Codex uses `-s danger-full-access --ask-for-approval never`: its sandbox cannot nest and it cannot wait for approval | `codex exec -s read-only` plus OS sandbox |
+| **agy** | Static deny list (`--settings`) + pre-execution hook with `[policy]` and the approval queue | OS sandbox plus the git guard | `agy --mode plan` plus OS sandbox |
+| **Kiro** | `preToolUse` hook: `[policy]` deny / ask / allow with the approval queue (deny exits 2) | OS sandbox plus the git guard | Dedicated read-only agent (tools `read`, `grep`, `glob`) plus OS sandbox |
+| **Cursor / generic PTY** | None (only `env_allow`) | OS sandbox plus the git guard | Not supported: set `[roles.reviewer] profile` to another harness |
 
 What each protection means:
 
 - **Static deny list**: destructive patterns written into the harness settings for the session. The harness enforces it.
 - **Pre-execution hook with policy**: `octryx hook` asks the daemon before a matching tool runs. `deny` blocks, `ask` waits for a human (see [Command policy and approvals](#command-policy-and-approvals)), `allow` runs.
+- **OS sandbox**: Octryx wraps the process with macOS Seatbelt or Linux Landlock (details below).
 - **Codex sandbox**: the operating-system sandbox of Codex. It is the only protection a Codex session gets beyond the git guard.
 - **Git guard**: workers in managed worktrees can update only their own branch (`reference-transaction` hook driven by `OCTRYX_ALLOWED_REF`). It is a safety net, not a boundary: `env -u OCTRYX_ALLOWED_REF git …` bypasses it.
 
 #### macOS Seatbelt for workers, review and checks
 
-On macOS, Octryx wraps every worker, oneshot reviewer and task check with `sandbox-exec`. Workers can write in their worktree and on their own branch; checks can write in the worktree and temporary folders; the reviewer can write in temporary folders and the configured harness state directories, but not in the worktree. Other worktrees and the Octryx data directory stay protected. The Worker profile allows only the literal `.git/packed-refs.lock` needed by Git 2.44; it does not allow `.git/packed-refs` or renaming a lock over that file. A worker could leave an orphan lock that blocks later ref operations until someone removes it, but this does not let the worker move refs. On other operating systems, `worker_sandbox = "auto"` leaves these processes unsandboxed.
+On macOS, Octryx wraps every worker, oneshot reviewer and task check with `sandbox-exec`. Workers can write in their worktree and on their own branch; checks can write in the worktree and temporary folders; the reviewer can write in temporary folders and the configured harness state directories, but not in the worktree. Other worktrees and the Octryx data directory stay protected. The Worker profile allows only the literal `.git/packed-refs.lock` needed by Git 2.44; it does not allow `.git/packed-refs` or renaming a lock over that file. A worker could leave an orphan lock that blocks later ref operations until someone removes it, but this does not let the worker move refs. On Linux the same rules are enforced with Landlock (next section). On other operating systems, `worker_sandbox = "auto"` leaves these processes unsandboxed.
 
 The git directory of the repository is closed too, even when it sits under a writable root such as `/tmp`: only the worker's own branch ref, its reflog, its worktree folder, `objects/` and the lock above are reopened.
 
 macOS does not nest Seatbelt profiles, so harnesses that sandbox their own commands are adjusted inside the Octryx profile. Codex workers start with `-s danger-full-access`. agy gets `enableTerminalSandbox: false` in `--settings`. agy 1.6.1 ignores that key: its first command attempt fails while it sets up its own sandbox, then it retries in its bypass mode, still inside the Octryx profile.
 
 Kiro uses a session agent in `.kiro/agents/octryx-<role>.json` in the worktree, in the Kiro V3 native format. Octryx removes it at session end and does not write agent or trust settings under `~/.kiro/`. On resume, Kiro reuses the agent stored in the conversation, so the file name is per role; Octryx waits for Kiro to release the previous conversation before resuming it.
+
+#### Landlock on Linux
+
+On Linux, Octryx starts each worker, oneshot reviewer and check through `octryx-sandbox --rules <file> -- <program>`. The launcher applies a Landlock ruleset generated from the same specification as the macOS profile, then runs the program; if the rules cannot be applied it refuses to start it (exit 70). `octryx doctor` reports whether the kernel and the launcher are ready.
+
+- **Requirements:** Landlock ABI 2 or newer (kernel 5.19+) and `octryx-sandbox` next to `octryxd`. With `worker_sandbox = "auto"`, a missing requirement means the process runs unsandboxed and the reason is recorded on the session; with `"os"` the spawn is refused.
+- **How denials work:** Landlock can only allow. Each protected path is excluded by allowing its siblings instead, as they exist when the session starts. A worker cannot create new top-level entries in a folder that contains a protected path.
+- **Git:** the worker can write the Git objects, its worktree metadata and its own branch ref. Branches are allowed per folder, so `octryx/worker-a` also allows the other `octryx/*` branches; a branch name without `/` opens all of `refs/heads`. `.git/config`, `.git/hooks`, `refs/heads/main` and `.git/packed-refs.lock` stay protected (Git prints a warning about the lock, the commit still succeeds).
+- **Not covered:** the regex rules of the macOS profile, network, and reads beyond `sandbox_deny_read`.
+
+Docker Desktop's shared folders from macOS (`fakeowner`) do not work with Landlock; `scripts/linux/check.sh` copies the tree into the container for that reason.
 
 If your agent keeps its state outside the folders Octryx knows, add that folder to `sandbox_writable`. Example: `cursor-agent` installed as another agent's binary that writes `~/.grok`.
 
@@ -308,7 +322,7 @@ sandbox_deny_read = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc"]
 sandbox_writable = ["~/.my-agent-state"]
 ```
 
-Add only the extra state folders the harness needs to `sandbox_writable`. Set `worker_sandbox = "none"` to run workers, review and checks without the Octryx Seatbelt wrapper.
+Add only the extra state folders the harness needs to `sandbox_writable`. Set `worker_sandbox = "none"` to run workers, review and checks without the Octryx OS sandbox.
 
 #### Codex as lead
 
@@ -359,7 +373,7 @@ Agent output that flows to another agent is untrusted input. Prompt injection is
 | Post-v1 — Real-validation findings | `octryx doctor`, broken global hook warning, folder trust kept for the whole run, `run_id` in the MCP `status` tool ([report](docs/reports/exec-012-achados.md)) |
 | Post-v1 — OS sandbox | macOS Seatbelt for workers, oneshot review and checks, validated with the four harnesses ([report](docs/reports/exec-013-sandbox.md)) |
 | Post-v1 — Kiro CLI | Kiro as lead, worker and reviewer with `[policy]`, OS sandbox and native resume; agy MCP tools fixed; Codex workers never wait for approval inside the sandbox ([report](docs/reports/exec-014-kiro.md)) |
-| In progress | Linux: portable test suite and a Landlock sandbox for workers, review and checks |
+| Post-v1 — Linux | Portable test suite in a Linux container and a Landlock sandbox for workers, oneshot review and checks; real harnesses not yet validated on Linux ([report](docs/reports/exec-015-linux.md)) |
 | Next | Tauri desktop app (phase 5). See the [roadmap](docs/architecture.md#19-roadmap-e-critérios-de-saída) |
 
 **v1 is complete** with EXEC-009: Control API caller identification, the human approval queue wired end-to-end, a git ref guard on managed worktrees, the `Ctrl-] a/e/t` shortcuts, and this README ([report](docs/reports/v1-fechamento.md)).
