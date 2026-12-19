@@ -2869,6 +2869,7 @@ impl SessionService {
                 Arc::clone(&sessions.inner.bus),
                 Arc::clone(&sessions.inner.clock),
             );
+            let mut warned_this_round = false;
             loop {
                 if *cancel_rx.borrow() || entry.is_exited() {
                     break;
@@ -2906,9 +2907,18 @@ impl SessionService {
                     break;
                 }
 
-                let wait_dur = if let Some(ov) = timeout_override {
-                    let elapsed = (now - last_act).to_std().unwrap_or(Duration::ZERO);
-                    ov.saturating_sub(elapsed)
+                let (round_dl, idle_dl, total_dl, round_limit, total_limit) = if let Some(ov) =
+                    timeout_override
+                {
+                    let deadline =
+                        last_act + ChronoDuration::from_std(ov).unwrap_or(ChronoDuration::zero());
+                    (
+                        deadline,
+                        deadline,
+                        now + ChronoDuration::days(36500),
+                        ov,
+                        ov,
+                    )
                 } else {
                     let max_min = i64::from(
                         contract
@@ -2933,8 +2943,39 @@ impl SessionService {
                     let total_dl = history.epoch_started_at
                         + chrono::Duration::minutes(max_tot)
                         + history.paused_in_epoch;
-                    let earliest = round_dl.min(idle_dl).min(total_dl);
-                    (earliest - now).to_std().unwrap_or(Duration::ZERO)
+                    (
+                        round_dl,
+                        idle_dl,
+                        total_dl,
+                        Duration::from_secs(max_min as u64 * 60),
+                        Duration::from_secs(max_tot as u64 * 60),
+                    )
+                };
+                let warning = crate::guardrails::deadline_warning(
+                    now,
+                    round_dl,
+                    idle_dl,
+                    total_dl,
+                    round_limit,
+                    total_limit,
+                );
+                let wait_dur = if let Some((guardrail, minutes, until_warning)) = warning {
+                    let paused = sessions.is_run_pausing_or_paused(entry.run_id.as_ref());
+                    if !warned_this_round && until_warning.is_zero() && !paused {
+                        sessions
+                            .notify_task_deadline(&entry.id, &tid, guardrail, minutes)
+                            .await;
+                        warned_this_round = true;
+                    }
+                    if warned_this_round || paused {
+                        (round_dl.min(idle_dl).min(total_dl) - now)
+                            .to_std()
+                            .unwrap_or(Duration::ZERO)
+                    } else {
+                        until_warning
+                    }
+                } else {
+                    Duration::ZERO
                 };
 
                 let deadline = Instant::now() + wait_dur + Duration::from_millis(1);
@@ -3003,17 +3044,50 @@ impl SessionService {
         let Some(lead) = lead else {
             return;
         };
-        let dest = Participant::Agent(lead.as_str().to_string());
+        let detail: String = detail.chars().take(600).collect();
+        self.publish_runtime_message(
+            &lead,
+            task_id,
+            format!("task {task_id} {outcome} (worker {worker}). {detail} Detalhes: tool status ou `octryx task show {task_id}`."),
+        ).await;
+    }
+
+    async fn notify_task_deadline(
+        &self,
+        worker: &SessionId,
+        task_id: &TaskId,
+        guardrail: &str,
+        minutes: u64,
+    ) {
+        let lead = {
+            let entries = self.inner.entries.read().expect("entries rwlock poisoned");
+            let Some(entry) = entries.get(worker) else {
+                return;
+            };
+            entry.lead_session_id.clone()
+        };
+        let worker_body = format!(
+            "faltam {minutes} min para o limite da rodada (guardrail {guardrail}): commite o progresso agora; se precisar de mais tempo, avise o lead"
+        );
+        self.publish_runtime_message(worker, task_id, worker_body)
+            .await;
+        if let Some(lead) = lead {
+            let body = format!(
+                "task {task_id}: worker {worker} perto do limite ({guardrail}, faltam {minutes} min); o humano pode aumentar `[guardrails] max_minutes`."
+            );
+            self.publish_runtime_message(&lead, task_id, body).await;
+        }
+    }
+
+    async fn publish_runtime_message(&self, recipient: &SessionId, task_id: &TaskId, body: String) {
+        let dest = Participant::Agent(recipient.as_str().to_string());
         let Ok(subject) = Subject::msg(&dest) else {
             return;
         };
-        let detail: String = detail.chars().take(600).collect();
         let msg = Message {
             kind: MessageKind::Info,
             to: dest,
-            body: format!(
-                "task {task_id} {outcome} (worker {worker}). {detail} Detalhes: tool status ou `octryx task show {task_id}`."
-            ),
+            body,
             refs: Some(MessageRefs {
                 task_id: Some(task_id.clone()),
                 files: Vec::new(),
@@ -3028,7 +3102,7 @@ impl SessionService {
             .payload(payload)
             .build_with_source(Participant::Core, EventId::new(), self.inner.clock.now());
         if let Err(err) = self.inner.bus.publish(event).await {
-            warn!(task = %task_id, lead = %lead, error = %err, "falha ao avisar o lead do desfecho da task");
+            warn!(task = %task_id, recipient = %recipient, error = %err, "falha ao publicar aviso de limite");
         }
     }
 

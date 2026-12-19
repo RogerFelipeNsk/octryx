@@ -14,7 +14,8 @@ use octryx_core::api::{
     METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_SIGNAL, TaskGuardrailPayload,
 };
 use octryx_core::{
-    OscSequence, ScreenView, StartupDialog, StateChange, SubjectFilter, TaskId, TaskStatus,
+    OscSequence, Participant, ScreenView, StartupDialog, StateChange, SubjectFilter, TaskId,
+    TaskStatus,
 };
 use octryxd::{DaemonConfig, start_daemon, start_daemon_with_bus};
 use serde_json::Value;
@@ -857,6 +858,36 @@ env_allow = ["PATH", "TOK_OUT"]
     }
     tokio::time::sleep(Duration::from_millis(40)).await;
 
+    // Primeiro entra na janela de aviso (limiar = 20% de 120 ms), depois passa do prazo.
+    let worker_filter = SubjectFilter::parse(&format!("msgs.{}", w3_spawned.session_id)).unwrap();
+    clock.advance(ChronoDuration::milliseconds(100));
+    let warn_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let msgs = daemon
+            .bus()
+            .list(&worker_filter, Some(1), 20)
+            .await
+            .unwrap();
+        if msgs.iter().any(|s| s.event.source == Participant::Core) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < warn_deadline,
+            "timeout aguardando o aviso de limite ao worker"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        daemon
+            .bus()
+            .get_task_state(&TaskId::new("T-WATCHDOG").unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::InProgress,
+        "o aviso chega antes do bloqueio"
+    );
     clock.advance(ChronoDuration::milliseconds(200));
     wait_task_status(
         &daemon,
@@ -864,6 +895,53 @@ env_allow = ["PATH", "TOK_OUT"]
         TaskStatus::Blocked,
     )
     .await;
+    let worker_msgs = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse(&format!("msgs.{}", w3_spawned.session_id)).unwrap(),
+            Some(1),
+            20,
+        )
+        .await
+        .unwrap();
+    let lead_msgs = daemon
+        .bus()
+        .list(&SubjectFilter::parse("msgs.lead-clk").unwrap(), Some(1), 20)
+        .await
+        .unwrap();
+    let blocked = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-WATCHDOG.blocked").unwrap(),
+            Some(1),
+            5,
+        )
+        .await
+        .unwrap();
+    for msgs in [&worker_msgs, &lead_msgs] {
+        let notices: Vec<_> = msgs
+            .iter()
+            .filter(|s| {
+                s.event.source == Participant::Core
+                    && s.event
+                        .task_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == "T-WATCHDOG")
+                    && s.event.payload["body"]
+                        .as_str()
+                        .is_some_and(|b| b.contains("faltam") || b.contains("perto do limite"))
+            })
+            .collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "esperado um aviso runtime para task: {msgs:?}"
+        );
+        assert!(
+            notices[0].seq < blocked[0].seq,
+            "aviso deve anteceder bloqueio"
+        );
+    }
 
     daemon.shutdown().await.unwrap();
 }

@@ -8,6 +8,102 @@ use octryx_core::config::{GuardrailsConfig, NotifyConfig};
 use octryx_core::{Participant, Task, TaskState, Verdict, VerdictItem};
 use tracing::warn;
 
+/// Retorna guardrail, minutos restantes e espera até entrar na janela de aviso.
+pub(crate) fn deadline_warning(
+    now: DateTime<Utc>,
+    round_dl: DateTime<Utc>,
+    idle_dl: DateTime<Utc>,
+    total_dl: DateTime<Utc>,
+    round_limit: std::time::Duration,
+    total_limit: std::time::Duration,
+) -> Option<(&'static str, u64, std::time::Duration)> {
+    let (deadline, guardrail, limit) = if round_dl <= idle_dl && round_dl <= total_dl {
+        (round_dl, "round_timeout", round_limit)
+    } else if idle_dl <= total_dl {
+        (idle_dl, "no_progress", round_limit)
+    } else {
+        (total_dl, "total_time", total_limit)
+    };
+    let remaining = (deadline - now)
+        .to_std()
+        .unwrap_or(std::time::Duration::ZERO);
+    let threshold = (limit / 5).min(std::time::Duration::from_secs(600));
+    if remaining > threshold {
+        Some((
+            guardrail,
+            remaining.as_secs().div_ceil(60),
+            remaining - threshold,
+        ))
+    } else {
+        Some((
+            guardrail,
+            remaining.as_secs().div_ceil(60),
+            std::time::Duration::ZERO,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod deadline_warning_tests {
+    use super::deadline_warning;
+    use chrono::{Duration as CD, TimeZone, Utc};
+    use std::time::Duration;
+
+    #[test]
+    fn warns_for_nearest_deadline_and_uses_correct_guardrail() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let result = deadline_warning(
+            now,
+            now + CD::minutes(30),
+            now + CD::minutes(8),
+            now + CD::minutes(40),
+            Duration::from_secs(3600),
+            Duration::from_secs(7200),
+        )
+        .unwrap();
+        assert_eq!(result.0, "no_progress");
+        assert_eq!(result.1, 8);
+        assert_eq!(result.2, Duration::ZERO);
+        assert!(
+            deadline_warning(
+                now,
+                now + CD::minutes(50),
+                now + CD::minutes(60),
+                now + CD::minutes(70),
+                Duration::from_secs(3600),
+                Duration::from_secs(7200)
+            )
+            .unwrap()
+            .2 > Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn warning_threshold_caps_at_ten_minutes_and_uses_twenty_percent_for_short_limits() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let long = deadline_warning(
+            now,
+            now + CD::minutes(45),
+            now + CD::minutes(50),
+            now + CD::minutes(60),
+            Duration::from_secs(7200),
+            Duration::from_secs(7200),
+        )
+        .unwrap();
+        assert_eq!(long.2, Duration::from_secs(35 * 60));
+        let short = deadline_warning(
+            now,
+            now + CD::minutes(10),
+            now + CD::minutes(11),
+            now + CD::minutes(12),
+            Duration::from_secs(10 * 60),
+            Duration::from_secs(20 * 60),
+        )
+        .unwrap();
+        assert_eq!(short.2, Duration::from_secs(8 * 60));
+    }
+}
+
 use octryx_core::Event;
 
 /// Resultado da avaliação de um guardrail.
