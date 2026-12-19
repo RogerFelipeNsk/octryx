@@ -194,8 +194,10 @@ pub fn kill_process_group(pgid: u32) {
     } else {
         "kill"
     };
+    // Forma POSIX (`-s KILL -- -<pgid>`): o `kill` do procps-ng no Linux lê `-KILL -<pgid>`
+    // como duas opções e não mata o grupo; o do macOS aceita as duas formas.
     let _ = Command::new(kill_bin)
-        .args(["-KILL", &format!("-{pgid}")])
+        .args(["-s", "KILL", "--", &format!("-{pgid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

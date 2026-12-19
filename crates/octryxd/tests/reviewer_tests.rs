@@ -10,7 +10,7 @@ use octryx_adapters::{Adapter, AdapterError, SessionSpec, SpawnPlan, StateDetect
 use octryx_core::api::{
     AgentSpawnResult, InboxReadResult, METHOD_AGENT_SPAWN, METHOD_AGENT_TASK_CREATE,
     METHOD_INBOX_READ, METHOD_SESSION_SPAWN, METHOD_TASK_SIGNAL, SESSION_TOKEN_ENV,
-    TaskChecksPayload, TaskGuardrailPayload, TaskVerdictPayload,
+    TaskGuardrailPayload, TaskVerdictPayload,
 };
 use octryx_core::{
     OscSequence, ScreenView, StartupDialog, StateChange, SubjectFilter, TaskId, TaskStatus,
@@ -929,7 +929,7 @@ print(json.dumps({"envelope": result}))
                 .await
                 .unwrap();
             if let Some(event) = events.first() {
-                break serde_json::from_value::<TaskChecksPayload>(event.event.payload.clone()).unwrap();
+                break serde_json::from_value::<octryx_core::api::TaskChecksPayload>(event.event.payload.clone()).unwrap();
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         };

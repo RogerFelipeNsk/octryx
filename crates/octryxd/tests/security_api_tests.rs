@@ -475,6 +475,8 @@ env_allow = ["PATH", "SOCK_PATH", "OUT_JSON"]
                         "cols": 80,
                         "rows": 24,
                         "env": {
+                            // Sem PATH, o Python no Linux deixa sys.executable vazio.
+                            "PATH": std::env::var("PATH").unwrap_or_default(),
                             "SOCK_PATH": daemon.socket_path().display().to_string(),
                             "OUT_JSON": out_json.display().to_string(),
                         }

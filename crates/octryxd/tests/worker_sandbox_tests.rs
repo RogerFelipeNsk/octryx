@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::time::Duration;
 
@@ -12,7 +13,9 @@ use std::time::Instant;
 
 use octryx_core::SubjectFilter;
 use octryx_core::api::{METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_SPAWN};
-use octryxd::{DaemonConfig, start_daemon, start_daemon_with_octryx_bin};
+#[cfg(target_os = "macos")]
+use octryxd::start_daemon_with_octryx_bin;
+use octryxd::{DaemonConfig, start_daemon};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
