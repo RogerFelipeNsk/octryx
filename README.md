@@ -32,6 +32,7 @@ It is **vendor-agnostic**. Claude Code, Codex CLI, Antigravity (`agy`) and Kiro 
 
 - [Why Octryx?](#why-octryx)
 - [Supported harnesses and platforms](#supported-harnesses-and-platforms)
+- [Install](#install)
 - [Install from source](#install-from-source)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
@@ -78,6 +79,18 @@ Guardrails differ per harness; see [Guardrails by harness and role](#guardrails-
 | **macOS** | Supported and validated with the real harnesses, including the OS sandbox (Seatbelt) for workers, review and checks. |
 | **Linux** | Supported, with the OS sandbox built on **Landlock** (ABI 2+, kernel 5.19 or newer) for workers, review and checks. The test suite runs in a Linux container (`scripts/linux/check.sh`); the real harnesses have not been validated on Linux yet. See [Landlock on Linux](#landlock-on-linux) for the limits. |
 | **Windows** | Not supported (Octryx needs Unix PTYs and Unix sockets). |
+
+## Install
+
+Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64, glibc 2.36 or newer) are published on [GitHub Releases](https://github.com/RogerFelipeNsk/octryx/releases):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/RogerFelipeNsk/octryx/main/scripts/install.sh | sh
+```
+
+The script picks your platform, downloads the latest release, checks its SHA-256 and installs `octryx`, `octryxd` and, on Linux, `octryx-sandbox` into `~/.local/bin` (no `sudo`). `OCTRYX_VERSION=0.1.0` pins a version and `OCTRYX_INSTALL_DIR` changes the folder. Keep the binaries together: the CLI and the daemon look for each other in their own folder. After an upgrade, run `octryx stop --all` so a running daemon restarts on the new binary.
+
+The macOS binaries are not signed. `curl` does not set the quarantine flag, so they run as installed; a tarball downloaded with a browser needs `xattr -d com.apple.quarantine` on each binary.
 
 ## Install from source
 

@@ -1,0 +1,112 @@
+# Release: uma tag vX.Y.Z (igual à versão do Cargo.toml) gera os binários de macOS e Linux e
+# publica no GitHub Releases com os checksums. Passo a passo em docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: confere a versão
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::a tag $GITHUB_REF_NAME não bate com a versão do Cargo.toml ($version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: build (${{ matrix.target }})
+    needs: version
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
+          rustup default "$RUST_TOOLCHAIN"
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p octryx-cli -p octryxd
+      - name: Smoke test
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          target/${{ matrix.target }}/release/octryx --version
+          target/${{ matrix.target }}/release/octryxd --version
+      - run: scripts/release/package.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  build-linux:
+    name: build (${{ matrix.target }})
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Debian 12 (glibc 2.36): o binário roda em distribuições mais antigas que o Ubuntu 24.04.
+    container: rust:1.100-bookworm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p octryx-cli -p octryxd
+      - name: Smoke test
+        run: |
+          target/${{ matrix.target }}/release/octryx --version
+          target/${{ matrix.target }}/release/octryxd --version
+          target/${{ matrix.target }}/release/octryx-sandbox --probe || true
+      - run: scripts/release/package.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    name: publica o release
+    needs: [version, build-macos, build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: cd dist && cat ./*.sha256 > SHA256SUMS && cat SHA256SUMS
+      - name: Cria o release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          flags=""
+          case "$VERSION" in *-*) flags="--prerelease" ;; esac
+          # shellcheck disable=SC2086
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "Octryx $GITHUB_REF_NAME" --generate-notes --verify-tag $flags
