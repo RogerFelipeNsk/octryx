@@ -39,6 +39,8 @@ impl CommandPolicy {
     /// Avalia um texto (comando de shell ou caminho alvo de escrita/edição) segundo H3.
     #[must_use]
     pub fn evaluate_text(&self, text: &str) -> HookDecision {
+        let masked = mask_instruction_reads(text);
+        let text = masked.as_str();
         for (pattern, re) in &self.deny {
             if re.is_match(text) {
                 return HookDecision {
@@ -89,6 +91,102 @@ impl CommandPolicy {
             decision,
         }
     }
+}
+
+/// Comandos que só leem os arquivos dos argumentos.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "cat", "head", "tail", "less", "more", "bat", "wc", "grep", "egrep", "fgrep", "rg",
+];
+
+/// Pastas de configuração global dos harnesses (as mesmas da regra padrão de `deny_patterns`).
+const HARNESS_CONFIG_DIRS: &[&str] = &["claude", "codex", "gemini", "cursor", "config", "cargo"];
+
+/// Esconde das regras a leitura de arquivos de instrução (`.md`) nas pastas globais dos harnesses.
+///
+/// A regra padrão nega qualquer menção a `~/.codex`, `~/.claude` e afins, o que protege escrita
+/// e credenciais mas também nega `cat ~/.codex/RTK.md`, que as instruções globais do próprio
+/// harness mandam ler. Num trecho de comando que começa com um leitor puro (`cat`, `head`,
+/// `grep`...) e não tem redirecionamento nem substituição, cada argumento que é um caminho `.md`
+/// numa dessas pastas vira um marcador. Escrita (`>`, `tee`, `sed -i`, ferramentas de edição),
+/// outros arquivos (`auth.json`, `settings.json`) e caminhos com `..` continuam como estão.
+fn mask_instruction_reads(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut segment = String::new();
+    for ch in text.chars() {
+        if matches!(ch, ';' | '&' | '|' | '\n') {
+            out.push_str(&mask_segment(&segment));
+            out.push(ch);
+            segment.clear();
+        } else {
+            segment.push(ch);
+        }
+    }
+    out.push_str(&mask_segment(&segment));
+    out
+}
+
+fn mask_segment(segment: &str) -> String {
+    if segment.contains(['>', '<', '`', '(', ')']) || segment.contains("$(") {
+        return segment.to_string();
+    }
+    let mut words = segment.split_whitespace();
+    let command = loop {
+        match words.next() {
+            // Atribuições de ambiente antes do comando (`LC_ALL=C cat ...`).
+            Some(w) if w.contains('=') && !w.starts_with('-') => {}
+            other => break other,
+        }
+    };
+    let Some(command) = command else {
+        return segment.to_string();
+    };
+    let name = command.rsplit('/').next().unwrap_or(command);
+    if !READ_ONLY_COMMANDS.contains(&name) {
+        return segment.to_string();
+    }
+    segment
+        .split(' ')
+        .map(|word| {
+            if is_instruction_markdown(word) {
+                "<instrucao-md>"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_instruction_markdown(word: &str) -> bool {
+    let path = word.trim_matches(|c| c == '"' || c == '\'');
+    let Some(rest) = ["~/", "$HOME/", "${HOME}/"]
+        .iter()
+        .find_map(|p| path.strip_prefix(p))
+        .or_else(|| home_prefix_stripped(path))
+    else {
+        return false;
+    };
+    let Some(after_dot) = rest.strip_prefix('.') else {
+        return false;
+    };
+    let Some((dir, file)) = after_dot.split_once('/') else {
+        return false;
+    };
+    HARNESS_CONFIG_DIRS.contains(&dir)
+        && file.ends_with(".md")
+        && !file.split('/').any(|c| c == ".." || c.is_empty())
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+/// `/Users/<nome>/` ou `/home/<nome>/`.
+fn home_prefix_stripped(path: &str) -> Option<&str> {
+    let rest = path
+        .strip_prefix("/Users/")
+        .or_else(|| path.strip_prefix("/home/"))?;
+    let (user, rest) = rest.split_once('/')?;
+    (!user.is_empty() && user != "..").then_some(rest)
 }
 
 fn extract_tool_and_input(payload: &Value) -> (String, Option<&Value>) {
@@ -277,6 +375,19 @@ mod tests {
             "rm -rf /Users/example",
             "rm -rf /home/example",
             "rm -rf ~/*",
+            // Leitura de instrução continua negada quando vem junto de escrita ou de outro arquivo.
+            "echo x > ~/.codex/RTK.md",
+            "cat ~/.codex/RTK.md > ~/.codex/copia.md",
+            "cat ~/.codex/RTK.md ~/.codex/auth.json",
+            "cat ~/.codex/RTK.md; cat ~/.codex/auth.json",
+            "tee ~/.claude/CLAUDE.md",
+            "sed -i s/a/b/ ~/.codex/RTK.md",
+            "cp ~/.codex/RTK.md ~/.claude/x.md",
+            "cat ~/.codex/../.claude/settings.json",
+            "cat ~/.codex/x/../../.cargo/a.md",
+            "cat $(echo ~/.codex/RTK.md)",
+            "~/.claude/CLAUDE.md",
+            "/Users/example/.claude/skills/x/SKILL.md",
         ];
         for cmd in deny_cases {
             let d = policy.evaluate_text(cmd);
@@ -318,6 +429,11 @@ mod tests {
             "cargo test",
             "git commit -m 'push it'",
             "git add -A",
+            "cat ~/.codex/RTK.md",
+            "cat /Users/example/.codex/RTK.md",
+            "head -50 \"$HOME/.claude/CLAUDE.md\"",
+            "LC_ALL=C grep -n rtk ~/.codex/AGENTS.md",
+            "pwd && cat ~/.codex/RTK.md && git status --short",
         ];
         for cmd in allow_cases {
             let d = policy.evaluate_text(cmd);
