@@ -68,7 +68,7 @@ Agents talk through typed events and MCP tools. The human can watch, take over, 
 | Claude Code (`claude`) | `claude-code` | ✅ | ✅ | ✅ | `claude --resume` | 2.1.353 |
 | Codex CLI (`codex`) | `codex` | ✅ | ✅ | ✅ | `codex resume` | 0.179.0 |
 | Antigravity (`agy`) | `antigravity` | ✅ | ✅ | ✅ | `agy --conversation` | 1.6.1 |
-| Kiro CLI (`kiro-cli`) | `kiro` | ✅ | ✅ | ✅ | `kiro-cli chat --resume-id` | 3.8.2 |
+| Kiro CLI (`kiro-cli`) | `kiro` | ✅ | ✅ | ✅ | `kiro-cli chat --resume-id` | 3.13.0 |
 | Cursor (`cursor-agent`) or any other CLI | `pty-generic` | — | ✅ | — | — | — |
 
 Guardrails differ per harness; see [Guardrails by harness and role](#guardrails-by-harness-and-role). Newer harness versions usually work, but these are the ones validated end to end. `octryx doctor` reports the installed versions.

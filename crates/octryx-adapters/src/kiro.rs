@@ -17,7 +17,7 @@ use octryx_core::SessionRole;
 use octryx_core::api::{HookAction, HookDecision};
 use octryx_core::{OscSequence, ScreenView, SessionState, StateChange, StateSource};
 
-pub const KIRO_TESTED_VERSION: &str = "3.8.2";
+pub const KIRO_TESTED_VERSION: &str = "3.13.0";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct KiroAdapter;
@@ -147,6 +147,8 @@ impl Adapter for KiroAdapter {
         let path = PathBuf::from(format!(".kiro/agents/{name}.json"));
         let agent = serde_json::to_string_pretty(&json!({
             "name": name, "description": format!("Octryx read-only reviewer {}", spec.session_id),
+            // Aceito pelo esquema, mas o Kiro 3.13 (motor v3) ainda carrega ~/.kiro/settings/mcp.json
+            // (medido nos logs da sessão): mantido para o motor v2 e por não custar nada.
             "includeMcpJson": false,
             // Forma nativa da V3 (medido no 3.8.2): o Kiro carrega sem reescrever o arquivo, o
             // que é obrigatório porque o revisor roda com o worktree só leitura no sandbox (o
@@ -397,7 +399,7 @@ mod tests {
     fn version_matches_measured_kiro() {
         assert!(
             KiroAdapter
-                .check_version("Kiro CLI 3.8.2")
+                .check_version("kiro-cli 3.13.0")
                 .warning
                 .is_none()
         );
