@@ -1,6 +1,42 @@
 //! Geração de perfis Seatbelt para workers, revisores e checks (EXEC-013, R1/R2).
 
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+const HOME_BEHAVIOR_PATHS: &[&str] = &[
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/CLAUDE.md",
+    ".claude/hooks",
+    ".claude/commands",
+    ".claude/agents",
+    ".kiro/settings",
+    ".kiro/agents",
+    ".kiro/hooks",
+    ".kiro/steering",
+    ".kiro/powers",
+    ".codex/hooks.json",
+    ".codex/AGENTS.md",
+    ".gemini/settings.json",
+    ".gemini/GEMINI.md",
+    ".zshrc",
+    ".zprofile",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".local/bin",
+];
+
+/// Caminhos autorizados pelo ruleset Landlock serializado.
+/// `read` pode conter arquivos e diretórios; o lançador aplica `from_read` e, para arquivos,
+/// mascara os direitos com `from_file`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandlockRules {
+    pub version: u32,
+    pub read: Vec<PathBuf>,
+    pub write_dirs: Vec<PathBuf>,
+    pub write_files: Vec<PathBuf>,
+}
 
 /// Processo que receberá o perfil.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,29 +134,7 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     }
 
     // Revoke mutable harness behavior even when it is under an adapter state directory.
-    for path in [
-        ".claude/settings.json",
-        ".claude/settings.local.json",
-        ".claude/CLAUDE.md",
-        ".claude/hooks",
-        ".claude/commands",
-        ".claude/agents",
-        ".kiro/settings",
-        ".kiro/agents",
-        ".kiro/hooks",
-        ".kiro/steering",
-        ".kiro/powers",
-        ".codex/hooks.json",
-        ".codex/AGENTS.md",
-        ".gemini/settings.json",
-        ".gemini/GEMINI.md",
-        ".zshrc",
-        ".zprofile",
-        ".bashrc",
-        ".bash_profile",
-        ".profile",
-        ".local/bin",
-    ] {
+    for path in HOME_BEHAVIOR_PATHS {
         push_deny(&mut out, &spec.home.join(path))?;
     }
     push_deny(&mut out, &spec.data_dir)?;
@@ -153,6 +167,399 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
         push_read_deny(&mut out, path)?;
     }
     Ok(out)
+}
+
+/// Gera permissões Landlock com a mesma entrada usada para o perfil Seatbelt.
+pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std::io::Error> {
+    let mut read = cover(Path::new("/"), &spec.deny_read)?;
+
+    let mut roots: Vec<PathBuf> = ["/dev", "/tmp", "/var/tmp", "/dev/shm"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    roots.extend(spec.tmp_dirs.iter().cloned());
+    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Checks) {
+        roots.push(spec.workdir.clone());
+    }
+    for cache in [".cache", ".npm", ".cargo/registry", ".cargo/git"] {
+        roots.push(spec.home.join(cache));
+    }
+    roots.extend(spec.extra_writable.iter().cloned());
+    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Reviewer) {
+        for item in &spec.state_dirs {
+            match item {
+                SandboxPath::Subpath(p) => roots.push(p.clone()),
+                SandboxPath::Literal(_) => {}
+                SandboxPath::Regex(pattern) => {
+                    tracing::warn!(pattern, "regex de sandbox ignorada pelo Landlock")
+                }
+            }
+        }
+    }
+
+    let mut write_dirs = Vec::new();
+    let mut write_files = Vec::new();
+    let mut write_denied: Vec<PathBuf> = HOME_BEHAVIOR_PATHS
+        .iter()
+        .map(|p| spec.home.join(p))
+        .chain(std::iter::once(spec.data_dir.clone()))
+        .collect();
+    if let Some(git) = &spec.git
+        && spec.kind == SandboxKind::Worker
+        && !git.unmanaged
+    {
+        write_denied.push(absolute_path(&spec.workdir, &git.common_dir));
+    }
+    for root in roots {
+        write_dirs.extend(cover(&root, &write_denied)?);
+    }
+    // Literal state paths grant access to the existing file only.
+    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Reviewer) {
+        for item in &spec.state_dirs {
+            if let SandboxPath::Literal(path) = item
+                && path.is_file()
+            {
+                write_files.push(path.canonicalize()?);
+            }
+        }
+    }
+    if let Some(git) = &spec.git {
+        let common = absolute_path(&spec.workdir, &git.common_dir);
+        if git.unmanaged {
+            write_dirs.push(common);
+        } else if spec.kind == SandboxKind::Worker {
+            write_dirs.extend(git_landlock_paths(spec, git)?);
+        }
+    }
+    // Reopen the worktree and git paths after the data_dir exclusion.
+    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Checks) {
+        if spec.workdir.starts_with(&spec.data_dir) && spec.workdir != spec.data_dir {
+            write_dirs.extend(existing_canonical(&spec.workdir)?);
+        }
+        if let Some(git) = &spec.git
+            && spec.kind == SandboxKind::Worker
+        {
+            if git.unmanaged {
+                write_dirs.extend(existing_canonical(&absolute_path(
+                    &spec.workdir,
+                    &git.common_dir,
+                ))?);
+            } else {
+                write_dirs.extend(git_landlock_paths(spec, git)?);
+            }
+        }
+    }
+    // Landlock directory rights cannot be attached to files. Coverage can produce either.
+    let mut covered = Vec::new();
+    for path in write_dirs.drain(..) {
+        if path.is_file() {
+            write_files.push(path);
+        } else if path.is_dir() {
+            covered.push(path);
+        }
+    }
+    write_dirs = covered;
+    dedup_paths(&mut write_dirs);
+    dedup_paths(&mut write_files);
+    dedup_paths(&mut read);
+    Ok(LandlockRules {
+        version: 1,
+        read,
+        write_dirs,
+        write_files,
+    })
+}
+
+fn git_landlock_paths(
+    spec: &SandboxSpec,
+    git: &GitWriteSet,
+) -> Result<Vec<PathBuf>, std::io::Error> {
+    validate_git_write_set(git)?;
+    let common = absolute_path(&spec.workdir, &git.common_dir);
+    let mut paths = vec![
+        common.join("objects"),
+        common.join("worktrees").join(&git.worktree_name),
+    ];
+    let parent = git
+        .branch
+        .rsplit_once('/')
+        .map_or(git.branch.as_str(), |(p, _)| p);
+    paths.push(common.join("refs/heads").join(parent));
+    paths.push(common.join("logs/refs/heads").join(parent));
+    let mut existing = Vec::new();
+    for p in paths {
+        existing.extend(existing_canonical(&p)?);
+    }
+    Ok(existing)
+}
+
+fn absolute_path(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn cover(root: &Path, denied: &[PathBuf]) -> Result<Vec<PathBuf>, std::io::Error> {
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let root = root.canonicalize()?;
+    let denied: Vec<PathBuf> = denied
+        .iter()
+        .filter_map(|p| canonical_or_nearest(p).ok())
+        .collect();
+    if denied.iter().any(|d| root == *d || root.starts_with(d)) {
+        return Ok(Vec::new());
+    }
+    if !denied.iter().any(|d| d.starts_with(&root)) {
+        return Ok(vec![root]);
+    }
+    let mut result = Vec::new();
+    for entry in std::fs::read_dir(&root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let canonical = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if denied
+            .iter()
+            .any(|d| d == &canonical || d.starts_with(&canonical))
+        {
+            if entry.file_type()?.is_dir() {
+                result.extend(cover(&canonical, &denied)?);
+            }
+        } else if !denied.iter().any(|d| canonical.starts_with(d)) {
+            result.push(canonical);
+        }
+    }
+    Ok(result)
+}
+
+fn existing_canonical(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    if path.exists() {
+        Ok(vec![path.canonicalize()?])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn dedup_paths(paths: &mut Vec<PathBuf>) {
+    paths.sort();
+    paths.dedup();
+    let all = paths.clone();
+    paths.retain(|path| {
+        !all.iter()
+            .any(|parent| parent != path && path.starts_with(parent))
+    });
+}
+
+#[cfg(test)]
+mod landlock_rule_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn input(root: &Path) -> SandboxSpec {
+        SandboxSpec {
+            kind: SandboxKind::Worker,
+            workdir: root.join("data/work"),
+            git: None,
+            home: root.join("home"),
+            tmp_dirs: vec![root.join("scratch")],
+            state_dirs: vec![],
+            extra_writable: vec![],
+            deny_read: vec![root.join("home/.ssh")],
+            data_dir: root.join("data"),
+        }
+    }
+
+    #[test]
+    fn landlock_read_covers_home_siblings_but_not_ssh() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        let rules = generate_landlock_rules(&input(temp.path())).unwrap();
+        assert!(
+            rules
+                .read
+                .contains(&home.join("docs").canonicalize().unwrap())
+        );
+        assert!(!rules.read.iter().any(|p| {
+            let denied = home.join(".ssh").canonicalize().unwrap();
+            p == &denied || denied.starts_with(p)
+        }));
+    }
+
+    #[test]
+    fn landlock_state_cover_excludes_behavior_file() {
+        let temp = TempDir::new().unwrap();
+        let settings = temp.path().join("home/.claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        std::fs::write(settings.parent().unwrap().join("state.db"), "x").unwrap();
+        let mut spec = input(temp.path());
+        spec.state_dirs.push(SandboxPath::Subpath(
+            settings.parent().unwrap().to_path_buf(),
+        ));
+        let rules = generate_landlock_rules(&spec).unwrap();
+        assert!(
+            rules.write_files.contains(
+                &settings
+                    .parent()
+                    .unwrap()
+                    .join("state.db")
+                    .canonicalize()
+                    .unwrap()
+            )
+        );
+        let denied = settings.canonicalize().unwrap();
+        assert!(
+            !rules
+                .write_dirs
+                .iter()
+                .chain(&rules.write_files)
+                .any(|p| { p == &denied || denied.starts_with(p) })
+        );
+    }
+
+    #[test]
+    fn landlock_reopens_worktree_inside_data_dir() {
+        let temp = TempDir::new().unwrap();
+        let worktree = temp.path().join("data/work");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let rules = generate_landlock_rules(&input(temp.path())).unwrap();
+        assert!(rules.write_dirs.contains(&worktree.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn landlock_git_set_limits_branch_scope_and_unmanaged_opens_gitdir() {
+        let temp = TempDir::new().unwrap();
+        let gitdir = temp.path().join("repo/.git");
+        for p in [
+            "objects",
+            "worktrees/w1",
+            "refs/heads/octryx",
+            "logs/refs/heads/octryx",
+            "hooks",
+        ] {
+            std::fs::create_dir_all(gitdir.join(p)).unwrap();
+        }
+        std::fs::write(gitdir.join("config"), "").unwrap();
+        std::fs::write(gitdir.join("packed-refs.lock"), "").unwrap();
+        std::fs::write(gitdir.join("refs/heads/main"), "ref").unwrap();
+        let mut spec = input(temp.path());
+        spec.workdir = temp.path().join("repo/worktree");
+        std::fs::create_dir_all(&spec.workdir).unwrap();
+        spec.git = Some(GitWriteSet {
+            common_dir: gitdir.clone(),
+            worktree_name: "w1".into(),
+            branch: "octryx/w1".into(),
+            unmanaged: false,
+            refs_parent_to_create: None,
+        });
+        let rules = generate_landlock_rules(&spec).unwrap();
+        assert!(
+            rules
+                .write_dirs
+                .contains(&gitdir.join("refs/heads/octryx").canonicalize().unwrap())
+        );
+        for denied in [
+            gitdir.join("refs/heads/main"),
+            gitdir.join("refs/heads"),
+            gitdir.join("hooks"),
+            gitdir.join("config"),
+            gitdir.join("packed-refs.lock"),
+        ] {
+            let denied = denied.canonicalize().unwrap();
+            assert!(
+                !rules
+                    .write_dirs
+                    .iter()
+                    .chain(&rules.write_files)
+                    .any(|p| { p == &denied || denied.starts_with(p) })
+            );
+        }
+        spec.git.as_mut().unwrap().unmanaged = true;
+        let open = generate_landlock_rules(&spec).unwrap();
+        // Pode vir coberto por um ancestral gravável (no Linux o tempdir fica sob `/tmp`).
+        let gitdir = gitdir.canonicalize().unwrap();
+        assert!(open.write_dirs.iter().any(|p| gitdir.starts_with(p)));
+    }
+
+    #[test]
+    fn landlock_gitdir_under_writable_tmp_root_is_denied_except_branch_set() {
+        let temp = TempDir::new().unwrap();
+        let tmp_root = temp.path().join("tmp");
+        let gitdir = tmp_root.join("repo/.git");
+        for p in [
+            "objects",
+            "worktrees/w1",
+            "refs/heads/octryx",
+            "logs/refs/heads/octryx",
+            "hooks",
+        ] {
+            std::fs::create_dir_all(gitdir.join(p)).unwrap();
+        }
+        std::fs::write(gitdir.join("config"), "").unwrap();
+        std::fs::write(gitdir.join("refs/heads/main"), "ref").unwrap();
+        std::fs::write(gitdir.join("packed-refs.lock"), "").unwrap();
+        let workdir = tmp_root.join("repo/worktree");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut spec = input(temp.path());
+        spec.tmp_dirs = vec![tmp_root.clone()];
+        spec.data_dir = tmp_root.join("data");
+        spec.workdir = workdir;
+        spec.git = Some(GitWriteSet {
+            common_dir: gitdir.clone(),
+            worktree_name: "w1".into(),
+            branch: "octryx/w1".into(),
+            unmanaged: false,
+            refs_parent_to_create: None,
+        });
+        let rules = generate_landlock_rules(&spec).unwrap();
+        assert!(
+            rules
+                .write_dirs
+                .contains(&gitdir.join("refs/heads/octryx").canonicalize().unwrap())
+        );
+        for denied in [
+            gitdir.join("refs/heads/main"),
+            gitdir.join("config"),
+            gitdir.join("hooks"),
+            gitdir.join("packed-refs.lock"),
+        ] {
+            let denied = denied.canonicalize().unwrap();
+            assert!(
+                !rules
+                    .write_dirs
+                    .iter()
+                    .chain(&rules.write_files)
+                    .any(|p| p == &denied || denied.starts_with(p))
+            );
+        }
+    }
+
+    #[test]
+    fn landlock_rules_round_trip_json_and_reviewer_has_no_worktree() {
+        let temp = TempDir::new().unwrap();
+        let mut spec = input(temp.path());
+        std::fs::create_dir_all(&spec.workdir).unwrap();
+        spec.kind = SandboxKind::Reviewer;
+        let rules = generate_landlock_rules(&spec).unwrap();
+        assert_eq!(
+            serde_json::from_str::<LandlockRules>(&serde_json::to_string(&rules).unwrap()).unwrap(),
+            rules
+        );
+        assert!(
+            !rules
+                .write_dirs
+                .contains(&spec.workdir.canonicalize().unwrap())
+        );
+    }
 }
 
 fn git_write_paths(
