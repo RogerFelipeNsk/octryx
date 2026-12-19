@@ -1,0 +1,19 @@
+# EXEC-016 — Estado da execução (mantido pelo lead)
+execution:
+  id: EXEC-016
+  title: "Ajustes de uso real e pendências dos harnesses"
+  integration_branch: exec/016-uso
+  previous: EXEC-015
+  status: IN_PROGRESS
+  created_at: "2026-12-19T00:00:00-03:00"
+  participants:
+    lead: {harness: claude-code}
+    worker-a: {harness: codex, model: gpt-6-luna, worktree: "../octryx-wt-016", branch: exec/016-a}
+tasks:
+  - {id: TASK-U1, title: "Aviso antes do tempo da rodada e orientação do worker", status: TODO, round: null, commit: null}
+  - {id: TASK-U2, title: "Launcher e Kiro", status: TODO, round: null, commit: null}
+  - {id: TASK-U3, title: "[policy] no Codex", status: TODO, round: null, commit: null}
+lead_tasks:
+  - {id: L1, title: "Validações reais (briefing, Kiro 3.13, Codex policy, cursor-agent)", status: TODO}
+  - {id: L2, title: "Relatório, README, merge", status: TODO}
+blockers: []
