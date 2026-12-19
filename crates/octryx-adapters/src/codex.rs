@@ -154,6 +154,14 @@ impl Adapter for CodexAdapter {
         ];
         push_config(&mut args, &format!("notify=[{}]", notify.join(", ")));
         push_config(&mut args, "check_for_update_on_startup=false");
+        if let Some(briefing) = crate::commands::role_briefing(spec.role)
+            && config_override_for(&spec.extra_args, "developer_instructions").is_none()
+        {
+            push_config(
+                &mut args,
+                &format!("developer_instructions={}", toml_basic_string(briefing)),
+            );
+        }
         match spec.role {
             SessionRole::Worker => {
                 args.push("-s".to_string());

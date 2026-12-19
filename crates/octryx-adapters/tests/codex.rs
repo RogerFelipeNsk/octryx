@@ -788,3 +788,34 @@ fn ordinary_codex_plan_does_not_add_approval_flag() {
     assert!(!skills.is_empty());
     assert!(skills.iter().all(|f| !f.contents.contains("octryx_octryx")));
 }
+
+#[test]
+fn role_briefing_goes_to_developer_instructions_unless_profile_sets_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let adapter = CodexAdapter::new();
+    let plan = adapter
+        .prepare(&lead_spec(&repo, &tmp.path().join("s1")))
+        .unwrap();
+    let briefing = plan
+        .args
+        .iter()
+        .find(|a| a.starts_with("developer_instructions="))
+        .expect("lead recebe a orientação de papel");
+    let value: toml::Value =
+        toml::from_str(briefing).expect("developer_instructions é TOML válido");
+    let text = value["developer_instructions"].as_str().unwrap();
+    assert!(text.contains("LEAD") && text.contains('\n'));
+
+    let mut own = lead_spec(&repo, &tmp.path().join("s2"));
+    own.extra_args = vec!["-c".into(), "developer_instructions=\"meu\"".into()];
+    let plan = adapter.prepare(&own).unwrap();
+    assert_eq!(
+        plan.args
+            .iter()
+            .filter(|a| a.starts_with("developer_instructions="))
+            .count(),
+        1
+    );
+}

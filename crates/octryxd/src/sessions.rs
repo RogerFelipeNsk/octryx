@@ -2688,6 +2688,13 @@ impl SessionService {
                     format!("Octryx: {} bloqueada", task_id),
                     &reason,
                 );
+                self.notify_lead_task_outcome(
+                    &entry.id,
+                    &task_id,
+                    "bloqueada pelo worker",
+                    &reason,
+                )
+                .await;
                 Ok(TaskSignalResult {
                     task_id,
                     status: next.status,
@@ -2935,6 +2942,54 @@ impl SessionService {
         watchdogs.push(handle);
     }
 
+    /// Avisa o lead da run do worker sobre o desfecho da task (`approved`, `escalated`,
+    /// `blocked`). Mensagem do runtime: acorda o `wait_for_events` do lead e, com ele ocioso,
+    /// é injetada no terminal.
+    pub(crate) async fn notify_lead_task_outcome(
+        &self,
+        worker: &SessionId,
+        task_id: &TaskId,
+        outcome: &str,
+        detail: &str,
+    ) {
+        let lead = {
+            let entries = self.inner.entries.read().expect("entries rwlock poisoned");
+            entries
+                .get(worker)
+                .and_then(|entry| entry.lead_session_id.clone())
+        };
+        let Some(lead) = lead else {
+            return;
+        };
+        let dest = Participant::Agent(lead.as_str().to_string());
+        let Ok(subject) = Subject::msg(&dest) else {
+            return;
+        };
+        let detail: String = detail.chars().take(600).collect();
+        let msg = Message {
+            kind: MessageKind::Info,
+            to: dest,
+            body: format!(
+                "task {task_id} {outcome} (worker {worker}). {detail} Detalhes: tool status ou `octryx task show {task_id}`."
+            ),
+            refs: Some(MessageRefs {
+                task_id: Some(task_id.clone()),
+                files: Vec::new(),
+            }),
+            expects_reply: false,
+        };
+        let Ok(payload) = serde_json::to_value(&msg) else {
+            return;
+        };
+        let event = EventBuilder::new(subject, "message")
+            .task_id(task_id.clone())
+            .payload(payload)
+            .build_with_source(Participant::Core, EventId::new(), self.inner.clock.now());
+        if let Err(err) = self.inner.bus.publish(event).await {
+            warn!(task = %task_id, lead = %lead, error = %err, "falha ao avisar o lead do desfecho da task");
+        }
+    }
+
     async fn apply_in_progress_guardrail(
         &self,
         entry: &SessionEntry,
@@ -2948,6 +3003,13 @@ impl SessionService {
         match action {
             GuardrailAction::Block(payload) => {
                 entry.set_end_reason_if_unset(&payload.guardrail);
+                self.notify_lead_task_outcome(
+                    &entry.id,
+                    task_id,
+                    "bloqueada",
+                    &format!("{}: {}", payload.guardrail, payload.reason),
+                )
+                .await;
                 let _ = self.kill(&entry.id, Some(200)).await;
                 core.block_task_with_guardrail(task_id.clone(), &payload, None)
                     .await?;
@@ -2961,6 +3023,13 @@ impl SessionService {
             }
             GuardrailAction::Escalate(payload) => {
                 entry.set_end_reason_if_unset(&payload.guardrail);
+                self.notify_lead_task_outcome(
+                    &entry.id,
+                    task_id,
+                    "escalada para o humano",
+                    &format!("{}: {}", payload.guardrail, payload.reason),
+                )
+                .await;
                 let _ = self.kill(&entry.id, Some(200)).await;
                 core.escalate_task(task_id.clone(), &payload, None).await?;
                 dispatch_notification(

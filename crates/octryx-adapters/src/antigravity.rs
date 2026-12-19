@@ -135,6 +135,15 @@ impl Adapter for AntigravityAdapter {
             skill.push_str("\nNo agy, as tools do Octryx ficam no servidor MCP `octryx_octryx` (por exemplo `call_mcp_tool` com `ServerName: \"octryx_octryx\"` e `ToolName: \"status\"`).\n");
             files.push(workdir_file(&skill_path(cmd.slug), skill));
         }
+        if let Some(briefing) = crate::commands::role_briefing(spec.role) {
+            files.push(workdir_file(
+                &skill_path("role"),
+                format!(
+                    "---\nname: role\ndescription: Papel desta sessão no Octryx e como trabalhar com as tools do Octryx. Leia no início da sessão e sempre que for delegar, esperar ou entregar.\n---\n\n{}\n\n{briefing}\n\nNo agy, as tools do Octryx ficam no servidor MCP `octryx_octryx`.\n",
+                    crate::marker::comment_marker_line(session)
+                ),
+            ));
+        }
         git_exclude.push(".agents/plugins/octryx/".to_string());
 
         let mut args = Vec::new();

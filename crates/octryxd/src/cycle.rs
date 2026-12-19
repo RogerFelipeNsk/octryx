@@ -944,6 +944,15 @@ async fn escalate_and_notify(
         warn!(task = %params.task_id, guardrail = %payload.guardrail, error = %err, "falha ao escalar task por guardrail");
         return;
     }
+    params
+        .sessions
+        .notify_lead_task_outcome(
+            &params.worker_session_id,
+            &params.task_id,
+            "escalada para o humano",
+            &format!("{}: {}", payload.guardrail, payload.reason),
+        )
+        .await;
     let _ = params
         .sessions
         .kill(&params.worker_session_id, Some(200))
@@ -1077,6 +1086,15 @@ async fn run_oneshot_review(
                 format!("Octryx: {} aprovada", params.task_id),
                 &verdict.summary,
             );
+            params
+                .sessions
+                .notify_lead_task_outcome(
+                    &params.worker_session_id,
+                    &params.task_id,
+                    "aprovada pelo revisor; o merge da branch do worker é do humano",
+                    &verdict.summary,
+                )
+                .await;
         }
         VerdictKind::ChangesRequested => {
             let prior_events = core

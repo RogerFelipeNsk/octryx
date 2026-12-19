@@ -258,7 +258,10 @@ fn agent_json(spec: &SessionSpec, name: &str) -> Result<String, AdapterError> {
     // reescrever o arquivo nem criar `.bak`. Libera tudo: o guardrail é o hook `preToolUse`
     // + sandbox de SO, e o MCP do Octryx já restringe as tools pelo papel do token.
     let permissions = json!({"rules": [{"capability": "all", "effect": "allow"}]});
-    let value = json!({"name":name,"description":format!("Octryx session {}", spec.session_id),"tools":["*"],"permissions":permissions,"mcpServers":{"octryx":{"command":spec.octryx_bin.display().to_string(),"args":["mcp"]}},"hooks":hooks,"_octryx":spec.session_id});
+    let mut value = json!({"name":name,"description":format!("Octryx session {}", spec.session_id),"tools":["*"],"permissions":permissions,"mcpServers":{"octryx":{"command":spec.octryx_bin.display().to_string(),"args":["mcp"]}},"hooks":hooks,"_octryx":spec.session_id});
+    if let Some(briefing) = crate::commands::role_briefing(spec.role) {
+        value["prompt"] = json!(briefing);
+    }
     serde_json::to_string_pretty(&value).map_err(|e| AdapterError::InvalidAdapter {
         reason: e.to_string(),
     })
@@ -283,6 +286,19 @@ mod tests {
             "/usr/local/bin/octryx",
             "OCTRYX_SESSION_TOKEN",
         )
+    }
+
+    #[test]
+    fn session_agent_prompt_carries_the_role_briefing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lead = spec(dir.path());
+        lead.role = SessionRole::Lead;
+        let plan = KiroAdapter.prepare(&lead).unwrap();
+        let agent: serde_json::Value = serde_json::from_str(&plan.files[0].contents).unwrap();
+        assert!(agent["prompt"].as_str().unwrap().contains("LEAD"));
+        let plan = KiroAdapter.prepare(&spec(dir.path())).unwrap();
+        let agent: serde_json::Value = serde_json::from_str(&plan.files[0].contents).unwrap();
+        assert!(agent["prompt"].as_str().unwrap().contains("WORKER"));
     }
 
     #[test]

@@ -540,3 +540,37 @@ fn trust_on_temp_copy_preserves_other_keys() {
         "Read"
     );
 }
+
+#[test]
+fn role_briefing_goes_to_append_system_prompt_unless_profile_sets_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workdir = tmp.path().join("repo");
+    fs::create_dir_all(&workdir).unwrap();
+    let adapter = ClaudeAdapter::new();
+
+    let mut lead = spec(&workdir, &tmp.path().join("s-lead"));
+    lead.role = SessionRole::Lead;
+    let plan = adapter.prepare(&lead).unwrap();
+    let at = plan
+        .args
+        .iter()
+        .position(|a| a == "--append-system-prompt")
+        .expect("lead recebe a orientação de papel");
+    assert!(plan.args[at + 1].contains("LEAD"));
+    assert!(plan.args[at + 1].contains("wait_for_events"));
+
+    let worker = spec(&workdir, &tmp.path().join("s-worker"));
+    let plan = adapter.prepare(&worker).unwrap();
+    let at = plan
+        .args
+        .iter()
+        .position(|a| a == "--append-system-prompt")
+        .unwrap();
+    assert!(plan.args[at + 1].contains("WORKER"));
+
+    let mut own = spec(&workdir, &tmp.path().join("s-own"));
+    own.role = SessionRole::Lead;
+    own.extra_args = vec!["--append-system-prompt=meu".into()];
+    let plan = adapter.prepare(&own).unwrap();
+    assert!(!plan.args.iter().any(|a| a == "--append-system-prompt"));
+}

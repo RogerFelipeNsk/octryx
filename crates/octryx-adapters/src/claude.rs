@@ -140,6 +140,18 @@ impl Adapter for ClaudeAdapter {
             "--session-id".to_string(),
             native,
         ];
+        let own_prompt = spec.extra_args.iter().any(|arg| {
+            arg == "--system-prompt"
+                || arg == "--append-system-prompt"
+                || arg.starts_with("--system-prompt=")
+                || arg.starts_with("--append-system-prompt=")
+        });
+        if let Some(briefing) = crate::commands::role_briefing(spec.role)
+            && !own_prompt
+        {
+            args.push("--append-system-prompt".to_string());
+            args.push(briefing.to_string());
+        }
         args.extend(spec.extra_args.iter().cloned());
         Ok(SpawnPlan {
             program: "claude".to_string(),

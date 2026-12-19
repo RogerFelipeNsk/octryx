@@ -540,3 +540,22 @@ fn os_sandbox_turns_off_the_agy_terminal_sandbox_and_keeps_the_other_settings() 
     assert_eq!(after["permissions"], before["permissions"]);
     assert_eq!(plan.args[plan.args.len() - 2..], ["--mode", "accept-edits"]);
 }
+
+#[test]
+fn role_briefing_is_a_plugin_skill_for_lead_and_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workdir = tmp.path().join("repo");
+    git_repo(&workdir);
+    let adapter = AntigravityAdapter::new();
+    let mut lead = spec(&workdir, &tmp.path().join("session"));
+    lead.role = SessionRole::Lead;
+    let plan = adapter.prepare(&lead).unwrap();
+    let skill = plan
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("skills/role/SKILL.md"))
+        .expect("skill de papel");
+    assert!(skill.contents.starts_with("---\nname: role\n"));
+    assert!(skill.contents.contains("LEAD"));
+    assert!(skill.contents.contains("octryx_octryx"));
+}

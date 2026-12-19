@@ -433,6 +433,30 @@ time.sleep(30)
         .await;
     assert!(blocked_ok.get("error").is_none(), "blocked: {blocked_ok:?}");
     assert_eq!(blocked_ok["result"]["status"], "BLOCKED");
+    let lead_messages = daemon
+        .bus()
+        .list(
+            &octryx_core::SubjectFilter::parse("msgs.lead-sig-2").unwrap(),
+            Some(1),
+            50,
+        )
+        .await
+        .unwrap();
+    assert!(
+        lead_messages.iter().any(|item| {
+            item.event.source == octryx_core::Participant::Core
+                && item
+                    .event
+                    .task_id
+                    .as_ref()
+                    .is_some_and(|t| t.as_str() == "T-SIG-1")
+                && item.event.payload["body"].as_str().is_some_and(|body| {
+                    body.contains("T-SIG-1 bloqueada pelo worker")
+                        && body.contains("falta especificação")
+                })
+        }),
+        "o lead recebe o desfecho da task: {lead_messages:?}"
+    );
 
     // 6. Submeter task já BLOCKED -> RPC_ERR_INVALID_TRANSITION.
     let invalid_submit = rpc
