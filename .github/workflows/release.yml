@@ -1,10 +1,13 @@
 # Release: uma tag vX.Y.Z (igual à versão do Cargo.toml) gera os binários de macOS e Linux e
-# publica no GitHub Releases com os checksums. Passo a passo em docs/releasing.md.
+# publica no GitHub Releases com os checksums. Rodado à mão (workflow_dispatch), é um ensaio:
+# compila e empacota os alvos, guarda os artefatos no run e não publica. Passo a passo em
+# docs/releasing.md.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,11 +23,11 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - id: v
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::a tag $GITHUB_REF_NAME não bate com a versão do Cargo.toml ($version)"
             exit 1
           fi
@@ -39,7 +42,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Toolchain Rust
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
@@ -51,7 +54,7 @@ jobs:
           target/${{ matrix.target }}/release/octryx --version
           target/${{ matrix.target }}/release/octryxd --version
       - run: scripts/release/package.sh ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           path: dist/*.tar.gz*
@@ -72,7 +75,7 @@ jobs:
     container: rust:1.100-bookworm
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: cargo build --release --locked --target ${{ matrix.target }} -p octryx-cli -p octryxd
       - name: Smoke test
         run: |
@@ -80,7 +83,7 @@ jobs:
           target/${{ matrix.target }}/release/octryxd --version
           target/${{ matrix.target }}/release/octryx-sandbox --probe || true
       - run: scripts/release/package.sh ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           path: dist/*.tar.gz*
@@ -89,11 +92,13 @@ jobs:
   publish:
     name: publica o release
     needs: [version, build-macos, build-linux]
+    # Só uma tag publica; o ensaio manual para nos artefatos dos builds.
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
