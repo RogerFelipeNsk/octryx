@@ -194,3 +194,47 @@ async fn kiro_worker_hooks_drive_state_and_policy_denies_with_exit_2() {
     .await
     .expect("kiro daemon test timed out");
 }
+
+#[tokio::test]
+async fn codex_fake_executes_generated_pretool_hook_and_policy_blocks_push() {
+    tokio::time::timeout(Duration::from_secs(35), async {
+        let root = tempfile::Builder::new().prefix("oxc").tempdir_in("/tmp").unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let data = root.join("d");
+        let work = root.join("w");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let git = std::process::Command::new("git")
+            .current_dir(&work)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let octryx = workspace_octryx_binary();
+        let script = root.join("codex");
+        let fake = r##"#!/bin/sh
+for arg in "$@"; do case "$arg" in hooks.PreToolUse=*) hook_cfg="${arg#*=}";; esac; done
+echo "$hook_cfg" > "$PWD/generated-hook"
+hook_cmd=$(printf '%s' "$hook_cfg" | sed -E 's/.*command="([^"]+)".*/\1/')
+printf '{"session_id":"019f-fake","transcript_path":null,"cwd":"%s","hook_event_name":"PreToolUse","model":"gpt-6-luna","tool_name":"Bash","tool_input":{"command":"git push origin main"},"tool_use_id":"call_1"}' "$PWD" | sh -c "$hook_cmd" 2> "$PWD/deny.err"
+echo $? > "$PWD/deny.rc"
+printf '{"session_id":"019f-fake","transcript_path":null,"cwd":"%s","hook_event_name":"PreToolUse","model":"gpt-6-luna","tool_name":"Bash","tool_input":{"command":"git status --short"},"tool_use_id":"call_2"}' "$PWD" | sh -c "$hook_cmd" 2> "$PWD/allow.err"
+echo $? > "$PWD/allow.rc"
+sleep 30
+"##.to_string();
+        fs::write(&script, fake).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(work.join("octryx.toml"), format!("[notify]\ncommand = []\n\n[policy]\ndeny_patterns = [\"^git push origin main$\"]\nworker_sandbox = \"none\"\n\n[agents.codex]\ncommand = \"{}\"\nadapter = \"codex\"\nenv_allow = [\"PATH\", \"HOME\"]\n", script.display())).unwrap();
+        let daemon = start_daemon_with_octryx_bin(DaemonConfig { data_dir: data, rebuild_projections: false }, octryx).await.unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let spawned = rpc.call(METHOD_SESSION_SPAWN, serde_json::json!({"profile":"codex","role":"worker","workdir":work,"session_id":"codex-fake","cols":80,"rows":24})).await;
+        assert!(spawned.get("error").is_none(), "{spawned:?}");
+        wait_for(&work.join("allow.rc")).await;
+        assert!(fs::read_to_string(work.join("generated-hook")).unwrap().contains("hook codex PreToolUse"));
+        assert_eq!(fs::read_to_string(work.join("deny.rc")).unwrap().trim(), "2");
+        assert!(fs::read_to_string(work.join("deny.err")).unwrap().contains("bloqueado pela política"));
+        assert_eq!(fs::read_to_string(work.join("allow.rc")).unwrap().trim(), "0");
+        let _ = rpc.call(METHOD_SESSION_KILL, serde_json::json!({"session_id":"codex-fake","grace_ms":50})).await;
+        daemon.shutdown().await.unwrap();
+    }).await.expect("codex fake daemon test timed out");
+}

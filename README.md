@@ -273,7 +273,7 @@ The guardrails are not the same for every harness, because each one exposes diff
 | Harness | Lead | Worker | Reviewer (oneshot) |
 | --- | --- | --- | --- |
 | **Claude Code** | Static deny list (`permissions.deny`) + pre-execution hook: `[policy]` deny / ask / allow with the approval queue | OS sandbox plus the git guard | `--permission-mode plan`, tools `Read`, `Grep`, `Glob`, plus OS sandbox |
-| **Codex** | **Codex sandbox** `-s workspace-write` (default, `[policy] codex_lead_sandbox`) with the git directory writable. **No** `[policy]` rules: Codex has no pre-execution hook | OS sandbox plus the git guard. Inside the OS sandbox, Codex uses `-s danger-full-access --ask-for-approval never`: its sandbox cannot nest and it cannot wait for approval | `codex exec -s read-only` plus OS sandbox |
+| **Codex** | Codex `PreToolUse` hook enforces `[policy]` deny / ask / allow with the approval queue; Codex sandbox `-s workspace-write` (default, `[policy] codex_lead_sandbox`) keeps the git directory writable | PreToolUse hook enforces `[policy]`; OS sandbox plus git guard. Inside the OS sandbox Codex uses `-s danger-full-access --ask-for-approval never` | `codex exec -s read-only` plus OS sandbox |
 | **agy** | Static deny list (`--settings`) + pre-execution hook with `[policy]` and the approval queue | OS sandbox plus the git guard | `agy --mode plan` plus OS sandbox |
 | **Kiro** | `preToolUse` hook: `[policy]` deny / ask / allow with the approval queue (deny exits 2) | OS sandbox plus the git guard | Dedicated read-only agent (tools `read`, `grep`, `glob`) plus OS sandbox |
 | **Cursor / generic PTY** | None (only `env_allow`) | OS sandbox plus the git guard | Not supported: set `[roles.reviewer] profile` to another harness |
@@ -283,7 +283,7 @@ What each protection means:
 - **Static deny list**: destructive patterns written into the harness settings for the session. The harness enforces it.
 - **Pre-execution hook with policy**: `octryx hook` asks the daemon before a matching tool runs. `deny` blocks, `ask` waits for a human (see [Command policy and approvals](#command-policy-and-approvals)), `allow` runs.
 - **OS sandbox**: Octryx wraps the process with macOS Seatbelt or Linux Landlock (details below).
-- **Codex sandbox**: the operating-system sandbox of Codex. It is the only protection a Codex session gets beyond the git guard.
+- **Codex sandbox**: the operating-system sandbox of Codex. The Octryx pre-execution hook also enforces `[policy]` when no unreviewed project hooks are present.
 - **Git guard**: workers in managed worktrees can update only their own branch (`reference-transaction` hook driven by `OCTRYX_ALLOWED_REF`). It is a safety net, not a boundary: `env -u OCTRYX_ALLOWED_REF git …` bypasses it.
 
 #### macOS Seatbelt for workers, review and checks
@@ -334,7 +334,8 @@ codex_lead_sandbox = "workspace-write"   # default; or "read-only" or "none"
 ```
 
 - `read-only`: the lead can read but not write, so it cannot commit or merge itself.
-- `none`: Octryx adds no sandbox flag, so the lead runs with whatever your own Codex configuration says. Use it only if you accept that no `[policy]` rule applies to Codex.
+- `none`: Octryx adds no sandbox flag, so the lead runs with whatever your own Codex configuration says. The Octryx `PreToolUse` hook still enforces `[policy]` unless project Codex hooks are present.
+- Octryx enables `--dangerously-bypass-hook-trust` only when it injects its own `PreToolUse` hook and finds no project hooks. A `.codex/hooks.json` or `.codex/config.toml` containing `hooks` disables the injected policy hook for that session because Codex's bypass flag would trust every enabled hook.
 - If you pass `-s`, `--sandbox`, `--full-auto` or `--dangerously-bypass-approvals-and-sandbox` yourself (`octryx codex -s read-only`), Octryx does not add its own flag and logs a warning. Your flag always wins.
 - The default sandbox has no network. To allow it, pass the Codex override yourself: `octryx codex -c sandbox_workspace_write.network_access=true`.
 - Octryx passes `-c mcp_servers.octryx.default_tools_approval_mode="approve"` for both lead and worker so Octryx MCP tools do not request approval on every call. This is safe because the daemon rejects human actions from inside a session. Override it by passing your own `mcp_servers.octryx.default_tools_approval_mode` key.

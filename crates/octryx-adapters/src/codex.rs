@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use octryx_core::api::{HookAction, HookDecision};
 use octryx_core::{
     OscSequence, ScreenView, SessionRole, SessionState, StartupDialog, StartupDialogKind,
     StateChange, StateSource,
@@ -15,7 +16,7 @@ use octryx_core::{
 use regex::Regex;
 use tracing::{debug, warn};
 
-use crate::adapter::{Adapter, TrustEntry, VersionCheck};
+use crate::adapter::{Adapter, HookOutput, TrustEntry, VersionCheck};
 use crate::commands::{COMMANDS, skill_markdown};
 use crate::detect::{Deduping, ScreenSignal, StateDetector};
 use crate::error::AdapterError;
@@ -154,6 +155,28 @@ impl Adapter for CodexAdapter {
         ];
         push_config(&mut args, &format!("notify=[{}]", notify.join(", ")));
         push_config(&mut args, "check_for_update_on_startup=false");
+        let project_hooks = project_codex_hooks(&spec.workdir);
+        let profile_sets_hooks = has_extra_config_prefix(&spec.extra_args, "hooks.");
+        let profile_bypasses_trust = spec
+            .extra_args
+            .iter()
+            .any(|arg| arg == "--dangerously-bypass-hook-trust");
+        let inject_policy = matches!(spec.role, SessionRole::Lead | SessionRole::Worker)
+            && !project_hooks
+            && !profile_sets_hooks;
+        if inject_policy {
+            let hook_cmd = toml_basic_string(&format!("{bin} hook codex PreToolUse"));
+            let timeout = crate::spec::pre_exec_hook_timeout_secs(
+                crate::spec::approval_timeout_seconds(spec),
+            );
+            let config = format!(
+                "hooks.PreToolUse=[{{matcher=\"\",hooks=[{{type=\"command\",command={hook_cmd},timeout={timeout}}}]}}]"
+            );
+            push_config(&mut args, &config);
+            if !profile_bypasses_trust {
+                args.push("--dangerously-bypass-hook-trust".into());
+            }
+        }
         if let Some(briefing) = crate::commands::role_briefing(spec.role)
             && config_override_for(&spec.extra_args, "developer_instructions").is_none()
         {
@@ -188,6 +211,14 @@ impl Adapter for CodexAdapter {
             }
             _ => {}
         }
+        let warnings = if project_hooks {
+            vec![
+                "hooks de projeto do Codex presentes: [policy] não aplicado nesta sessão"
+                    .to_string(),
+            ]
+        } else {
+            Vec::new()
+        };
         args.extend(spec.extra_args.iter().cloned());
 
         let session = spec.session_id.as_str();
@@ -210,13 +241,30 @@ impl Adapter for CodexAdapter {
             env: crate::plan::token_and_shell_env(&spec.token_env),
             files,
             git_exclude,
-            warnings: Vec::new(),
+            warnings,
         })
     }
 
     fn detector(&self, spec: &SessionSpec) -> Box<dyn StateDetector> {
         debug!(session = %spec.session_id, "detector codex");
         Box::new(Deduping::new(CodexDetector::new()))
+    }
+
+    fn hook_output(&self, event: &str, decision: Option<&HookDecision>) -> HookOutput {
+        if !event.eq_ignore_ascii_case("PreToolUse") {
+            return HookOutput::default();
+        }
+        match decision.map(|d| d.action) {
+            Some(HookAction::Deny | HookAction::Ask) => HookOutput {
+                stderr: decision
+                    .map(|d| d.reason.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "bloqueado pela política".into()),
+                exit_code: 2,
+                ..HookOutput::default()
+            },
+            _ => HookOutput::default(),
+        }
     }
 
     fn version_args(&self) -> &'static [&'static str] {
@@ -307,6 +355,36 @@ fn config_override_for<'a>(extra_args: &'a [String], key: &str) -> Option<&'a st
             .and_then(|config| config.split_once('='))
             .is_some_and(|(override_key, _)| override_key.trim() == key)
             .then_some(arg.as_str())
+    })
+}
+
+fn has_extra_config_prefix(extra_args: &[String], prefix: &str) -> bool {
+    extra_args.iter().enumerate().any(|(i, arg)| {
+        arg.starts_with(prefix)
+            || arg
+                .strip_prefix("-c")
+                .is_some_and(|value| value.trim_start().starts_with(prefix))
+            || (arg == "-c"
+                && extra_args
+                    .get(i + 1)
+                    .is_some_and(|v| v.trim_start().starts_with(prefix)))
+    })
+}
+
+fn project_codex_hooks(workdir: &std::path::Path) -> bool {
+    let codex_dir = workdir.join(".codex");
+    if codex_dir.join("hooks.json").is_file() {
+        return true;
+    }
+    let config = codex_dir.join("config.toml");
+    std::fs::read_to_string(config).is_ok_and(|text| {
+        text.lines()
+            .map(str::trim)
+            .map(|line| line.trim_start_matches('[').trim_start())
+            .any(|line| {
+                line.strip_prefix("hooks")
+                    .is_some_and(|rest| rest.trim_start().starts_with(['.', '=', ']']))
+            })
     })
 }
 

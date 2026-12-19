@@ -56,6 +56,19 @@ pub fn parse_hook(harness: &str, name: &str, stdin: &[u8]) -> Result<HookEvent, 
             reason: "nome do evento vazio".to_string(),
         });
     }
+    let mut payload = payload;
+    if harness_id == "codex"
+        && resolved == "PreToolUse"
+        && let Some(object) = payload.as_object_mut()
+        && object.get("tool_name").is_none()
+        && let Some(command) = object
+            .get("tool_input")
+            .and_then(|input| input.get("command"))
+            .cloned()
+    {
+        object.insert("tool_name".into(), Value::String("Bash".into()));
+        object.insert("tool_input".into(), serde_json::json!({"command": command}));
+    }
     let native_session_id = native_session_id(&harness_id, &payload);
     Ok(HookEvent {
         harness: harness_id,

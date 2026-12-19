@@ -8,6 +8,7 @@ use octryx_adapters::{
     Adapter, CODEX_TESTED_VERSION, CodexAdapter, FileLocation, HookEvent, SessionSpec,
     StateDetector, TrustEntry, cleanup, materialize, parse_hook, replay_path,
 };
+use octryx_core::api::{HookAction, HookDecision};
 use octryx_core::{
     CodexSandboxMode, OscSequence, ScreenView, SessionId, SessionRole, SessionState, StateSource,
 };
@@ -24,6 +25,181 @@ fn spec(workdir: &std::path::Path, session_dir: &std::path::Path) -> SessionSpec
     spec.native_session_id = Some("thread-1".into());
     spec.extra_args = vec!["-s".into(), "read-only".into()];
     spec
+}
+
+#[test]
+fn codex_policy_hook_is_injected_for_lead_and_worker_with_parseable_toml() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = spec(tmp.path(), &tmp.path().join("session"));
+    s.extra_args.clear();
+    for role in [SessionRole::Lead, SessionRole::Worker] {
+        s.role = role;
+        let plan = CodexAdapter::new().prepare(&s).unwrap();
+        assert!(
+            plan.args
+                .iter()
+                .any(|a| a == "--dangerously-bypass-hook-trust")
+        );
+        let value = plan
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-c" && w[1].starts_with("hooks.PreToolUse="))
+            .unwrap()[1]
+            .split_once('=')
+            .unwrap()
+            .1;
+        let parsed: toml::Value = format!("hooks.PreToolUse={value}").parse().unwrap();
+        assert_eq!(
+            parsed["hooks"]["PreToolUse"][0]["matcher"].as_str(),
+            Some("")
+        );
+        assert_eq!(
+            parsed["hooks"]["PreToolUse"][0]["hooks"][0]["type"].as_str(),
+            Some("command")
+        );
+        assert!(
+            parsed["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"]
+                .as_integer()
+                .unwrap()
+                > 0
+        );
+    }
+}
+
+#[test]
+fn project_hooks_disable_injected_hook_and_add_session_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = spec(tmp.path(), &tmp.path().join("session"));
+    s.extra_args.clear();
+    fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+    for (file, contents) in [
+        ("hooks.json", "{}"),
+        ("config.toml", "[hooks]\n"),
+        (
+            "config.toml",
+            "model = \"x\"\n[[hooks.PreToolUse]]\nmatcher = \"\"\n",
+        ),
+        ("config.toml", "hooks.PreToolUse = []\n"),
+        ("config.toml", "  [ hooks.Stop ]\n"),
+    ] {
+        let path = tmp.path().join(".codex");
+        let json = path.join("hooks.json");
+        let toml = path.join("config.toml");
+        let _ = fs::remove_file(&json);
+        let _ = fs::remove_file(&toml);
+        fs::write(path.join(file), contents).unwrap();
+        let plan = CodexAdapter::new().prepare(&s).unwrap();
+        assert!(
+            !plan
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-bypass-hook-trust")
+        );
+        assert!(!plan.args.iter().any(|a| a.contains("hooks.PreToolUse=")));
+        assert!(plan.warnings.iter().any(|w| {
+            w.contains("hooks de projeto do Codex presentes: [policy] não aplicado nesta sessão")
+        }));
+    }
+}
+
+#[test]
+fn config_toml_without_hooks_keeps_the_injected_policy_hook() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = spec(tmp.path(), &tmp.path().join("session"));
+    s.extra_args.clear();
+    fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+    fs::write(
+        tmp.path().join(".codex/config.toml"),
+        "hooks_note = \"nada\"\n[profiles.x]\nmodel = \"y\"\n",
+    )
+    .unwrap();
+    let plan = CodexAdapter::new().prepare(&s).unwrap();
+    assert!(plan.args.iter().any(|a| a.contains("hooks.PreToolUse=")));
+    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+}
+
+#[test]
+fn extra_args_hook_configuration_or_trust_flag_is_not_duplicated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = spec(tmp.path(), &tmp.path().join("session"));
+    s.extra_args = vec!["--dangerously-bypass-hook-trust".into()];
+    let plan = CodexAdapter::new().prepare(&s).unwrap();
+    assert_eq!(
+        plan.args
+            .iter()
+            .filter(|a| a.as_str() == "--dangerously-bypass-hook-trust")
+            .count(),
+        1
+    );
+    assert_eq!(
+        plan.args
+            .iter()
+            .filter(|a| a.contains("hooks.PreToolUse="))
+            .count(),
+        1
+    );
+    s.extra_args = vec!["-c".into(), "hooks.PreToolUse=[]".into()];
+    let plan = CodexAdapter::new().prepare(&s).unwrap();
+    assert!(
+        !plan
+            .args
+            .iter()
+            .any(|a| a == "--dangerously-bypass-hook-trust")
+    );
+    assert_eq!(
+        plan.args
+            .iter()
+            .filter(|a| a.contains("hooks.PreToolUse="))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn reviewer_and_hook_output_follow_codex_contract() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = spec(tmp.path(), &tmp.path().join("session"));
+    s.role = SessionRole::Reviewer;
+    s.extra_args.clear();
+    let plan = CodexAdapter::new()
+        .oneshot_plan(&s, "review", "{}")
+        .unwrap();
+    assert!(
+        !plan
+            .args
+            .iter()
+            .any(|a| a == "--dangerously-bypass-hook-trust" || a.contains("hooks.PreToolUse="))
+    );
+    let deny = HookDecision {
+        action: HookAction::Deny,
+        reason: "motivo teste".into(),
+        rule: None,
+    };
+    let out = CodexAdapter::new().hook_output("PreToolUse", Some(&deny));
+    assert_eq!(out.exit_code, 2);
+    assert_eq!(out.stderr, "motivo teste");
+    let allow = HookDecision {
+        action: HookAction::Allow,
+        reason: String::new(),
+        rule: None,
+    };
+    assert_eq!(
+        CodexAdapter::new()
+            .hook_output("PreToolUse", Some(&allow))
+            .exit_code,
+        0
+    );
+}
+
+#[test]
+fn parses_codex_pretooluse_payload_and_extracts_shell_command() {
+    let event = parse_hook("codex", "PreToolUse", br#"{"session_id":"s","turn_id":"t","cwd":"/repo","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push origin main"},"tool_use_id":"u"}"#).unwrap();
+    assert_eq!(event.name, "PreToolUse");
+    assert_eq!(event.payload["tool_name"], "Bash");
+    assert_eq!(
+        event.payload["tool_input"]["command"],
+        "git push origin main"
+    );
 }
 
 fn config<'a>(args: &'a [String], prefix: &str) -> &'a str {
