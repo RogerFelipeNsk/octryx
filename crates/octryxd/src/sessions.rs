@@ -3716,7 +3716,11 @@ async fn run_session_supervisor(
                         let mut newly_captured_native: Option<String> = None;
                         if let Some(native) = hook_event.native_session_id.as_ref() {
                             let mut guard = entry.info.lock().expect("session info mutex poisoned");
-                            if guard.native_session_id.is_none() {
+                            // `SessionStart` com outro id: o harness trocou de conversa
+                            // (`/resume`, `/clear` no Claude); a retomada nativa segue a atual.
+                            let switched = hook_event.name == "SessionStart"
+                                && guard.native_session_id.as_deref() != Some(native.as_str());
+                            if guard.native_session_id.is_none() || switched {
                                 guard.native_session_id = Some(native.clone());
                                 newly_captured_native = Some(native.clone());
                             }

@@ -520,11 +520,20 @@ impl StateDetector for ClaudeDetector {
                 StateSource::Hook,
                 "hook Stop".to_string(),
             ),
-            "SessionEnd" => self.emit(
-                SessionState::Exited { code: None },
-                StateSource::Hook,
-                "hook SessionEnd".to_string(),
-            ),
+            // `/resume` e `/clear` disparam `SessionEnd` da conversa antiga com o processo
+            // vivo (seguido de `SessionStart`). Quem encerra a sessão é a saída do processo.
+            "SessionEnd" => {
+                let reason = event
+                    .payload
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                debug!(
+                    reason,
+                    "SessionEnd não altera o estado; vale a saída do processo"
+                );
+                None
+            }
             _ => None,
         }
     }

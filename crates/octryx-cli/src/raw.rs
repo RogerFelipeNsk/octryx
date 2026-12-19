@@ -5,7 +5,10 @@ use std::io::{self, IsTerminal, Write};
 use nix::sys::termios::{self, SetArg, Termios};
 
 const ALT_SCREEN_ON: &[u8] = b"\x1b[?1049h\x1b[?25h";
-const ALT_SCREEN_OFF: &[u8] = b"\x1b[?1049l\x1b[?25h\x1b[0m";
+/// Desfaz também os modos que o harness pode ter ligado e não desligou ao morrer: rastreio de
+/// mouse (1000/1002/1003, SGR 1006, urxvt 1015), foco (1004), colagem entre colchetes (2004),
+/// teclas de cursor da aplicação (1), teclado do kitty e `modifyOtherKeys`.
+const ALT_SCREEN_OFF: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[<u\x1b[>4;0m\x1b[?1049l\x1b[?25h\x1b[0m";
 
 /// Entra em modo raw + tela alternativa e restaura no `Drop` (erro, `SIGTERM`, pânico).
 pub struct RawGuard {

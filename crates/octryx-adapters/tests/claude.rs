@@ -241,9 +241,14 @@ fn hooks_drive_the_expected_sequence_and_screen_is_fallback() {
         .expect("volta ao prompt depois do cancelamento");
     assert_eq!(idle.state, SessionState::Idle);
     assert_eq!(idle.source, StateSource::Screen);
-    let exited = hook_change(&mut *detector, "SessionEnd");
-    assert_eq!(exited.state, SessionState::Exited { code: None });
-    assert_eq!(exited.source, StateSource::Hook);
+    // `/resume` e `/clear` do Claude disparam SessionEnd com o processo vivo.
+    assert!(detector.on_hook(&event("SessionEnd")).is_none());
+    assert_eq!(hook(&mut *detector, "UserPromptSubmit"), SessionState::Busy);
+    let exited = detector
+        .on_exit(Some(0))
+        .expect("saída do processo encerra");
+    assert_eq!(exited.state, SessionState::Exited { code: Some(0) });
+    assert_eq!(exited.source, StateSource::Process);
     assert!(detector.on_hook(&event("Stop")).is_none());
 
     let mut fresh = ClaudeAdapter::new().detector(&spec);
@@ -255,7 +260,7 @@ fn hooks_drive_the_expected_sequence_and_screen_is_fallback() {
 }
 
 #[test]
-fn real_session_fixture_replays_idle_busy_attention_and_exit() {
+fn real_session_fixture_replays_idle_busy_attention_and_session_end_keeps_state() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/claude-code/session.jsonl");
     let text = fs::read_to_string(&path).unwrap();
     let mut hook_payloads = 0;
@@ -291,12 +296,10 @@ fn real_session_fixture_replays_idle_busy_attention_and_exit() {
             SessionState::Busy,
             SessionState::NeedsAttention,
             SessionState::Idle,
-            SessionState::Exited { code: None },
         ]
     );
     assert_eq!(changes[4].source, StateSource::Hook);
     assert_eq!(changes[5].source, StateSource::Screen);
-    assert_eq!(changes[6].source, StateSource::Hook);
 }
 
 #[test]
@@ -374,12 +377,7 @@ fn idle_notification_keeps_idle_and_permission_notification_asks() {
     let states: Vec<_> = changes.iter().map(|change| change.state).collect();
     assert_eq!(
         states,
-        vec![
-            SessionState::Idle,
-            SessionState::Busy,
-            SessionState::Idle,
-            SessionState::Exited { code: None },
-        ]
+        vec![SessionState::Idle, SessionState::Busy, SessionState::Idle,]
     );
 
     let mut fresh = ClaudeAdapter::new().detector(&spec);

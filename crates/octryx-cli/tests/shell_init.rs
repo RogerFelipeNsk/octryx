@@ -34,7 +34,15 @@ fn fake_path(dir: &TempDir) -> PathBuf {
 
 fn run_shell(shell: &str, functions: &str, path: &std::path::Path, cmdline: &str) -> String {
     let script = format!("{functions}\n{cmdline}\n");
+    // Sem arquivos de configuração do usuário: o `~/.zshenv` pode pôr no PATH um `octryx`
+    // instalado de verdade antes do falso do teste.
+    let isolate: &[&str] = match shell {
+        "zsh" => &["-f"],
+        "bash" => &["--noprofile", "--norc"],
+        _ => &[],
+    };
     let out = Command::new(shell)
+        .args(isolate)
         .arg("-c")
         .arg(&script)
         .env("PATH", format!("{}:/usr/bin:/bin", path.display()))
