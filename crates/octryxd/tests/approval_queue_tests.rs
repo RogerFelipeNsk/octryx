@@ -246,7 +246,15 @@ env_allow = ["PATH", "TOKEN_OUT"]
         assert!(ping.get("error").is_none(), "ping bloqueado: {ping:?}");
 
         // Notificação de approval.requested foi disparada.
-        let notify_raw = wait_for_file(&notify_log, Duration::from_secs(3)).await;
+        // Os dois pedidos notificam em paralelo: espera a linha do primeiro, não só o arquivo.
+        let notify_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let notify_raw = loop {
+            let raw = fs::read_to_string(&notify_log).unwrap_or_default();
+            if raw.contains("rm -rf ./build") || tokio::time::Instant::now() >= notify_deadline {
+                break raw;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert!(notify_raw.contains("rm -rf ./build"), "{notify_raw}");
 
         // Aprovar o primeiro pedido libera o hook A com Allow.
