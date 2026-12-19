@@ -14,7 +14,7 @@ trap 'rm -rf "$src"' EXIT
 (cd "$root" && git ls-files -co --exclude-standard -z | xargs -0 tar -cf - ) | tar -xf - -C "$src"
 (cd "$src" && git init -q && git add -A && git -c user.name=x -c user.email=x@example.com commit -qm snapshot)
 [ "$#" -gt 0 ] || set -- scripts/check.sh
-"$engine" run --rm \
+"$engine" run --rm --init \
     -v "$src:/octryx/src" \
     -v octryx-linux-cargo:/octryx/cargo \
     -v octryx-linux-target:/octryx/target \

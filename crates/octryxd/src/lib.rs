@@ -5,6 +5,7 @@ pub mod cycle;
 pub mod daemon;
 pub mod error;
 pub mod guardrails;
+pub mod landlock;
 pub mod policy;
 mod resume;
 pub mod rpc;

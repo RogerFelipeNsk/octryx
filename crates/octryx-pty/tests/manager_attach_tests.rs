@@ -73,7 +73,7 @@ fn two_clients_receive_same_live_bytes_and_late_client_gets_redraw() {
         "sh",
         &[
             "-c",
-            "echo PHASE_ONE; read _; echo PHASE_TWO_LIVE; read _; echo PHASE_THREE",
+            "read _; echo PHASE_ONE; read _; echo PHASE_TWO_LIVE; read _; echo PHASE_THREE",
         ],
     );
 
@@ -82,6 +82,7 @@ fn two_clients_receive_same_live_bytes_and_late_client_gets_redraw() {
     let c2 = session.attach((80, 24)).unwrap();
     assert_eq!(session.subscriber_count(), 2);
     assert!(session.has_connected_client());
+    c1.write(b"\r").unwrap();
 
     // Aguarda PHASE_ONE chegar nos dois clientes ao vivo
     let b1 = collect_until(c1.receiver(), b"PHASE_ONE", Duration::from_secs(3));
