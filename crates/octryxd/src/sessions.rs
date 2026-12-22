@@ -2776,18 +2776,28 @@ impl SessionService {
                     Some(&params.token),
                     crate::policy::MAX_APPROVAL_COMMAND_BYTES,
                 );
+                // Ferramenta, pasta e alvos vêm do agente: escapa controles de terminal antes de
+                // virarem pedido (que a notificação e `octryx approvals` mostram).
+                let visible = |raw: &str| {
+                    crate::policy::sanitize_command_for_approval(
+                        raw,
+                        Some(&params.token),
+                        crate::policy::MAX_APPROVAL_COMMAND_BYTES,
+                    )
+                    .0
+                };
                 self.request_hook_approval(
                     &entry,
                     crate::approvals::HookAskContext {
                         task_id,
-                        tool: decision_payload.tool,
+                        tool: visible(&decision_payload.tool),
                         summary: decision_payload.summary,
                         fingerprint: crate::policy::approval_fingerprint(&raw_payload),
                         command,
                         command_truncated,
-                        workdir,
+                        workdir: visible(&workdir),
                         rule: decision_payload.decision.rule,
-                        targets,
+                        targets: targets.iter().map(|t| visible(t)).collect(),
                     },
                 )
                 .await?

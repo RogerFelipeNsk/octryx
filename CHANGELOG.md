@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Approval requests show the whole command, with secrets masked and control or invisible characters made visible, the folder and the rule that asked. A command over 16 KiB is cut and can only be denied.
 - An approval request no longer disappears when the hook stops waiting. The command is denied, the request stays open, and the agent gets your decision and note later. A late approval lets that exact action run once in the next 30 minutes, in the same session and folder. `deny` rules still win.
 - The round and task clocks stop while a worker waits for your approval, for up to 24 hours. Repeating the same command does not open another request. Open requests are cancelled when the session or run ends or the daemon restarts.
+- Command policy now also covers Claude Code `NotebookEdit` and third-party MCP tools in every harness. A tool input with a command field is checked as a command, and one with a path is checked as a file (as a write when the tool name says so). MCP tools that delete or move a file in the project also get an undo checkpoint. Octryx's own MCP tools are not checked.
 
 ### Changed
 
