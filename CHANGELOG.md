@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Dependency auditing configuration (`deny.toml`), CI workflow (`.github/workflows/audit.yml` running `cargo audit` and `cargo deny check`) and weekly grouped Dependabot updates (`.github/dependabot.yml`).
+- `SECURITY.md` with supported versions, private GitHub vulnerability reporting instructions and sandbox scope limits.
+- `CHANGELOG.md` following Keep a Changelog.
+- Build provenance attestations (`actions/attest-build-provenance`) generated for release tarballs before publishing.
+
+### Changed
+
+- Pinned all GitHub Actions across CI, audit and release workflows to full commit SHAs.
+- Updated `docs/releasing.md` to cover PR-based releases into `main`, `CHANGELOG.md` updates and `gh attestation verify`.
+
+### Fixed
+
+- The daemon scheduler no longer spins at high CPU when expired deliveries remain in the event bus without an active consumer.
+- Ending a run now cleans up consumer state and pending inbox deliveries for all of its sessions (including sessions replaced across resumes and leftovers from ended runs after a daemon restart), while keeping paused runs and the event log intact.
+
+### Security
+
+- Updated `serde_json` to `1.0.157` and `rusqlite` to `0.41` (`libsqlite3-sys` `0.39.1`) to fix reported vulnerabilities, and moved `serde`/`pin-project-lite` off yanked versions. `chrono` (`RUSTSEC-2026-0543`, unmaintained notice) remains ignored with justification in `.cargo/audit.toml` and `deny.toml`.
+
+## [0.1.0] - 2026-12-19
+
+### Added
+
+- Initial release of Octryx (`octryx`, `octryxd`, and `octryx-sandbox` on Linux).
+- Local orchestration runtime with dedicated adapters for Claude Code, Codex CLI, Antigravity (`agy`) and Kiro CLI, plus a generic PTY adapter for other CLIs.
+- Embedded SQLite event bus, task state machine, managed git worktrees, checks pipeline, oneshot reviewer, pause/checkpoint/resume flow and `octryx doctor`.
+- Command policy (`deny` / `ask` / `allow`) with human approvals, per-session MCP authentication, caller identification on the Control API and a git reference guard on worker worktrees.
+- OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
+- Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
+
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.1.0

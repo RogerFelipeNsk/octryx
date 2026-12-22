@@ -12,8 +12,8 @@ tasks:
   - {id: TASK-T1, title: "Loop do agendador", status: DONE}
   - {id: TASK-T2, title: "Entregas de sessões encerradas", status: DONE}
   - {id: TASK-T3, title: "Dependências", status: DONE}
-  - {id: TASK-T5, title: "Auditoria no CI", status: IN_PROGRESS}
-  - {id: TASK-T6, title: "Cadeia de release", status: IN_PROGRESS}
+  - {id: TASK-T5, title: "Auditoria no CI", status: DONE}
+  - {id: TASK-T6, title: "Cadeia de release", status: DONE}
   - {id: TASK-T7, title: "Configurações do GitHub", status: DONE}
-  - {id: TASK-T8, title: "Leituras negadas", status: PENDING}
+  - {id: TASK-T8, title: "Leituras negadas", status: IN_PROGRESS}
   - {id: TASK-T9, title: "Rede dos checks", status: PENDING}

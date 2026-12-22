@@ -26,6 +26,8 @@ It is **vendor-agnostic**. Claude Code, Codex CLI, Antigravity (`agy`) and Kiro 
 > [!NOTE]
 > This README describes **what the binary actually does today**. The living design, including the decision log, is in [`docs/architecture.md`](docs/architecture.md). The design docs, plans and reports under [`docs/`](docs/) are written in Portuguese.
 
+See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
+
 ---
 
 ## Table of Contents
