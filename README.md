@@ -273,7 +273,16 @@ octryx deny appr-1 --note "stay on the task branch"
 
 or with `Ctrl-] a` in the launcher (`y` / `n`). With no decision before `approval_timeout_seconds` (default 120), the hook denies. Pause, end of run or end of session also deny outstanding asks.
 
-The harness hook timeout is `approval_timeout_seconds + 15` so the wait does not expire first. Without a daemon, the hook does not block (static deny lists on the harness still apply).
+The hook waits `approval_timeout_seconds + 10` and the harness allows it 10 seconds more, so the wait does not expire first. If the hook cannot get a decision (daemon stopped or slow, invalid input, no session token), the command is denied.
+
+`[policy]`, `[notify]`, `[agents]` and `[roles]` are fixed when the run starts, and the `octryx.toml` inside a worker's worktree is never read. If the project's file changes during a run, you and the lead are told, and the run keeps the previous values until you apply them:
+
+```sh
+octryx policy show     # what changed
+octryx policy apply    # asks for confirmation; only works outside agent sessions
+```
+
+The new values apply to sessions opened afterwards.
 
 ## Inspecting runs
 

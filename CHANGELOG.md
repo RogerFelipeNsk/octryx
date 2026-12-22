@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `octryx policy show` and `octryx policy apply [--run <id>] [--yes]` compare the project's `octryx.toml` with the policy a run is using and apply the difference to sessions opened from then on. `apply` is refused from inside an agent session.
+- The lead gets a message when a worker stays idle for 2 minutes with its task still in progress and nothing delivered.
+- The reviewer receives the command, exit code, duration and end of the output of each check.
+
+### Changed
+
+- `[policy]`, `[notify]`, `[agents]` and `[roles]` are fixed when a run starts. If you edit them during a run, the run keeps the previous values and you and the lead are told once per change. The other sections are still read live.
+- When a worker is replaced, the new one gets the full round time (`max_minutes`). The total task time does not change.
+- Submitting a commit that is already being checked or reviewed answers "already received" instead of an error. Submitting the commit the worktree started from is refused and does not use a round.
+
+### Security
+
+- The tool-use hook now denies the command when it cannot get a decision: daemon stopped or slow, invalid JSON, or missing session token. Before, the command went ahead. This applies to leads too: with the daemon stopped, tools covered by the hook are blocked in Octryx sessions.
+- The `octryx.toml` inside a worker's worktree is no longer read. A worker could use it to change its own policy and sandbox, or the commands Octryx runs.
+
 ## [0.1.6] - 2026-12-22
 
 ### Added
