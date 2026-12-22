@@ -4,7 +4,7 @@
 # Bloqueia crates retiradas (yanked) do crates.io.
 yanked = "deny"
 ignore = [
-  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 — aviso de falta de manutenção, não de falha de segurança; mantido até decisão de migração." },
+  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 — aviso de falta de manutenção, não de falha de segurança; mantido até decisão de migração." },
 ]
 
 [licenses]

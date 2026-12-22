@@ -48,7 +48,7 @@ fn codex_policy_hook_is_injected_for_lead_and_worker_with_parseable_toml() {
             .split_once('=')
             .unwrap()
             .1;
-        let parsed: toml::Value = format!("hooks.PreToolUse={value}").parse().unwrap();
+        let parsed: toml::Value = toml::from_str(&format!("hooks.PreToolUse={value}")).unwrap();
         assert_eq!(
             parsed["hooks"]["PreToolUse"][0]["matcher"].as_str(),
             Some("")

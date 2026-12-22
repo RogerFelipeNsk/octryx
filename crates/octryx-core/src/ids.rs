@@ -165,7 +165,7 @@ impl EventId {
     /// Gera um novo `EventId` baseado no instante atual.
     #[must_use]
     pub fn new() -> Self {
-        Self(Ulid::new())
+        Self(Ulid::generate())
     }
 
     /// Cria a partir de um `ulid::Ulid`.
