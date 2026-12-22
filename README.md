@@ -26,6 +26,8 @@ It is **vendor-agnostic**. Claude Code, Codex CLI, Antigravity (`agy`) and Kiro 
 > [!NOTE]
 > This README describes **what the binary actually does today**. The living design, including the decision log, is in [`docs/architecture.md`](docs/architecture.md). The design docs, plans and reports under [`docs/`](docs/) are written in Portuguese.
 
+See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
+
 ---
 
 ## Table of Contents
@@ -170,7 +172,7 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 | `[roles.reviewer]` | `profile`: which harness reviews each delivery |
 | `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run |
 | `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
-| `[policy]` | `deny_patterns`, `ask_patterns`, `approval_timeout_seconds`, `worker_sandbox`, `sandbox_deny_read`, `codex_lead_sandbox` |
+| `[policy]` | `deny_patterns`, `ask_patterns`, `approval_timeout_seconds`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
 | `[ui]` | `prefix_key`, `open_workers`, `status_line` |
@@ -316,26 +318,48 @@ Kiro uses a session agent in `.kiro/agents/octryx-<role>.json` in the worktree, 
 On Linux, Octryx starts each worker, oneshot reviewer and check through `octryx-sandbox --rules <file> -- <program>`. The launcher applies a Landlock ruleset generated from the same specification as the macOS profile, then runs the program; if the rules cannot be applied it refuses to start it (exit 70). `octryx doctor` reports whether the kernel and the launcher are ready.
 
 - **Requirements:** Landlock ABI 2 or newer (kernel 5.19+) and `octryx-sandbox` next to `octryxd`. With `worker_sandbox = "auto"`, a missing requirement means the process runs unsandboxed and the reason is recorded on the session; with `"os"` the spawn is refused.
-- **How denials work:** Landlock can only allow. Each protected path is excluded by allowing its siblings instead, as they exist when the session starts. A worker cannot create new top-level entries in a folder that contains a protected path.
+- **How denials work:** Landlock can only allow. Each protected path is excluded by allowing its siblings instead, as they exist when the session starts. A worker cannot create new top-level entries in a folder that contains a protected path. This also applies to a `sandbox_writable` folder that contains a denied read path.
 - **Git:** the worker can write the Git objects, its worktree metadata and its own branch ref. Branches are allowed per folder, so `octryx/worker-a` also allows the other `octryx/*` branches; a branch name without `/` opens all of `refs/heads`. `.git/config`, `.git/hooks`, `refs/heads/main` and `.git/packed-refs.lock` stay protected (Git prints a warning about the lock, the commit still succeeds).
-- **Not covered:** the regex rules of the macOS profile, network, and reads beyond `sandbox_deny_read`.
+- **Not covered:** the regex rules of the macOS profile, worker/reviewer network, UDP and Unix sockets for checks (with `checks_network = "deny"`, Landlock blocks only TCP `bind` and `connect` and requires ABI 4 / kernel 6.7+), and reads beyond the deny-read list.
 
 Docker Desktop's shared folders from macOS (`fakeowner`) do not work with Landlock; `scripts/linux/check.sh` copies the tree into the container for that reason.
 
 If your agent keeps its state outside the folders Octryx knows, add that folder to `sandbox_writable`. Example: `cursor-agent` installed as another agent's binary that writes `~/.grok`.
 
-The Seatbelt profile does not restrict network access, CPU use, general disk reads or cloud spend. It limits writes and configured sensitive reads; it is not a container or a multi-user boundary.
+By default, workers, the oneshot reviewer and task checks cannot read:
 
-Configure the sandbox in `octryx.toml`:
+- `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.config/gh`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.git-credentials`, `~/.cargo/credentials.toml`.
+- Other harnesses' credential files: `.claude/.credentials.json`, `.claude.json`, `.claude/backups`, `.codex/auth.json`, `.gemini/oauth_creds.json`, `.gemini/antigravity-cli/antigravity-oauth-token`, `.kiro/secrets.json`, `Library/Application Support/kiro-cli/data.sqlite3` (and `-wal`/`-shm`), `.local/share/kiro-cli/data.sqlite3` (and `-wal`/`-shm`), `.config/cursor/auth.json`, `.grok/auth.json`.
+
+Workers and the oneshot reviewer can still read their own adapter's credential files and any credential file under their profile's `sandbox_writable`. Task checks deny all of them. Harness credential denials apply even when you customize `sandbox_deny_read`.
+
+To allow reading a specific path (for example, private npm or cargo registries or `gh`), list the exact path in `sandbox_allow_read`:
 
 ```toml
 [policy]
 worker_sandbox = "auto"       # auto | os | none
-sandbox_deny_read = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc"]
+sandbox_deny_read = [
+  "~/.ssh",
+  "~/.aws",
+  "~/.gnupg",
+  "~/.netrc",
+  "~/.config/gh",
+  "~/.kube",
+  "~/.docker/config.json",
+  "~/.npmrc",
+  "~/.git-credentials",
+  "~/.cargo/credentials.toml",
+]
+sandbox_allow_read = ["~/.npmrc", "~/.cargo/credentials.toml", "~/.config/gh"]
+checks_network = "allow"      # allow | deny (checks only)
 
 [agents.custom]
 sandbox_writable = ["~/.my-agent-state"]
 ```
+
+`sandbox_allow_read` matches exact paths after expanding `~`, and removes them from both `sandbox_deny_read` and the harness credential denials.
+
+The Seatbelt profile does not restrict network access for workers or the oneshot reviewer, nor CPU use, general disk reads or cloud spend, and it does not cover credentials stored in the macOS Keychain. For task checks only, `checks_network = "deny"` adds `(deny network*)`, blocking all network access including loopback and Unix sockets on macOS (and TCP `bind`/`connect` on Linux with Landlock ABI 4+ / kernel 6.7+, leaving UDP and Unix sockets open). If `checks_network = "deny"` is requested and cannot be enforced (sandbox disabled, unavailable, or Linux kernel without ABI 4), the check does not run and reports why. The OS sandbox limits writes, configured sensitive reads and (when opted in) check network access; it is not a container or a multi-user boundary.
 
 Add only the extra state folders the harness needs to `sandbox_writable`. Set `worker_sandbox = "none"` to run workers, review and checks without the Octryx OS sandbox.
 
@@ -367,8 +391,8 @@ For Codex and Claude sessions, Octryx can deliver the pause instruction during a
 
 - Isolation from the OS user that started the daemon. A process with that uid that is *not* inside an agent session can still talk to the socket. Treat the machine as single-user.
 - Protection against a harness that the human has already granted broad permissions.
-- A sandbox of the operating system on platforms other than macOS. On macOS, Seatbelt limits writes for workers, review and checks; it does not restrict general disk reads or network access.
-- Network, CPU or cloud-spend caps beyond the configured time/round guardrails.
+- A sandbox of the operating system on platforms other than macOS and Linux. On macOS, Seatbelt limits writes for workers, review and checks (and all network for checks when `checks_network = "deny"`); on Linux, Landlock ABI 2+ limits writes and configured sensitive reads (and TCP `bind`/`connect` for checks on ABI 4+ / kernel 6.7+ when `checks_network = "deny"`). General disk reads and worker/reviewer network remain unrestricted by the Octryx OS sandbox.
+- Worker/reviewer network, CPU or cloud-spend caps beyond the configured time/round guardrails (and UDP/Unix-socket blocking for checks on Linux).
 - Windows / ConPTY.
 - Automatic merge of worker branches.
 

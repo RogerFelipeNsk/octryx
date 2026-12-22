@@ -7,7 +7,7 @@ use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Timelike, Utc};
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use octryx_core::api::{
@@ -28,7 +28,8 @@ use crate::error::BusError;
 use crate::sqlite_consumers::{
     FetchOutcome, handle_ack, handle_count_unread, handle_dismiss_inbox_event,
     handle_ensure_consumer, handle_nak, handle_next_pending_deadline, handle_pending_inbox_events,
-    handle_process_expired, handle_try_fetch_correlated, handle_unread_event_ids,
+    handle_process_expired, handle_remove_consumers, handle_try_fetch_correlated,
+    handle_unread_event_ids,
 };
 
 const DEFAULT_BROADCAST_CAPACITY: usize = 1024;
@@ -97,6 +98,10 @@ enum DbCommand {
         consumer: String,
         seq: u64,
         reply: oneshot::Sender<Result<(), BusError>>,
+    },
+    RemoveConsumers {
+        names: Vec<String>,
+        reply: oneshot::Sender<Result<usize, BusError>>,
     },
     GetEventById {
         id: EventId,
@@ -329,6 +334,21 @@ fn bump_watch(watch_tx: &watch::Sender<u64>) {
     watch_tx.send_modify(|v| *v = v.wrapping_add(1));
 }
 
+fn truncate_micros(ts: DateTime<Utc>) -> DateTime<Utc> {
+    let nanos = ts.timestamp_subsec_nanos();
+    let truncated = nanos - (nanos % 1_000);
+    ts.with_nanosecond(truncated).unwrap_or(ts)
+}
+
+fn rewind_watermark(last_processed: &mut Option<DateTime<Utc>>, written_deadline: DateTime<Utc>) {
+    let dl = truncate_micros(written_deadline);
+    if let Some(mark) = *last_processed
+        && dl <= mark
+    {
+        *last_processed = dl.checked_sub_signed(ChronoDuration::microseconds(1));
+    }
+}
+
 fn writer_loop(
     mut conn: Connection,
     rx: std_mpsc::Receiver<DbCommand>,
@@ -337,6 +357,9 @@ fn writer_loop(
     pending_watch_tx: watch::Sender<u64>,
     clock: Arc<dyn Clock>,
 ) {
+    // Marca do último instante processado (truncada em microssegundos, como `format_utc`).
+    // Fica só em memória: ao reabrir o banco, entregas antigas voltam a acordar os consumers uma vez.
+    let mut last_processed: Option<DateTime<Utc>> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             DbCommand::Publish { event, reply } => {
@@ -415,7 +438,10 @@ fn writer_loop(
                     clock.now(),
                     &broadcast_tx,
                 );
-                let res = res.map(|(outcome, emitted_advisory)| {
+                let res = res.map(|(outcome, emitted_advisory, written_deadline)| {
+                    if let Some(dl) = written_deadline {
+                        rewind_watermark(&mut last_processed, dl);
+                    }
                     if emitted_advisory {
                         bump_watch(&watch_tx);
                     }
@@ -446,6 +472,15 @@ fn writer_loop(
                 }
                 let _ = reply.send(res);
             }
+            DbCommand::RemoveConsumers { names, reply } => {
+                let res = handle_remove_consumers(&mut conn, &names).map(|(removed, changed)| {
+                    if changed {
+                        bump_watch(&pending_watch_tx);
+                    }
+                    removed
+                });
+                let _ = reply.send(res);
+            }
             DbCommand::GetEventById { id, reply } => {
                 let _ = reply.send(handle_get_event_by_id(&conn, &id));
             }
@@ -467,23 +502,30 @@ fn writer_loop(
                 reply,
             } => {
                 let res = handle_nak(&mut conn, &consumer, seq, delay, clock.now());
-                if res.is_ok() {
+                let res = res.map(|dl| {
+                    rewind_watermark(&mut last_processed, dl);
                     bump_watch(&watch_tx);
                     bump_watch(&pending_watch_tx);
-                }
+                });
                 let _ = reply.send(res);
             }
             DbCommand::NextPendingDeadline { reply } => {
-                let _ = reply.send(handle_next_pending_deadline(&conn));
+                let _ = reply.send(handle_next_pending_deadline(&conn, last_processed));
             }
             DbCommand::ProcessExpired { reply } => {
-                let res = handle_process_expired(&mut conn, clock.now(), &broadcast_tx);
-                if let Ok(report) = res
-                    && (report.redeliverable > 0 || report.max_deliver_exceeded > 0)
-                {
-                    bump_watch(&watch_tx);
-                    bump_watch(&pending_watch_tx);
-                }
+                let now = clock.now();
+                let res = handle_process_expired(&mut conn, now, last_processed, &broadcast_tx);
+                let res = res.map(|(report, should_signal)| {
+                    let now_trunc = truncate_micros(now);
+                    if last_processed.is_none_or(|mark| now_trunc > mark) {
+                        last_processed = Some(now_trunc);
+                    }
+                    if should_signal {
+                        bump_watch(&watch_tx);
+                        bump_watch(&pending_watch_tx);
+                    }
+                    report
+                });
                 let _ = reply.send(res);
             }
             DbCommand::RecoverTaskProjections { rebuild, reply } => {
@@ -1100,6 +1142,14 @@ impl EventBus for SqliteBus {
                 reply,
             })
             .await
+        })
+    }
+
+    fn remove_consumers(&self, names: &[String]) -> BoxFuture<'_, Result<usize, BusError>> {
+        let names = names.to_vec();
+        Box::pin(async move {
+            self.send_cmd(|reply| DbCommand::RemoveConsumers { names, reply })
+                .await
         })
     }
 

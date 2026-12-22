@@ -12,7 +12,7 @@ members = [
 exclude = ["spikes", "spikes/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = ""
@@ -37,10 +37,10 @@ landlock = "0.4.8"
 nix = { version = "0.29", features = ["signal", "process", "term", "fs", "socket"] }
 portable-pty = "0.9"
 regex = "1"
-rusqlite = { version = "0.34", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 schemars = { version = "0.8", features = ["chrono"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"

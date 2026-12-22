@@ -15,8 +15,8 @@ fn main() {
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use landlock::{
-        ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetStatus,
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
+        RulesetAttr, RulesetCreatedAttr, RulesetStatus,
     };
     use std::os::unix::process::CommandExt;
 
@@ -49,6 +49,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !octryxd::landlock::landlock_abi().is_some_and(|abi| abi >= 2) {
         return Err("kernel não oferece Landlock ABI 2 ou superior".into());
     }
+    if rules.deny_network && !octryxd::landlock::landlock_supports_tcp() {
+        return Err(
+            "kernel não oferece Landlock ABI 4 ou superior (necessário para bloquear TCP)".into(),
+        );
+    }
     for path in &rules.write_dirs {
         std::fs::create_dir_all(path)?;
     }
@@ -56,25 +61,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let abi = ABI::V5;
     let access = AccessFs::from_all(abi) & !AccessFs::IoctlDev;
     let mut ruleset = Ruleset::default().handle_access(access)?.create()?;
+    // Um caminho listado pode sumir entre a geração das regras e aqui (arquivo temporário). Como
+    // as regras só liberam, pular o que não existe mais nunca amplia o acesso.
+    let open_rule = |path: &std::path::Path| match PathFd::new(path) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(_) if matches!(path.try_exists(), Ok(false)) => Ok(None),
+        Err(error) => Err(error),
+    };
     for path in &rules.read {
+        let Some(fd) = open_rule(path)? else {
+            continue;
+        };
         let mut rights = AccessFs::from_read(abi);
         if path.is_file() {
             rights &= AccessFs::from_file(abi);
         }
-        ruleset = ruleset.add_rule(PathBeneath::new(PathFd::new(path)?, rights))?;
+        ruleset = ruleset.add_rule(PathBeneath::new(fd, rights))?;
     }
     for path in &rules.write_dirs {
-        ruleset = ruleset.add_rule(PathBeneath::new(PathFd::new(path)?, access))?;
+        let Some(fd) = open_rule(path)? else {
+            continue;
+        };
+        ruleset = ruleset.add_rule(PathBeneath::new(fd, access))?;
     }
     for path in &rules.write_files {
-        ruleset = ruleset.add_rule(PathBeneath::new(
-            PathFd::new(path)?,
-            access & AccessFs::from_file(abi),
-        ))?;
+        let Some(fd) = open_rule(path)? else {
+            continue;
+        };
+        ruleset = ruleset.add_rule(PathBeneath::new(fd, access & AccessFs::from_file(abi)))?;
     }
     let status = ruleset.restrict_self()?;
     if status.ruleset == RulesetStatus::NotEnforced {
         return Err("Landlock não foi aplicado".into());
+    }
+    if rules.deny_network {
+        // Ruleset separado para não alterar o CompatLevel usado nas regras de arquivos.
+        let net_status = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?
+            .create()?
+            .restrict_self()?;
+        if net_status.ruleset != RulesetStatus::FullyEnforced {
+            return Err("restrição de rede TCP do Landlock não foi aplicada".into());
+        }
     }
     let error = std::process::Command::new(&program)
         .args(&command_args)

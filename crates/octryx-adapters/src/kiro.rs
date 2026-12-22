@@ -34,6 +34,18 @@ impl Adapter for KiroAdapter {
         "kiro"
     }
 
+    fn credential_paths(&self) -> &'static [&'static str] {
+        &[
+            ".kiro/secrets.json",
+            "Library/Application Support/kiro-cli/data.sqlite3",
+            "Library/Application Support/kiro-cli/data.sqlite3-wal",
+            "Library/Application Support/kiro-cli/data.sqlite3-shm",
+            ".local/share/kiro-cli/data.sqlite3",
+            ".local/share/kiro-cli/data.sqlite3-wal",
+            ".local/share/kiro-cli/data.sqlite3-shm",
+        ]
+    }
+
     fn accepts_input_while_busy(&self) -> bool {
         false
     }

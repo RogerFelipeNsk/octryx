@@ -36,6 +36,9 @@ pub struct LandlockRules {
     pub read: Vec<PathBuf>,
     pub write_dirs: Vec<PathBuf>,
     pub write_files: Vec<PathBuf>,
+    /// Quando `true`, o lançador bloqueia `bind`/`connect` TCP via Landlock ABI 4+.
+    #[serde(default)]
+    pub deny_network: bool,
 }
 
 /// Processo que receberá o perfil.
@@ -83,6 +86,9 @@ pub struct SandboxSpec {
     pub state_dirs: Vec<SandboxPath>,
     pub extra_writable: Vec<PathBuf>,
     pub deny_read: Vec<PathBuf>,
+    /// Quando `true` em `SandboxKind::Checks`, bloqueia rede no perfil/regras gerados.
+    /// Nunca é aplicado a `Worker` nem a `Reviewer`.
+    pub deny_network: bool,
     pub data_dir: PathBuf,
 }
 
@@ -166,6 +172,9 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     for path in &spec.deny_read {
         push_read_deny(&mut out, path)?;
     }
+    if spec.deny_network && spec.kind == SandboxKind::Checks {
+        out.push_str("(deny network*)\n");
+    }
     Ok(out)
 }
 
@@ -203,6 +212,9 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
         .iter()
         .map(|p| spec.home.join(p))
         .chain(std::iter::once(spec.data_dir.clone()))
+        // No Landlock, a permissão de escrita inclui a de leitura: uma raiz gravável não pode
+        // reabrir um caminho de leitura negada que esteja dentro dela.
+        .chain(spec.deny_read.iter().cloned())
         .collect();
     if let Some(git) = &spec.git
         && spec.kind == SandboxKind::Worker
@@ -267,6 +279,7 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
         read,
         write_dirs,
         write_files,
+        deny_network: spec.deny_network && spec.kind == SandboxKind::Checks,
     })
 }
 
@@ -305,7 +318,23 @@ fn cover(root: &Path, denied: &[PathBuf]) -> Result<Vec<PathBuf>, std::io::Error
     if !root.exists() {
         return Ok(Vec::new());
     }
-    let root = root.canonicalize()?;
+    let root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            tracing::debug!(
+                path = %root.display(),
+                %error,
+                "raiz inacessível ao calcular cobertura Landlock"
+            );
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
     let denied: Vec<PathBuf> = denied
         .iter()
         .filter_map(|p| canonical_or_nearest(p).ok())
@@ -316,20 +345,61 @@ fn cover(root: &Path, denied: &[PathBuf]) -> Result<Vec<PathBuf>, std::io::Error
     if !denied.iter().any(|d| d.starts_with(&root)) {
         return Ok(vec![root]);
     }
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            tracing::debug!(
+                path = %root.display(),
+                %error,
+                "pasta inacessível ao calcular cobertura Landlock"
+            );
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
     let mut result = Vec::new();
-    for entry in std::fs::read_dir(&root)? {
-        let entry = entry?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let path = entry.path();
         let canonical = match path.canonicalize() {
             Ok(path) => path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         };
         if denied
             .iter()
             .any(|d| d == &canonical || d.starts_with(&canonical))
         {
-            if entry.file_type()?.is_dir() {
+            // Links simbólicos não são seguidos: um `~/x -> /` faria a recursão não terminar.
+            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            if is_dir
+                && !denied
+                    .iter()
+                    .any(|d| canonical == *d || canonical.starts_with(d))
+            {
                 result.extend(cover(&canonical, &denied)?);
             }
         } else if !denied.iter().any(|d| canonical.starts_with(d)) {
@@ -372,6 +442,7 @@ mod landlock_rule_tests {
             state_dirs: vec![],
             extra_writable: vec![],
             deny_read: vec![root.join("home/.ssh")],
+            deny_network: false,
             data_dir: root.join("data"),
         }
     }
@@ -544,6 +615,103 @@ mod landlock_rule_tests {
     }
 
     #[test]
+    fn landlock_cover_handles_missing_denied_paths_broken_symlinks_and_unreadable_dirs() {
+        use crate::Adapter;
+
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/.credentials.json"), "fake-cred").unwrap();
+        std::fs::write(home.join(".claude/state.json"), "{}").unwrap();
+        std::fs::write(home.join(".claude.json"), "{}").unwrap();
+        std::fs::write(home.join("vizinho.txt"), "ok").unwrap();
+        std::fs::write(home.join(".config/other.txt"), "ok").unwrap();
+        // Symlink quebrado dentro de uma pasta que `cover` percorre.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            temp.path().join("nao-existe"),
+            home.join(".config/broken-link"),
+        )
+        .unwrap();
+        // Links para a raiz e para o próprio HOME não podem fazer a cobertura girar para sempre.
+        #[cfg(unix)]
+        for (target, link) in [
+            (Path::new("/"), "raiz"),
+            (home.as_path(), "casa"),
+            (temp.path(), "acima"),
+        ] {
+            std::os::unix::fs::symlink(target, home.join(link)).unwrap();
+        }
+        // Subpasta sem permissão de leitura contendo um caminho negado ausente.
+        let locked = home.join(".config/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let claude = crate::ClaudeAdapter::new();
+        let mut spec = input(temp.path());
+        spec.home = home.clone();
+        spec.state_dirs = claude.sandbox_state_dirs(&home);
+        spec.deny_read = resolve_deny_read(
+            SandboxKind::Worker,
+            &home,
+            Some(&claude),
+            &[],
+            &["~/.config/locked/secret".to_string(), "~/.kube".to_string()],
+            &[],
+        );
+
+        let rules = generate_landlock_rules(&spec).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let covers = |list: &[PathBuf], target: &Path| {
+            let target = target.canonicalize().unwrap();
+            list.iter().any(|p| p == &target || target.starts_with(p))
+        };
+        assert!(covers(&rules.read, &home.join(".claude/.credentials.json")));
+        assert!(covers(&rules.read, &home.join(".claude.json")));
+        assert!(covers(&rules.read, &home.join("vizinho.txt")));
+        assert!(covers(&rules.read, &home.join(".config/other.txt")));
+        assert!(
+            covers(&rules.write_dirs, &home.join(".claude/.credentials.json"))
+                || covers(&rules.write_files, &home.join(".claude/.credentials.json"))
+        );
+    }
+
+    #[test]
+    fn landlock_writable_root_does_not_reopen_denied_reads() {
+        let temp = TempDir::new().unwrap();
+        let mut spec = input(temp.path());
+        let config = spec.home.join(".config");
+        std::fs::create_dir_all(config.join("gh")).unwrap();
+        std::fs::create_dir_all(config.join("app")).unwrap();
+        std::fs::write(config.join("gh/hosts.yml"), "example").unwrap();
+        spec.extra_writable = vec![config.clone()];
+        spec.deny_read = vec![config.join("gh")];
+        let rules = generate_landlock_rules(&spec).unwrap();
+        let denied = config.join("gh/hosts.yml").canonicalize().unwrap();
+        for list in [&rules.read, &rules.write_dirs, &rules.write_files] {
+            assert!(
+                !list.iter().any(|path| denied.starts_with(path)),
+                "{list:?}"
+            );
+        }
+        assert!(
+            rules
+                .write_dirs
+                .contains(&config.join("app").canonicalize().unwrap())
+        );
+    }
+
+    #[test]
     fn landlock_rules_round_trip_json_and_reviewer_has_no_worktree() {
         let temp = TempDir::new().unwrap();
         let mut spec = input(temp.path());
@@ -559,6 +727,40 @@ mod landlock_rule_tests {
                 .write_dirs
                 .contains(&spec.workdir.canonicalize().unwrap())
         );
+    }
+
+    #[test]
+    fn landlock_rules_deny_network_only_for_checks_and_defaults_false_for_legacy_json() {
+        let temp = TempDir::new().unwrap();
+        let mut checks = input(temp.path());
+        checks.kind = SandboxKind::Checks;
+        checks.deny_network = true;
+        let rules = generate_landlock_rules(&checks).unwrap();
+        assert_eq!(rules.version, 1);
+        assert!(rules.deny_network);
+        assert_eq!(
+            serde_json::from_str::<LandlockRules>(&serde_json::to_string(&rules).unwrap()).unwrap(),
+            rules
+        );
+
+        checks.deny_network = false;
+        assert!(!generate_landlock_rules(&checks).unwrap().deny_network);
+
+        for kind in [SandboxKind::Worker, SandboxKind::Reviewer] {
+            let mut spec = input(temp.path());
+            spec.kind = kind;
+            spec.deny_network = true;
+            assert!(
+                !generate_landlock_rules(&spec).unwrap().deny_network,
+                "{kind:?} nunca deve receber deny_network"
+            );
+        }
+
+        let legacy: LandlockRules =
+            serde_json::from_str(r#"{"version":1,"read":[],"write_dirs":[],"write_files":[]}"#)
+                .unwrap();
+        assert_eq!(legacy.version, 1);
+        assert!(!legacy.deny_network);
     }
 }
 
@@ -657,10 +859,81 @@ fn validate_git_write_set(git: &GitWriteSet) -> Result<(), std::io::Error> {
 /// Caminhos padrão que o sandbox impede de ler, relativos ao `HOME` fornecido.
 #[must_use]
 pub fn default_deny_read(home: &Path) -> Vec<PathBuf> {
-    [".ssh", ".aws", ".gnupg", ".netrc"]
-        .into_iter()
+    octryx_core::config::DEFAULT_SANDBOX_DENY_READ
+        .iter()
         .map(|path| home.join(path))
         .collect()
+}
+
+/// Expande `~` e `~/` contra o `HOME` informado.
+#[must_use]
+pub fn expand_home_path(path: &str, home: &Path) -> PathBuf {
+    if path == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+/// Calcula a lista final de leituras negadas, compartilhada por Seatbelt e Landlock (EXEC-017, T8).
+///
+/// - Inclui todos os caminhos de `configured_deny_read` (expandidos contra `home`).
+/// - Inclui todas as credenciais conhecidas de harness, mesmo quando o usuário define
+///   `sandbox_deny_read`.
+/// - Para `Worker` e `Reviewer`, retira as credenciais do próprio `adapter` e as que ficam
+///   sob `extra_writable` (expandido contra `home`). Para `Checks`, todas ficam negadas.
+/// - `allow_read` retira da lista final o caminho exato, após expandir `~`, tanto do padrão
+///   quanto das credenciais de harness.
+#[must_use]
+pub fn resolve_deny_read(
+    kind: SandboxKind,
+    home: &Path,
+    adapter: Option<&dyn crate::Adapter>,
+    extra_writable: &[String],
+    configured_deny_read: &[String],
+    allow_read: &[String],
+) -> Vec<PathBuf> {
+    let allow: Vec<PathBuf> = allow_read
+        .iter()
+        .map(|path| expand_home_path(path, home))
+        .collect();
+    let writable: Vec<PathBuf> = if matches!(kind, SandboxKind::Worker | SandboxKind::Reviewer) {
+        extra_writable
+            .iter()
+            .map(|path| expand_home_path(path, home))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let own_credentials: &[&str] = if matches!(kind, SandboxKind::Worker | SandboxKind::Reviewer) {
+        adapter.map_or(&[], crate::Adapter::credential_paths)
+    } else {
+        &[]
+    };
+
+    let mut result = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !allow.iter().any(|allowed| allowed == &path) && !result.contains(&path) {
+            result.push(path);
+        }
+    };
+
+    for path in configured_deny_read {
+        push_unique(expand_home_path(path, home));
+    }
+    for rel in crate::all_harness_credential_paths() {
+        if own_credentials.contains(&rel) {
+            continue;
+        }
+        let full = home.join(rel);
+        if writable.iter().any(|dir| full.starts_with(dir)) {
+            continue;
+        }
+        push_unique(full);
+    }
+    result
 }
 
 fn push_allow(out: &mut String, path: &Path, literal: bool) -> Result<(), std::io::Error> {
@@ -768,6 +1041,7 @@ mod tests {
             state_dirs: vec![SandboxPath::Subpath(root.join("home/.claude"))],
             extra_writable: Vec::new(),
             deny_read: default_deny_read(&root.join("home")),
+            deny_network: false,
             data_dir: root.join("data"),
         }
     }
@@ -912,9 +1186,290 @@ mod tests {
                 "/tmp/example-home/.ssh",
                 "/tmp/example-home/.aws",
                 "/tmp/example-home/.gnupg",
-                "/tmp/example-home/.netrc"
+                "/tmp/example-home/.netrc",
+                "/tmp/example-home/.config/gh",
+                "/tmp/example-home/.kube",
+                "/tmp/example-home/.docker/config.json",
+                "/tmp/example-home/.npmrc",
+                "/tmp/example-home/.git-credentials",
+                "/tmp/example-home/.cargo/credentials.toml",
             ]
             .map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn default_deny_read_matches_octryx_config_default() {
+        let home = Path::new("/tmp/example-home");
+        let from_config: Vec<PathBuf> = octryx_core::OctryxConfig::default()
+            .policy
+            .sandbox_deny_read
+            .iter()
+            .map(|p| expand_home_path(p, home))
+            .collect();
+        assert_eq!(default_deny_read(home), from_config);
+    }
+
+    #[test]
+    fn resolve_deny_read_for_each_adapter_denies_others_and_never_own() {
+        use crate::{Adapter, AntigravityAdapter, ClaudeAdapter, CodexAdapter, KiroAdapter};
+
+        let home = Path::new("/tmp/example-home");
+        let cfg_deny = octryx_core::OctryxConfig::default()
+            .policy
+            .sandbox_deny_read;
+        let all_creds: Vec<PathBuf> = crate::all_harness_credential_paths()
+            .into_iter()
+            .map(|rel| home.join(rel))
+            .collect();
+        assert!(all_creds.contains(&home.join(".claude/.credentials.json")));
+        assert!(all_creds.contains(&home.join(".claude.json")));
+        assert!(all_creds.contains(&home.join(".codex/auth.json")));
+        assert!(all_creds.contains(&home.join(".gemini/oauth_creds.json")));
+        assert!(all_creds.contains(&home.join(".gemini/antigravity-cli/antigravity-oauth-token")));
+        assert!(all_creds.contains(&home.join(".kiro/secrets.json")));
+        assert!(
+            all_creds.contains(&home.join("Library/Application Support/kiro-cli/data.sqlite3"))
+        );
+        assert!(
+            all_creds.contains(&home.join("Library/Application Support/kiro-cli/data.sqlite3-wal"))
+        );
+        assert!(
+            all_creds.contains(&home.join("Library/Application Support/kiro-cli/data.sqlite3-shm"))
+        );
+        assert!(all_creds.contains(&home.join(".local/share/kiro-cli/data.sqlite3")));
+        assert!(all_creds.contains(&home.join(".local/share/kiro-cli/data.sqlite3-wal")));
+        assert!(all_creds.contains(&home.join(".local/share/kiro-cli/data.sqlite3-shm")));
+        assert!(all_creds.contains(&home.join(".config/cursor/auth.json")));
+        assert!(all_creds.contains(&home.join(".grok/auth.json")));
+
+        let adapters: Vec<Box<dyn Adapter>> = vec![
+            Box::new(ClaudeAdapter::new()),
+            Box::new(CodexAdapter::new()),
+            Box::new(AntigravityAdapter::new()),
+            Box::new(KiroAdapter::new()),
+        ];
+
+        for kind in [SandboxKind::Worker, SandboxKind::Reviewer] {
+            for adapter in &adapters {
+                let resolved =
+                    resolve_deny_read(kind, home, Some(adapter.as_ref()), &[], &cfg_deny, &[]);
+                let own: Vec<PathBuf> = adapter
+                    .credential_paths()
+                    .iter()
+                    .map(|rel| home.join(rel))
+                    .collect();
+                for path in &own {
+                    assert!(
+                        !resolved.contains(path),
+                        "{kind:?} {}: própria credencial foi negada: {}",
+                        adapter.id(),
+                        path.display()
+                    );
+                }
+                for cred in &all_creds {
+                    if !own.contains(cred) {
+                        assert!(
+                            resolved.contains(cred),
+                            "{kind:?} {}: credencial de outro harness não foi negada: {}",
+                            adapter.id(),
+                            cred.display()
+                        );
+                    }
+                }
+                for base in default_deny_read(home) {
+                    assert!(resolved.contains(&base), "faltou padrão {}", base.display());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_deny_read_for_generic_profile_respects_sandbox_writable() {
+        let home = Path::new("/tmp/example-home");
+        let cfg_deny = vec!["~/.ssh".to_string()];
+        let writable = vec!["~/.config/cursor".to_string(), "~/.claude".to_string()];
+        let resolved =
+            resolve_deny_read(SandboxKind::Worker, home, None, &writable, &cfg_deny, &[]);
+        assert!(!resolved.contains(&home.join(".config/cursor/auth.json")));
+        assert!(!resolved.contains(&home.join(".claude/.credentials.json")));
+        // `.claude.json` é irmão de `~/.claude`, não filho.
+        assert!(resolved.contains(&home.join(".claude.json")));
+        assert!(resolved.contains(&home.join(".grok/auth.json")));
+        assert!(resolved.contains(&home.join(".codex/auth.json")));
+        // Mesmo com `sandbox_deny_read` sobrescrito pelo usuário, as credenciais entram.
+        assert!(resolved.contains(&home.join(".ssh")));
+        assert!(!resolved.contains(&home.join(".npmrc")));
+    }
+
+    #[test]
+    fn resolve_deny_read_for_checks_denies_all_credentials_and_allow_read_matches_exact_path() {
+        use crate::ClaudeAdapter;
+
+        let home = Path::new("/tmp/example-home");
+        let cfg_deny = octryx_core::OctryxConfig::default()
+            .policy
+            .sandbox_deny_read;
+        let allow_read = vec![
+            "~/.npmrc".to_string(),
+            "~/.codex/auth.json".to_string(),
+            "~/.config/gh/hosts.yml".to_string(),
+        ];
+        let claude = ClaudeAdapter::new();
+        let writable = vec!["~/.config/cursor".to_string()];
+        let checks = resolve_deny_read(
+            SandboxKind::Checks,
+            home,
+            Some(&claude),
+            &writable,
+            &cfg_deny,
+            &allow_read,
+        );
+        // Checks ignora adapter e sandbox_writable.
+        assert!(checks.contains(&home.join(".claude/.credentials.json")));
+        assert!(checks.contains(&home.join(".claude.json")));
+        assert!(checks.contains(&home.join(".config/cursor/auth.json")));
+        assert!(checks.contains(&home.join(".grok/auth.json")));
+        // sandbox_allow_read remove exatamente o caminho pedido (padrão e credencial).
+        assert!(!checks.contains(&home.join(".npmrc")));
+        assert!(!checks.contains(&home.join(".codex/auth.json")));
+        // Liberar um arquivo interno não remove a pasta pai da negação.
+        assert!(checks.contains(&home.join(".config/gh")));
+        assert!(checks.contains(&home.join(".cargo/credentials.toml")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_neighbor() {
+        use crate::{Adapter, ClaudeAdapter};
+
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-deny-read-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path();
+        let home = root.join("home");
+        let work = root.join("work");
+        let data = root.join("data");
+        let tmp = root.join("tmp");
+        for path in [&home, &work, &data, &tmp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let default_files = [
+            ".ssh/id_example",
+            ".aws/credentials",
+            ".gnupg/secring",
+            ".netrc",
+            ".config/gh/hosts.yml",
+            ".kube/config",
+            ".docker/config.json",
+            ".npmrc",
+            ".git-credentials",
+            ".cargo/credentials.toml",
+        ];
+        let cred_files = crate::all_harness_credential_paths();
+        for rel in default_files.iter().chain(cred_files.iter()) {
+            let full = home.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "example-secret").unwrap();
+        }
+        let neighbor = home.join("vizinho.txt");
+        std::fs::write(&neighbor, "example-ok").unwrap();
+
+        let claude = ClaudeAdapter::new();
+        let cfg_deny = octryx_core::OctryxConfig::default()
+            .policy
+            .sandbox_deny_read;
+        let allow_read = vec!["~/.npmrc".to_string()];
+
+        // 1. Worker Claude com ~/.npmrc liberado.
+        let mut worker_spec = spec(root);
+        worker_spec.kind = SandboxKind::Worker;
+        worker_spec.home = home.clone();
+        worker_spec.workdir = work.clone();
+        worker_spec.data_dir = data.clone();
+        worker_spec.tmp_dirs = vec![tmp.clone()];
+        worker_spec.state_dirs = claude.sandbox_state_dirs(&home);
+        worker_spec.deny_read = resolve_deny_read(
+            SandboxKind::Worker,
+            &home,
+            Some(&claude),
+            &[],
+            &cfg_deny,
+            &allow_read,
+        );
+        let worker_profile = root.join("worker-deny.sb");
+        std::fs::write(&worker_profile, generate_profile(&worker_spec).unwrap()).unwrap();
+        let mut worker_script = String::from("set -e\n");
+        for rel in [
+            ".claude/.credentials.json",
+            ".claude.json",
+            ".npmrc",
+            "vizinho.txt",
+        ] {
+            worker_script.push_str(&format!("cat '{}' >/dev/null\n", home.join(rel).display()));
+        }
+        for rel in default_files.iter().chain(cred_files.iter()) {
+            if matches!(
+                *rel,
+                ".claude/.credentials.json" | ".claude.json" | ".claude/backups" | ".npmrc"
+            ) {
+                continue;
+            }
+            worker_script.push_str(&format!(
+                "if cat '{}' >/dev/null 2>&1; then echo 'LEU {}' >&2; exit 41; fi\n",
+                home.join(rel).display(),
+                rel
+            ));
+        }
+        let status = run_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec").args([
+                "-f",
+                worker_profile.to_str().unwrap(),
+                "/bin/sh",
+                "-c",
+                &worker_script,
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(
+            status.success(),
+            "worker sandbox-exec terminou com {status}"
+        );
+
+        // 2. Checks sem liberações: nega todas as credenciais e padrões, mas lê vizinho.
+        let mut checks_spec = spec(root);
+        checks_spec.kind = SandboxKind::Checks;
+        checks_spec.home = home.clone();
+        checks_spec.workdir = work;
+        checks_spec.data_dir = data;
+        checks_spec.tmp_dirs = vec![tmp];
+        checks_spec.state_dirs = Vec::new();
+        checks_spec.deny_read =
+            resolve_deny_read(SandboxKind::Checks, &home, None, &[], &cfg_deny, &[]);
+        let checks_profile = root.join("checks-deny.sb");
+        std::fs::write(&checks_profile, generate_profile(&checks_spec).unwrap()).unwrap();
+        let mut checks_script = format!("set -e\ncat '{}' >/dev/null\n", neighbor.display());
+        for rel in default_files.iter().chain(cred_files.iter()) {
+            checks_script.push_str(&format!(
+                "if cat '{}' >/dev/null 2>&1; then echo 'CHECK LEU {}' >&2; exit 42; fi\n",
+                home.join(rel).display(),
+                rel
+            ));
+        }
+        let status = run_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec").args([
+                "-f",
+                checks_profile.to_str().unwrap(),
+                "/bin/sh",
+                "-c",
+                &checks_script,
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(
+            status.success(),
+            "checks sandbox-exec terminou com {status}"
         );
     }
 
@@ -1249,6 +1804,113 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(main_after, main_before, "a tentativa de rename moveu main");
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_network_only_for_checks() {
+        let temp = TempDir::new().unwrap();
+        let mut checks = spec(temp.path());
+        checks.kind = SandboxKind::Checks;
+        checks.deny_network = true;
+        let denied = generate_profile(&checks).unwrap();
+        assert!(denied.contains("(deny network*)"), "{denied}");
+
+        checks.deny_network = false;
+        let allowed = generate_profile(&checks).unwrap();
+        assert!(!allowed.contains("(deny network*)"), "{allowed}");
+
+        for kind in [SandboxKind::Worker, SandboxKind::Reviewer] {
+            let mut other = spec(temp.path());
+            other.kind = kind;
+            other.deny_network = true;
+            let profile = generate_profile(&other).unwrap();
+            assert!(
+                !profile.contains("(deny network*)"),
+                "{kind:?} nunca deve receber (deny network*): {profile}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_checks_network_allows_and_denies_loopback_tcp() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let work = root.join("work");
+        let data = root.join("data");
+        let home = root.join("home");
+        let tmp = root.join("tmp");
+        for path in [&work, &data, &home, &tmp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = std::sync::Arc::clone(&stop);
+        let accept_thread = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !stop_thread.load(std::sync::atomic::Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                if let Ok((stream, _)) = listener.accept() {
+                    drop(stream);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        });
+
+        let probe = "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2); s.close()";
+
+        let mut allow_spec = spec(root);
+        allow_spec.kind = SandboxKind::Checks;
+        allow_spec.workdir = work.clone();
+        allow_spec.data_dir = data.clone();
+        allow_spec.home = home.clone();
+        allow_spec.tmp_dirs = vec![tmp.clone()];
+        allow_spec.deny_network = false;
+        let allow_profile = root.join("checks-net-allow.sb");
+        std::fs::write(&allow_profile, generate_profile(&allow_spec).unwrap()).unwrap();
+        let allow_out = output_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec").args([
+                "-f",
+                allow_profile.to_str().unwrap(),
+                "python3",
+                "-c",
+                probe,
+                &port.to_string(),
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(
+            allow_out.status.success(),
+            "checks com network allow falhou ({}): {}",
+            allow_out.status,
+            String::from_utf8_lossy(&allow_out.stderr)
+        );
+
+        let mut deny_spec = allow_spec;
+        deny_spec.deny_network = true;
+        let deny_profile = root.join("checks-net-deny.sb");
+        std::fs::write(&deny_profile, generate_profile(&deny_spec).unwrap()).unwrap();
+        let deny_out = output_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec").args([
+                "-f",
+                deny_profile.to_str().unwrap(),
+                "python3",
+                "-c",
+                probe,
+                &port.to_string(),
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = accept_thread.join();
+        assert!(
+            !deny_out.status.success(),
+            "checks com network deny conseguiu conectar em 127.0.0.1:{port}"
+        );
     }
 
     #[cfg(target_os = "macos")]

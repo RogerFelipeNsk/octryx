@@ -290,6 +290,8 @@ pub(crate) async fn reconstruct_runs_from_log(
                         }
                     }
                     for (old_sid, new_sid) in payload.replaces {
+                        run.push_session_history(old_sid.clone());
+                        run.push_session_history(new_sid.clone());
                         redirects.insert(old_sid, new_sid);
                     }
                     run.manifest = None;
@@ -2119,6 +2121,8 @@ impl SessionService {
         let config = load_config_with_fallback(&run_snapshot.workdir, None)?;
         let grace = Duration::from_secs(u64::from(config.pause.grace_seconds));
 
+        let deferred_for_kill = if was_active { defer_kill_session } else { None };
+
         if was_active {
             self.deny_approvals_for_run(&run_id, "run encerrada").await;
             let all_session_ids = collect_run_session_ids(&run_snapshot);
@@ -2170,7 +2174,7 @@ impl SessionService {
             // Pede handoff às sessões vivas que não estejam em NeedsAttention (exceto o próprio chamador).
             let mut handoff_wait_entries = Vec::new();
             for sid in &all_session_ids {
-                if defer_kill_session.as_ref() == Some(sid) {
+                if deferred_for_kill.as_ref() == Some(sid) {
                     continue;
                 }
                 let entry_opt = self
@@ -2214,7 +2218,7 @@ impl SessionService {
                 all_session_ids
                     .iter()
                     .filter(|sid| {
-                        defer_kill_session.as_ref() != Some(*sid)
+                        deferred_for_kill.as_ref() != Some(*sid)
                             && entries.get(*sid).is_some_and(|e| !e.is_exited())
                     })
                     .cloned()
@@ -2289,7 +2293,14 @@ impl SessionService {
         }
         self.forget_run_trust_entries(&run_id);
 
-        if was_active && let Some(deferred_sid) = defer_kill_session {
+        let consumers_to_remove: Vec<SessionId> = collect_all_run_session_ids(&run_snapshot)
+            .into_iter()
+            .filter(|sid| deferred_for_kill.as_ref() != Some(sid))
+            .collect();
+        self.remove_inbox_consumers_for_sessions(&run_id, &consumers_to_remove)
+            .await;
+
+        if let Some(deferred_sid) = deferred_for_kill {
             if let Some(entry) = self
                 .inner
                 .entries
@@ -2301,9 +2312,19 @@ impl SessionService {
                 entry.set_end_reason_if_unset("ended");
             }
             let svc = self.clone();
+            let rid = run_id.clone();
             let handle = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                let _ = svc.kill(&deferred_sid, Some(200)).await;
+                if let Err(err) = svc.kill(&deferred_sid, Some(200)).await {
+                    warn!(
+                        run_id = %rid,
+                        session_id = %deferred_sid,
+                        error = %err,
+                        "falha ao encerrar lead com kill adiado; removendo consumidor mesmo assim"
+                    );
+                }
+                svc.remove_inbox_consumers_for_sessions(&rid, &[deferred_sid])
+                    .await;
             });
             let mut rt = self
                 .inner
@@ -2359,6 +2380,48 @@ impl SessionService {
             "tasks": task_summaries,
             "sessions": session_metrics,
         }))
+    }
+
+    async fn remove_inbox_consumers_for_sessions(
+        &self,
+        run_id: &RunId,
+        session_ids: &[SessionId],
+    ) -> usize {
+        if session_ids.is_empty() {
+            return 0;
+        }
+        let names: Vec<String> = session_ids.iter().map(inbox_consumer_name).collect();
+        match self.inner.bus.remove_consumers(&names).await {
+            Ok(removed) => removed,
+            Err(err) => {
+                warn!(
+                    run_id = %run_id,
+                    consumers = ?names,
+                    error = %err,
+                    "falha ao remover consumidores de inbox da run encerrada"
+                );
+                0
+            }
+        }
+    }
+
+    /// Remove consumidores de inbox remanescentes das sessões de runs já encerradas (`ENDED`).
+    pub async fn cleanup_ended_run_consumers(&self) -> Result<usize, SessionError> {
+        self.ensure_runs_loaded().await?;
+        let ended_runs: Vec<(RunId, Vec<SessionId>)> = {
+            let runs = self.inner.runs.read().expect("runs rwlock poisoned");
+            runs.iter()
+                .filter(|(_, run)| run.status == RunStatus::Ended)
+                .map(|(rid, run)| (rid.clone(), collect_all_run_session_ids(run)))
+                .collect()
+        };
+        let mut total_removed = 0usize;
+        for (run_id, session_ids) in ended_runs {
+            total_removed += self
+                .remove_inbox_consumers_for_sessions(&run_id, &session_ids)
+                .await;
+        }
+        Ok(total_removed)
     }
 }
 
@@ -2715,6 +2778,26 @@ fn collect_run_session_ids(run: &RunRuntimeState) -> Vec<SessionId> {
     ids
 }
 
+fn collect_all_run_session_ids(run: &RunRuntimeState) -> Vec<SessionId> {
+    let mut ids = run.all_sessions.clone();
+    for sid in collect_run_session_ids(run) {
+        if !ids.contains(&sid) {
+            ids.push(sid);
+        }
+    }
+    if let Some(ref m) = run.manifest {
+        if !ids.contains(&m.lead.session_id) {
+            ids.push(m.lead.session_id.clone());
+        }
+        for ws in &m.sessions {
+            if !ids.contains(&ws.session_id) {
+                ids.push(ws.session_id.clone());
+            }
+        }
+    }
+    ids
+}
+
 async fn wait_session_handoff_or_exit(entry: Arc<SessionEntry>) {
     loop {
         let handoff_fut = entry.handoff_notify.notified();
@@ -2836,5 +2919,82 @@ mod native_lease_tests {
 
         fs::write(&lease, "{\"pid\":\"nope\"}").unwrap();
         assert!(wait_native_resume_lease(&lease, Duration::from_millis(50)).await);
+    }
+
+    #[tokio::test]
+    async fn reconstruct_runs_from_log_includes_replaced_sessions_in_all_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = octryx_bus::SqliteBus::open(dir.path().join("octryx.db")).unwrap();
+        let now = Utc::now();
+        let run_id = RunId::new("run-example-rep").unwrap();
+        let lead1 = SessionId::new("sess-lead-1").unwrap();
+        let lead2 = SessionId::new("sess-lead-2").unwrap();
+        let worker1 = SessionId::new("sess-worker-1").unwrap();
+        let worker2 = SessionId::new("sess-worker-2").unwrap();
+        let worker_only_in_replaces = SessionId::new("sess-worker-old-rep").unwrap();
+        let wd = PathBuf::from("/tmp/example-wd");
+
+        publish_run_event(
+            &bus,
+            &run_id,
+            "started",
+            now,
+            &RunStartedPayload {
+                run_id: run_id.clone(),
+                lead_session_id: lead1.clone(),
+                profile: "lead".to_string(),
+                workdir: wd.clone(),
+                managed_worktree: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut replaces = BTreeMap::new();
+        replaces.insert(lead1.clone(), lead2.clone());
+        replaces.insert(worker_only_in_replaces.clone(), worker2.clone());
+        replaces.insert(worker1.clone(), worker2.clone());
+
+        publish_run_event(
+            &bus,
+            &run_id,
+            "resumed",
+            now + ChronoDuration::seconds(10),
+            &RunResumedPayload {
+                run_id: run_id.clone(),
+                lead_session_id: lead2.clone(),
+                lead_profile: "lead".to_string(),
+                sessions: vec![lead2.clone(), worker2.clone()],
+                divergences: Vec::new(),
+                replaces,
+            },
+        )
+        .await
+        .unwrap();
+
+        publish_run_event(
+            &bus,
+            &run_id,
+            "ended",
+            now + ChronoDuration::seconds(20),
+            &RunEndedPayload {
+                run_id: run_id.clone(),
+                keep_checkpoints: false,
+                summary: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+        let (runs, _) = reconstruct_runs_from_log(&bus).await.unwrap();
+        let state = runs.get(&run_id).unwrap();
+        assert_eq!(state.status, RunStatus::Ended);
+        let all_ids = collect_all_run_session_ids(state);
+        for expected in [lead1, lead2, worker1, worker2, worker_only_in_replaces] {
+            assert!(
+                all_ids.contains(&expected),
+                "esperava {expected} em all_sessions: {all_ids:?}"
+            );
+        }
     }
 }

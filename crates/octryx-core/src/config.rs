@@ -123,6 +123,14 @@ impl OctryxConfig {
             "sandbox_writable = [\"~/.cursor\"]",
             "sandbox_writable = [\"~/.cursor\"] # Add the real agent state directory here if it differs.",
         )
+        .replace(
+            "sandbox_allow_read = []",
+            "sandbox_allow_read = [] # Exact paths (after expanding ~) removed from deny-read, e.g. [\"~/.npmrc\"].",
+        )
+        .replace(
+            "checks_network = \"allow\"",
+            "checks_network = \"allow\" # allow | deny (checks only; macOS blocks all network, Linux ABI 4+ blocks TCP)",
+        )
     }
 }
 
@@ -347,6 +355,23 @@ pub struct PolicyConfig {
     pub worker_sandbox: WorkerSandboxMode,
     /// Caminhos que o worker não pode ler dentro do sandbox de SO.
     pub sandbox_deny_read: Vec<String>,
+    /// Caminhos exatos removidos da lista de leituras negadas, após expandir `~`.
+    #[serde(default)]
+    pub sandbox_allow_read: Vec<String>,
+    /// Rede permitida aos checks da task (`allow` ou `deny`). Nunca afeta worker nem revisor.
+    #[serde(default)]
+    pub checks_network: ChecksNetworkMode,
+}
+
+/// Rede permitida aos checks da task (`[policy] checks_network`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksNetworkMode {
+    /// Mantém a rede liberada para os checks (padrão).
+    #[default]
+    Allow,
+    /// Bloqueia a rede para os checks (total no macOS; TCP bind/connect no Linux ABI 4+).
+    Deny,
 }
 
 /// Modo do sandbox de SO aplicado aos workers (`[policy] worker_sandbox`).
@@ -387,6 +412,20 @@ impl CodexSandboxMode {
     }
 }
 
+/// Caminhos padrão (relativos ao `HOME`) que o sandbox impede de ler.
+pub const DEFAULT_SANDBOX_DENY_READ: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".netrc",
+    ".config/gh",
+    ".kube",
+    ".docker/config.json",
+    ".npmrc",
+    ".git-credentials",
+    ".cargo/credentials.toml",
+];
+
 fn default_approval_timeout_seconds() -> u64 {
     120
 }
@@ -415,7 +454,12 @@ impl Default for PolicyConfig {
             approval_timeout_seconds: default_approval_timeout_seconds(),
             codex_lead_sandbox: CodexSandboxMode::default(),
             worker_sandbox: WorkerSandboxMode::default(),
-            sandbox_deny_read: v(&["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc"]),
+            sandbox_deny_read: DEFAULT_SANDBOX_DENY_READ
+                .iter()
+                .map(|path| format!("~/{path}"))
+                .collect(),
+            sandbox_allow_read: Vec::new(),
+            checks_network: ChecksNetworkMode::default(),
         }
     }
 }
@@ -476,6 +520,38 @@ mod tests {
         );
         assert_eq!(parsed.agents["cursor"].sandbox_writable, ["~/.cursor"]);
         assert!(template.contains("sandbox_writable = [\"~/.cursor\"] # Add the real agent state directory here if it differs."));
+        assert!(template.contains("sandbox_allow_read = [] # Exact paths (after expanding ~) removed from deny-read, e.g. [\"~/.npmrc\"]."));
+        assert!(parsed.policy.sandbox_allow_read.is_empty());
+        assert!(template.contains("checks_network = \"allow\" # allow | deny (checks only; macOS blocks all network, Linux ABI 4+ blocks TCP)"));
+        assert_eq!(parsed.policy.checks_network, ChecksNetworkMode::Allow);
+    }
+
+    #[test]
+    fn checks_network_defaults_parses_values_and_rejects_invalid() {
+        let defaults = OctryxConfig::default();
+        assert_eq!(defaults.policy.checks_network, ChecksNetworkMode::Allow);
+        let absent = OctryxConfig::from_toml_str("[policy]\n").unwrap();
+        assert_eq!(absent.policy.checks_network, ChecksNetworkMode::Allow);
+        for (value, expected) in [
+            ("allow", ChecksNetworkMode::Allow),
+            ("deny", ChecksNetworkMode::Deny),
+        ] {
+            let parsed =
+                OctryxConfig::from_toml_str(&format!("[policy]\nchecks_network = \"{value}\"\n"))
+                    .unwrap();
+            assert_eq!(parsed.policy.checks_network, expected);
+        }
+        let error = OctryxConfig::from_toml_str("[policy]\nchecks_network = \"offline\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("checks_network") || error.contains("unknown variant"),
+            "{error}"
+        );
+        assert!(
+            error.contains("allow") && error.contains("deny"),
+            "o erro deve listar os valores válidos: {error}"
+        );
     }
 
     #[test]
@@ -484,7 +560,30 @@ mod tests {
         assert_eq!(defaults.policy.worker_sandbox, WorkerSandboxMode::Auto);
         assert_eq!(
             defaults.policy.sandbox_deny_read,
-            ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc"]
+            [
+                "~/.ssh",
+                "~/.aws",
+                "~/.gnupg",
+                "~/.netrc",
+                "~/.config/gh",
+                "~/.kube",
+                "~/.docker/config.json",
+                "~/.npmrc",
+                "~/.git-credentials",
+                "~/.cargo/credentials.toml",
+            ]
+        );
+        assert!(defaults.policy.sandbox_allow_read.is_empty());
+        let parsed_allow = OctryxConfig::from_toml_str(
+            "[policy]\nsandbox_allow_read = [\"~/.npmrc\", \"~/.config/gh\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_allow.policy.sandbox_allow_read,
+            ["~/.npmrc", "~/.config/gh"]
+        );
+        assert!(
+            OctryxConfig::from_toml_str("[policy]\nsandbox_allow_read = \"~/.npmrc\"\n").is_err()
         );
         for (value, expected) in [
             ("auto", WorkerSandboxMode::Auto),

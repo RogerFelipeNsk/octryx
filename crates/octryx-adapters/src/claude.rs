@@ -82,6 +82,15 @@ impl Adapter for ClaudeAdapter {
         "claude-code"
     }
 
+    fn credential_paths(&self) -> &'static [&'static str] {
+        // `backups` guarda cópias do `.claude.json`.
+        &[
+            ".claude/.credentials.json",
+            ".claude.json",
+            ".claude/backups",
+        ]
+    }
+
     fn sandbox_state_dirs(&self, home: &std::path::Path) -> Vec<SandboxPath> {
         let mut state = vec![
             SandboxPath::Subpath(home.join(".claude")),

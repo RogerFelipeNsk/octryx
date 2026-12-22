@@ -55,6 +55,10 @@ impl Adapter for CodexAdapter {
         "codex"
     }
 
+    fn credential_paths(&self) -> &'static [&'static str] {
+        &[".codex/auth.json"]
+    }
+
     fn adapt_plan_for_os_sandbox(&self, plan: &mut SpawnPlan) {
         // `-s workspace-write` faz o Codex rodar cada comando no próprio seatbelt, que falha
         // aninhado no perfil do Octryx ("command failed; retry without sandbox?"). Dentro do

@@ -7,7 +7,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use octryx_adapters::{
-    Adapter, GitWriteSet, SandboxKind, SandboxSpec, generate_landlock_rules, generate_profile,
+    Adapter, GitWriteSet, SandboxKind, SandboxSpec, expand_home_path, generate_landlock_rules,
+    generate_profile, resolve_deny_read,
 };
 use octryx_core::WorkerSandboxMode;
 use octryx_core::api::{SessionSandbox, SessionSandboxKind};
@@ -255,39 +256,49 @@ pub(crate) struct WorkerSandboxSpecInput<'a> {
     pub git: Option<GitWriteSet>,
     pub home: &'a Path,
     pub tmpdir: Option<&'a Path>,
-    pub adapter: &'a dyn Adapter,
+    pub adapter: Option<&'a dyn Adapter>,
     pub extra_writable: &'a [String],
     pub deny_read: &'a [String],
+    pub allow_read: &'a [String],
+    pub deny_network: bool,
     pub data_dir: &'a Path,
 }
 
 pub(crate) fn sandbox_spec_for_worker(input: WorkerSandboxSpecInput<'_>) -> SandboxSpec {
-    let resolve = |value: &str| expand_home_path(value, input.home);
+    let state_dirs = input
+        .adapter
+        .map(|adapter| adapter.sandbox_state_dirs(input.home))
+        .unwrap_or_default();
+    // `sandbox_writable` libera escrita só ao worker; para o revisor conta apenas na leitura.
+    let extra_writable = if input.kind == SandboxKind::Worker {
+        input
+            .extra_writable
+            .iter()
+            .map(|path| expand_home_path(path, input.home))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let deny_read = resolve_deny_read(
+        input.kind,
+        input.home,
+        input.adapter,
+        input.extra_writable,
+        input.deny_read,
+        input.allow_read,
+    );
     SandboxSpec {
         kind: input.kind,
         workdir: input.workdir.to_path_buf(),
         git: input.git,
         home: input.home.to_path_buf(),
         tmp_dirs: input.tmpdir.map(Path::to_path_buf).into_iter().collect(),
-        state_dirs: input.adapter.sandbox_state_dirs(input.home),
-        extra_writable: input
-            .extra_writable
-            .iter()
-            .map(|path| resolve(path))
-            .collect(),
-        deny_read: input.deny_read.iter().map(|path| resolve(path)).collect(),
+        state_dirs,
+        extra_writable,
+        deny_read,
+        deny_network: input.kind == SandboxKind::Checks && input.deny_network,
         data_dir: input.data_dir.to_path_buf(),
     }
-}
-
-pub(crate) fn expand_home_path(path: &str, home: &Path) -> PathBuf {
-    if path == "~" {
-        return home.to_path_buf();
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return home.join(rest);
-    }
-    PathBuf::from(path)
 }
 
 pub(crate) fn effective_home(env: &BTreeMap<String, String>, fallback: &Path) -> PathBuf {
@@ -517,5 +528,37 @@ mod tests {
                 .iter()
                 .any(|arg| { arg.starts_with("sandbox_workspace_write.writable_roots=") })
         );
+    }
+
+    #[test]
+    fn sandbox_writable_grants_writes_only_to_the_worker() {
+        let home = Path::new("/tmp/example-home");
+        let writable = vec!["~/.grok".to_string()];
+        for (kind, expected) in [
+            (SandboxKind::Worker, vec![home.join(".grok")]),
+            (SandboxKind::Reviewer, Vec::new()),
+            (SandboxKind::Checks, Vec::new()),
+        ] {
+            let spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
+                kind,
+                workdir: Path::new("/tmp/example-work"),
+                git: None,
+                home,
+                tmpdir: None,
+                adapter: None,
+                extra_writable: &writable,
+                deny_read: &[],
+                allow_read: &[],
+                deny_network: true,
+                data_dir: Path::new("/tmp/example-data"),
+            });
+            assert_eq!(spec.extra_writable, expected, "{kind:?}");
+            assert_eq!(spec.deny_network, kind == SandboxKind::Checks, "{kind:?}");
+            assert_eq!(
+                spec.deny_read.contains(&home.join(".grok/auth.json")),
+                kind == SandboxKind::Checks,
+                "{kind:?}"
+            );
+        }
     }
 }

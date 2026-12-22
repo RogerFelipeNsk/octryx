@@ -149,7 +149,7 @@ pub(crate) fn handle_try_fetch_correlated(
     max: usize,
     now: DateTime<Utc>,
     broadcast_tx: &broadcast::Sender<SequencedEvent>,
-) -> Result<(FetchOutcome, bool), BusError> {
+) -> Result<(FetchOutcome, bool, Option<DateTime<Utc>>), BusError> {
     let tx = conn.transaction()?;
     let cfg = load_consumer(&tx, consumer)?;
 
@@ -160,12 +160,14 @@ pub(crate) fn handle_try_fetch_correlated(
                 next_deadline: None,
             },
             false,
+            None,
         ));
     }
 
     let now_str = format_utc(now);
     let ack_delta = ChronoDuration::milliseconds(cfg.ack_wait_ms);
-    let next_deadline_str = format_utc(now + ack_delta);
+    let next_deadline_dt = now + ack_delta;
+    let next_deadline_str = format_utc(next_deadline_dt);
 
     let mut advisories = Vec::new();
     let mut deliveries = Vec::with_capacity(max);
@@ -375,6 +377,11 @@ pub(crate) fn handle_try_fetch_correlated(
     tx.commit()?;
 
     let emitted_advisory = !advisories.is_empty();
+    let written_deadline = if deliveries.is_empty() {
+        None
+    } else {
+        Some(next_deadline_dt)
+    };
     for sev in advisories {
         let _ = broadcast_tx.send(sev);
     }
@@ -385,6 +392,7 @@ pub(crate) fn handle_try_fetch_correlated(
             next_deadline,
         },
         emitted_advisory,
+        written_deadline,
     ))
 }
 
@@ -655,6 +663,34 @@ pub(crate) fn handle_dismiss_inbox_event(
     Ok(())
 }
 
+/// Remove os consumers informados e suas linhas em `pending` e `inbox_deferred` na mesma transação.
+/// Retorna `(consumers_removidos, houve_mudanca_em_alguma_tabela)`.
+pub(crate) fn handle_remove_consumers(
+    conn: &mut Connection,
+    names: &[String],
+) -> Result<(usize, bool), BusError> {
+    if names.is_empty() {
+        return Ok((0, false));
+    }
+    let tx = conn.transaction()?;
+    let mut removed_consumers = 0usize;
+    let mut changed = false;
+    for name in names {
+        let pending = tx.execute("DELETE FROM pending WHERE consumer = ?1", params![name])?;
+        let deferred = tx.execute(
+            "DELETE FROM inbox_deferred WHERE consumer = ?1",
+            params![name],
+        )?;
+        let consumers = tx.execute("DELETE FROM consumers WHERE name = ?1", params![name])?;
+        removed_consumers += consumers;
+        if pending > 0 || deferred > 0 || consumers > 0 {
+            changed = true;
+        }
+    }
+    tx.commit()?;
+    Ok((removed_consumers, changed))
+}
+
 pub(crate) fn handle_ack(conn: &mut Connection, consumer: &str, seq: u64) -> Result<(), BusError> {
     let tx = conn.transaction()?;
     let _ = load_consumer(&tx, consumer)?;
@@ -680,13 +716,14 @@ pub(crate) fn handle_nak(
     seq: u64,
     delay: Duration,
     now: DateTime<Utc>,
-) -> Result<(), BusError> {
+) -> Result<DateTime<Utc>, BusError> {
     let tx = conn.transaction()?;
     let _ = load_consumer(&tx, consumer)?;
     let seq_i64 = i64::try_from(seq)
         .map_err(|_| BusError::InvalidArgument(format!("seq fora do limite: {seq}")))?;
     let delta = duration_to_chrono(delay)?;
-    let new_deadline = format_utc(now + delta);
+    let new_deadline_dt = now + delta;
+    let new_deadline = format_utc(new_deadline_dt);
 
     let updated = tx.execute(
         "UPDATE pending SET deadline = ?1 WHERE consumer = ?2 AND seq = ?3",
@@ -699,16 +736,29 @@ pub(crate) fn handle_nak(
         });
     }
     tx.commit()?;
-    Ok(())
+    Ok(new_deadline_dt)
 }
 
 pub(crate) fn handle_next_pending_deadline(
     conn: &Connection,
+    last_processed: Option<DateTime<Utc>>,
 ) -> Result<Option<DateTime<Utc>>, BusError> {
-    let dl: Option<String> = conn
-        .query_row("SELECT MIN(deadline) FROM pending", [], |r| r.get(0))
-        .optional()?
-        .flatten();
+    let dl: Option<String> = match last_processed {
+        Some(mark) => {
+            let mark_str = format_utc(mark);
+            conn.query_row(
+                "SELECT MIN(deadline) FROM pending WHERE deadline > ?1",
+                params![mark_str],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+        }
+        None => conn
+            .query_row("SELECT MIN(deadline) FROM pending", [], |r| r.get(0))
+            .optional()?
+            .flatten(),
+    };
     match dl {
         Some(s) => Ok(Some(parse_utc(&s)?)),
         None => Ok(None),
@@ -718,29 +768,32 @@ pub(crate) fn handle_next_pending_deadline(
 pub(crate) fn handle_process_expired(
     conn: &mut Connection,
     now: DateTime<Utc>,
+    last_processed: Option<DateTime<Utc>>,
     broadcast_tx: &broadcast::Sender<SequencedEvent>,
-) -> Result<ExpiredReport, BusError> {
+) -> Result<(ExpiredReport, bool), BusError> {
     let tx = conn.transaction()?;
     let now_str = format_utc(now);
+    let mark_str = last_processed.map(format_utc);
 
-    let expired: Vec<(String, i64, i64, i64)> = {
+    let expired: Vec<(String, i64, i64, i64, String)> = {
         let mut stmt = tx.prepare(
-            "SELECT p.consumer, p.seq, p.deliveries, c.max_deliver
+            "SELECT p.consumer, p.seq, p.deliveries, c.max_deliver, p.deadline
              FROM pending p
              JOIN consumers c ON c.name = p.consumer
              WHERE p.deadline <= ?1
              ORDER BY p.seq ASC",
         )?;
         let rows = stmt.query_map(params![now_str], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
     let mut report = ExpiredReport::default();
     let mut advisories = Vec::new();
+    let mut has_new_redeliverable = false;
 
-    for (consumer_name, seq_i64, deliveries_i64, max_deliver_i64) in expired {
+    for (consumer_name, seq_i64, deliveries_i64, max_deliver_i64, deadline_str) in expired {
         if deliveries_i64 >= max_deliver_i64 {
             let seq = u64::try_from(seq_i64)
                 .map_err(|_| BusError::InvalidEvent(format!("seq negativo no banco: {seq_i64}")))?;
@@ -760,14 +813,21 @@ pub(crate) fn handle_process_expired(
             report.max_deliver_exceeded += 1;
         } else {
             report.redeliverable += 1;
+            if mark_str
+                .as_ref()
+                .is_none_or(|mark| deadline_str.as_str() > mark.as_str())
+            {
+                has_new_redeliverable = true;
+            }
         }
     }
 
     tx.commit()?;
 
+    let should_signal = !advisories.is_empty() || has_new_redeliverable;
     for sev in advisories {
         let _ = broadcast_tx.send(sev);
     }
 
-    Ok(report)
+    Ok((report, should_signal))
 }

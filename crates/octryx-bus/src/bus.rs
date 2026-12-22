@@ -117,10 +117,13 @@ pub trait EventBus: Send + Sync {
     fn nak(&self, consumer: &str, seq: u64, delay: Duration)
     -> BoxFuture<'_, Result<(), BusError>>;
 
-    /// Retorna o menor prazo pendente entre todos os consumers (para agendamento sem polling).
+    /// Retorna o menor prazo pendente posterior à marca do último instante processado
+    /// (sem marca, como ao abrir o banco, o menor de todos) para agendamento sem polling.
     fn next_pending_deadline(&self) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, BusError>>;
 
-    /// Processa entregas com prazo vencido no instante atual do `Clock` (gera advisories de `max_deliver` e acorda consumers).
+    /// Processa entregas com prazo vencido no instante atual do `Clock` (gera advisories de `max_deliver`),
+    /// sinaliza os canais apenas se houve advisory novo ou entrega com prazo posterior à marca,
+    /// e avança a marca até `now`.
     fn process_expired(&self) -> BoxFuture<'_, Result<ExpiredReport, BusError>>;
 
     /// Atualiza ou reconstrói a projeção `task_state` a partir do log de eventos.
@@ -139,7 +142,8 @@ pub trait EventBus: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<SessionInfo>, BusError>>;
 
     /// Retorna um receptor `watch` notificado sempre que o conjunto de entregas pendentes muda
-    /// (`fetch`, `ack`, `nak` ou `process_expired`).
+    /// (`fetch`, `ack`, `nak`, `dismiss_inbox_event`, `remove_consumers` ou `process_expired`
+    /// quando há advisory novo ou entrega com prazo posterior à marca).
     fn subscribe_pending_changes(&self) -> watch::Receiver<u64>;
 
     /// Busca um evento persistido pelo seu `EventId` único.
@@ -213,6 +217,19 @@ pub trait EventBus: Send + Sync {
         Box::pin(async {
             Err(BusError::InvalidArgument(
                 "dismiss_inbox_event não suportado".to_string(),
+            ))
+        })
+    }
+
+    /// Remove os consumers informados e suas entradas em `pending` e `inbox_deferred` numa
+    /// transação, sinalizando a mudança de pendências quando alguma linha é removida.
+    /// Nomes inexistentes não são erro e o log `events` permanece intacto.
+    /// Retorna quantos registros foram removidos da tabela `consumers`.
+    fn remove_consumers(&self, names: &[String]) -> BoxFuture<'_, Result<usize, BusError>> {
+        let _ = names;
+        Box::pin(async {
+            Err(BusError::InvalidArgument(
+                "remove_consumers não suportado".to_string(),
             ))
         })
     }

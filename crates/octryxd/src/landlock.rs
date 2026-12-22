@@ -20,6 +20,23 @@ pub fn landlock_abi() -> Option<u32> {
     None
 }
 
+#[cfg(target_os = "linux")]
+pub fn landlock_supports_tcp() -> bool {
+    // Exige os direitos TCP da Landlock ABI 4 (kernel 6.7+) sem alterar o contrato
+    // mínimo de ABI 2 reportado por `landlock_abi()` e pelo `--probe`.
+    use landlock::{AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr};
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)
+        .and_then(|ruleset| ruleset.create())
+        .is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn landlock_supports_tcp() -> bool {
+    false
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     #[test]

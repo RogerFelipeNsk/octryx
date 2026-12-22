@@ -956,9 +956,11 @@ impl SessionService {
                     git,
                     home: &home,
                     tmpdir: home_env.get("TMPDIR").map(Path::new),
-                    adapter: &*adapter,
+                    adapter: Some(&*adapter),
                     extra_writable: &profile.sandbox_writable,
                     deny_read: &config.policy.sandbox_deny_read,
+                    allow_read: &config.policy.sandbox_allow_read,
+                    deny_network: false,
                     data_dir: &self.inner.data_dir,
                 });
                 let profile_path = match if selected.info.kind == SessionSandboxKind::LinuxLandlock

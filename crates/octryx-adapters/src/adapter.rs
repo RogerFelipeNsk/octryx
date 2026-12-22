@@ -84,6 +84,13 @@ pub trait Adapter {
         Vec::new()
     }
 
+    /// Caminhos de credenciais do próprio harness, relativos ao `HOME` (EXEC-017, T8).
+    /// Quando este adapter está em uso (worker ou revisor), ficam fora da negação de leitura;
+    /// para outros adapters e para checks, são negados.
+    fn credential_paths(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Ajusta o plano quando o Octryx põe a sessão no sandbox de SO (EXEC-013). O seatbelt do
     /// macOS não aninha (`sandbox_apply` dá EPERM dentro de outro perfil): um harness que aplica o
     /// próprio sandbox tem de desligá-lo, e o perfil de fora passa a garantir os limites.
