@@ -59,7 +59,11 @@ fn write_fake_agent(dir: &Path) -> PathBuf {
         &script,
         r#"#!/usr/bin/env python3
 import os, time
-with open(os.environ["TOK_OUT"], "w") as f:
+# O worker herda TOK_OUT do lead e a retomada reabre os dois: cada um no seu arquivo.
+out = os.environ["TOK_OUT"]
+if "/worktrees/" in os.getcwd():
+    out += ".worker"
+with open(out, "w") as f:
     f.write(os.environ["OCTRYX_SESSION_TOKEN"])
 while True:
     time.sleep(0.1)
@@ -208,7 +212,7 @@ async fn playbook_lifecycle_policy_apply_resume_and_worker_refused() {
             )
             .await;
         assert!(ws.get("error").is_none(), "{ws:?}");
-        let worker_tok = wait_for_token(&tok_out).await;
+        let worker_tok = wait_for_token(&out_tmp.path().join("tok.worker")).await;
 
         // Worker é recusado em get_playbook.
         let denied = rpc
@@ -340,15 +344,14 @@ async fn playbook_lifecycle_policy_apply_resume_and_worker_refused() {
             .await;
         assert!(resumed.get("error").is_none(), "{resumed:?}");
         let new_lead_tok = wait_for_token(&tok_out).await;
-        let pb_resumed: PlaybookResult = serde_json::from_value(
-            rpc.call(
+        let resp = rpc
+            .call(
                 METHOD_AGENT_PLAYBOOK,
                 serde_json::json!({ "token": new_lead_tok }),
             )
-            .await["result"]
-                .clone(),
-        )
-        .unwrap();
+            .await;
+        let pb_resumed: PlaybookResult = serde_json::from_value(resp["result"].clone())
+            .unwrap_or_else(|err| panic!("{err}: {resp}"));
         assert_eq!(pb_resumed.content, "# Playbook v2\nsegredo-v2\n");
         assert!(
             pb_resumed
