@@ -543,12 +543,14 @@ pub(crate) struct SessionServiceInner {
     pub(crate) reviewer_retry_override: RwLock<Option<(Duration, Duration)>>,
     pub(crate) checks_retry_override: RwLock<Option<Duration>>,
     reviewer_wait_intervals: Mutex<HashMap<TaskId, Vec<PauseInterval>>>,
+    reviewer_wait_caps: Mutex<WaitCaps>,
     pub(crate) approval_timeout_override: RwLock<Option<Duration>>,
     pub(crate) sandbox_exec_override: RwLock<Option<PathBuf>>,
     pub(crate) approvals: ApprovalQueue,
 }
 
 type PauseInterval = (DateTime<Utc>, Option<DateTime<Utc>>);
+type WaitCaps = HashMap<(TaskId, DateTime<Utc>), DateTime<Utc>>;
 
 fn merge_pause_intervals(mut intervals: Vec<PauseInterval>) -> Vec<PauseInterval> {
     intervals.sort_by_key(|interval| interval.0);
@@ -572,10 +574,15 @@ pub(crate) struct ReviewerWaitGuard {
     inner: Arc<SessionServiceInner>,
     task_id: TaskId,
     start: DateTime<Utc>,
+    max_end: Option<DateTime<Utc>>,
 }
 
 impl Drop for ReviewerWaitGuard {
     fn drop(&mut self) {
+        let end = match self.max_end {
+            Some(cap) => self.inner.clock.now().min(cap),
+            None => self.inner.clock.now(),
+        };
         let mut intervals = self
             .inner
             .reviewer_wait_intervals
@@ -587,7 +594,7 @@ impl Drop for ReviewerWaitGuard {
                 .rev()
                 .find(|entry| entry.0 == self.start && entry.1.is_none())
         {
-            entry.1 = Some(self.inner.clock.now());
+            entry.1 = Some(end);
         }
     }
 }
@@ -665,6 +672,7 @@ impl SessionService {
                 reviewer_retry_override: RwLock::new(None),
                 checks_retry_override: RwLock::new(None),
                 reviewer_wait_intervals: Mutex::new(HashMap::new()),
+                reviewer_wait_caps: Mutex::new(HashMap::new()),
                 approval_timeout_override: RwLock::new(None),
                 sandbox_exec_override: RwLock::new(None),
                 approvals: ApprovalQueue::default(),
@@ -685,6 +693,30 @@ impl SessionService {
             inner: Arc::clone(&self.inner),
             task_id: task_id.clone(),
             start,
+            max_end: None,
+        }
+    }
+
+    pub(crate) fn approval_wait(&self, task_id: &TaskId) -> ReviewerWaitGuard {
+        let start = self.inner.clock.now();
+        let cap = start + crate::approvals::APPROVAL_WAIT_MAX_DURATION;
+        self.inner
+            .reviewer_wait_intervals
+            .lock()
+            .expect("reviewer_wait_intervals mutex poisoned")
+            .entry(task_id.clone())
+            .or_default()
+            .push((start, None));
+        self.inner
+            .reviewer_wait_caps
+            .lock()
+            .expect("reviewer_wait_caps mutex poisoned")
+            .insert((task_id.clone(), start), cap);
+        ReviewerWaitGuard {
+            inner: Arc::clone(&self.inner),
+            task_id: task_id.clone(),
+            start,
+            max_end: Some(cap),
         }
     }
 
@@ -694,6 +726,11 @@ impl SessionService {
             .lock()
             .expect("reviewer_wait_intervals mutex poisoned")
             .remove(task_id);
+        self.inner
+            .reviewer_wait_caps
+            .lock()
+            .expect("reviewer_wait_caps mutex poisoned")
+            .retain(|(tid, _), _| tid != task_id);
     }
 
     pub(crate) fn guardrail_pause_intervals(
@@ -702,6 +739,12 @@ impl SessionService {
         task_id: &TaskId,
     ) -> Vec<PauseInterval> {
         let mut intervals = self.run_pause_intervals(run_id);
+        let caps = self
+            .inner
+            .reviewer_wait_caps
+            .lock()
+            .expect("reviewer_wait_caps mutex poisoned")
+            .clone();
         if let Some(wait) = self
             .inner
             .reviewer_wait_intervals
@@ -709,7 +752,16 @@ impl SessionService {
             .expect("reviewer_wait_intervals mutex poisoned")
             .get(task_id)
         {
-            intervals.extend_from_slice(wait);
+            for &(start, end_opt) in wait {
+                let cap = caps.get(&(task_id.clone(), start)).copied();
+                let effective_end = match (end_opt, cap) {
+                    (Some(end), Some(c)) => Some(end.min(c)),
+                    (Some(end), None) => Some(end),
+                    (None, Some(c)) => Some(c),
+                    (None, None) => None,
+                };
+                intervals.push((start, effective_end));
+            }
         }
         merge_pause_intervals(intervals)
     }
@@ -2598,12 +2650,27 @@ impl SessionService {
             .await?;
             let tool = decision_payload.tool.clone();
             let final_decision = if decision_payload.decision.action == HookAction::Ask {
+                let (raw_command, hook_workdir) =
+                    crate::policy::extract_raw_command_and_workdir(&raw_payload);
+                let workdir =
+                    hook_workdir.unwrap_or_else(|| entry.spec.workdir.display().to_string());
+                let (command, command_truncated) = crate::policy::sanitize_command_for_approval(
+                    &raw_command,
+                    Some(&params.token),
+                    crate::policy::MAX_APPROVAL_COMMAND_BYTES,
+                );
                 self.request_hook_approval(
                     &entry,
-                    task_id,
-                    decision_payload.tool,
-                    decision_payload.summary,
-                    decision_payload.decision.rule,
+                    crate::approvals::HookAskContext {
+                        task_id,
+                        tool: decision_payload.tool,
+                        summary: decision_payload.summary,
+                        fingerprint: crate::policy::approval_fingerprint(&raw_payload),
+                        command,
+                        command_truncated,
+                        workdir,
+                        rule: decision_payload.decision.rule,
+                    },
                 )
                 .await?
             } else {
@@ -5238,6 +5305,7 @@ async fn run_session_supervisor(
                     if !svc.is_run_pausing_or_paused(entry.run_id.as_ref())
                         && entry.auto_submit_in_progress.load(Ordering::Acquire) == 0
                         && entry.pending_lead_questions.lock().expect("questions mutex poisoned").is_empty()
+                        && !svc.inner.approvals.has_open(&entry.id)
                         && bus.get_task_state(&task_id).await.ok().flatten().is_some_and(|state| state.status == TaskStatus::InProgress)
                         && matches!(auto_submit_commit(&svc, &task_id, &entry.spec.workdir).await, Ok(None))
                     {

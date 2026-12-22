@@ -465,12 +465,23 @@ async fn encerra_apos_prazo_mantem_worktree_e_branch_e_avisa_lead() {
     );
 
     let exited_filter = SubjectFilter::parse(&format!("agents.{}.exited", h.worker_id)).unwrap();
-    let exited_events = h
-        .daemon
-        .bus()
-        .list(&exited_filter, Some(1), 10)
-        .await
-        .unwrap();
+    // O estado da sessão muda antes de o evento chegar ao log: espera por ele.
+    let exited_events = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let events = h
+                .daemon
+                .bus()
+                .list(&exited_filter, Some(1), 10)
+                .await
+                .unwrap();
+            if !events.is_empty() {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("evento exited não publicado");
     assert_eq!(exited_events.len(), 1);
     assert_eq!(exited_events[0].event.payload["reason"], "task_approved");
 

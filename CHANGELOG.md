@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `octryx clean` lists managed worktrees with size, repository, branch, session and the reason each one is kept. `octryx clean --apply` asks for confirmation and removes only those that are finished, merged into the main branch and free of local changes. It never uses `--force`, never deletes branches and is refused from inside an agent session.
+- `octryx doctor` now warns about a daemon older than the installed binary, high daemon CPU, worktrees over 10 GiB and runs paused for more than 7 days.
 - `/start` gives the lead a way of working: it classifies the request (feature, fix, refactor, investigation or resume) and follows the steps for that kind. Without arguments it shows what is open and asks what to do. The lead does nothing when a session opens until you ask.
 - An optional `octryx-playbook.md` next to `octryx.toml` tells the lead which profile, checks and rules your project uses. It guides the lead but grants no permission, and it is fixed when a run starts, like the policy. `octryx init` creates a commented template and never overwrites an existing one.
 - `octryx policy show` and `octryx policy apply [--run <id>] [--yes]` compare the project's `octryx.toml` with the policy a run is using and apply the difference to sessions opened from then on. `apply` is refused from inside an agent session.
@@ -17,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP tool `update_task_base` lets the lead move a task's base after the worker merges or rebases onto newer commits, so those changes no longer count as part of the delivery. A commit that exists only in the worker's own branch is refused.
 - A worker that is idle for 15 minutes after its task is approved is closed, and the lead is told. The branch and worktree stay. It is not closed while you are attached to its terminal, after recent typing, or with a message from the lead still to be delivered. Change the time with `[run] close_approved_after_minutes`; `0` turns it off.
 - When Claude Code stops because of an API error, such as a usage limit, the session shows as `idle` with a warning instead of `busy`, and you and the lead are told.
+- Approval requests show the whole command, with secrets masked and control or invisible characters made visible, the folder and the rule that asked. A command over 16 KiB is cut and can only be denied.
+- An approval request no longer disappears when the hook stops waiting. The command is denied, the request stays open, and the agent gets your decision and note later. A late approval lets that exact action run once in the next 30 minutes, in the same session and folder. `deny` rules still win.
+- The round and task clocks stop while a worker waits for your approval, for up to 24 hours. Repeating the same command does not open another request. Open requests are cancelled when the session or run ends or the daemon restarts.
 
 ### Changed
 
@@ -28,8 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When Octryx itself cannot run the checks, it tries again once and then escalates the task as `checks_unavailable`. It no longer counts as a failed check: no round is used and the worker stays open. `octryx task resume` repeats the checks if the worker is still open and the worktree has not changed.
 - `create_task` refuses a `base_ref` that does not exist in the repository, instead of failing later when the worker starts.
 
+### Fixed
+
+- Claude Code workers no longer stop at the "Trust this folder?" question of Claude 2.1.356.
+
 ### Security
 
+- agy sessions in the sandbox start with `--no-server`, so commands never run in agy's shared server, outside the sandbox.
 - The tool-use hook now denies the command when it cannot get a decision: daemon stopped or slow, invalid JSON, or missing session token. Before, the command went ahead. This applies to leads too: with the daemon stopped, tools covered by the hook are blocked in Octryx sessions.
 - The `octryx.toml` inside a worker's worktree is no longer read. A worker could use it to change its own policy and sandbox, or the commands Octryx runs.
 
@@ -50,8 +60,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Claude Code workers no longer stop at the "Trust this folder?" question of Claude 2.1.356.
-- agy sessions in the sandbox start with `--no-server`, so commands never run in agy's shared server, outside the sandbox.
 - A reviewer that hits a usage limit or is temporarily unavailable no longer counts as an invalid verdict and no longer ends the worker. Octryx retries every 5 minutes for up to 6 hours, and that time does not count toward the task limits. After that the task is escalated as `reviewer_unavailable`.
 - A worker that goes idle before committing no longer has its starting commit delivered as its own work. This happened when that commit existed only in a remote branch, such as a merge made on GitHub, and it used up a review round.
 - When the reviewer process fails, the escalation reason includes its exit code and the message it printed.

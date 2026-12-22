@@ -292,7 +292,11 @@ octryx approve appr-1 --note "one-off checkout"
 octryx deny appr-1 --note "stay on the task branch"
 ```
 
-or with `Ctrl-] a` in the launcher (`y` / `n`). With no decision before `approval_timeout_seconds` (default 120), the hook denies. Pause, end of run or end of session also deny outstanding asks.
+or with `Ctrl-] a` in the launcher (`y` / `n`). Each request stores and displays (`approval.list`, `octryx approvals`, and `--json`) the full command with known secrets masked and control characters shown visibly (`\n`, `\x1b`) up to 16 KiB, along with the working directory, matching rule, session, task, and timestamps. Commands above 16 KiB are truncated with a warning and can only be denied; system notifications stay short.
+
+With no decision before `approval_timeout_seconds` (default 120), the hook denies and tells the agent to wait for the runtime message without working around the denial, while the request stays open marked as waiting for a decision. Repeating the exact same command while a request is open denies with the same request ID without duplicating the request or notification. While a worker has an open approval request, its round and total task clocks pause for up to 24 hours.
+
+Deciding an expired request sends a structured runtime message to the agent (`decisão`, `pedido`, `escopo`, `instrução do humano`, `próximo passo`). A late approval creates a single-use grant valid for 30 minutes scoped to the exact session, tool, command bytes (by hash), and working directory; `deny` rules always take precedence. On approval, the human's note is delivered in the hook response when the harness supports it (`antigravity`), and otherwise by runtime message. Open requests are cancelled when the session or run ends, and on daemon restart open requests are marked cancelled with no grants surviving.
 
 The hook waits `approval_timeout_seconds + 10` and the harness allows it 10 seconds more, so the wait does not expire first. If the hook cannot get a decision (daemon stopped or slow, invalid input, no session token), the command is denied.
 
@@ -323,7 +327,37 @@ octryx runs [--all]
 
 ## Diagnosing the environment
 
-Run `octryx doctor` before a run to check harness versions and duplicate binaries in `PATH`, global Claude Code and Codex hooks, the local `[notify]` command, the daemon socket and data directory, and pending folder-trust entries. It works with the daemon running or stopped. The table hides successful hook and duplicate checks by default; use `--verbose` to show them. `--json` always returns every check with `check`, `status` (`ok`, `aviso`, `erro`) and `detail`. Exit code `0` means no errors; `1` means at least one error. Warnings do not change the exit code.
+Run `octryx doctor` before a run to check harness versions and duplicate binaries in `PATH`, global Claude Code and Codex hooks, the local `[notify]` command, the daemon socket and data directory, pending folder-trust entries, and operational issues:
+
+- **Stale daemon binary (`daemon.binary`)**: warns when the running `octryxd` has a different version or executable identity than the installed binary, or when an older daemon does not report it, and suggests `octryx stop --all` followed by reopening.
+- **High daemon CPU (`daemon.cpu`)**: samples only the daemon process over a short window (about 500 ms, under 1 s) and warns above 50%.
+- **Managed worktrees disk usage (`worktrees.size`)**: reports the total allocated block size and the 3 largest directories in `<data_dir>/worktrees` without following symlinks; warns above 10 GiB (suggesting `octryx clean`). Stops after 5 s and reports a partial result when the limit is hit.
+- **Stale paused runs (`runs.paused`)**: warns about runs paused for more than 7 days with their IDs and the commands to resume (`octryx <profile> --resume <run_id>`) or end (`octryx end <run_id>`).
+
+`octryx doctor` is strictly read-only and never starts the daemon. It works with the daemon running or stopped; when the daemon is stopped, daemon-dependent checks report as unverified without returning an error. The table hides successful hook and duplicate checks by default; use `--verbose` to show them. `--json` always returns every check with `check`, `status` (`ok`, `aviso`, `erro`) and `detail`. Exit code `0` means no errors; `1` means at least one error. Warnings do not change the exit code.
+
+## Cleaning old worktrees
+
+Run `octryx clean` to inspect every entry under `<data_dir>/worktrees` with its size, repository, branch, session, run state and whether it can be removed safely (or why it is kept). Without `--apply`, nothing is changed. Add `--json` for structured output.
+
+```bash
+octryx clean [--json]
+octryx clean --apply [--yes] [--json]
+```
+
+`octryx clean --apply` shows the list, asks for confirmation in the terminal (`--yes` skips the prompt), and removes only eligible worktrees. There is no `--force` option, and `clean.apply` is refused by the server from inside any agent session (same `HumanAction` guard as `octryx policy apply`).
+
+A worktree is eligible only when all of the following hold (any verification error keeps it):
+
+- it belongs to the repository of a project where a lead has run, and it is not a new worktree (under 1 hour) without a registered session;
+- its session has exited and its run is ended (not active, pausing, paused, resuming or ending);
+- its task is terminal or does not exist;
+- `git status --porcelain` is empty (including untracked files);
+- there are no ignored files outside known build directories (`target`, `node_modules`, `dist`, `build`, `.gradle`, `.next`, `.venv`, `__pycache__`) and `.octryx`;
+- there is no stash created on its branch;
+- its `HEAD` is an ancestor of the repository's main branch (local or `origin/<main>`, without running `git fetch`). Squash merges cannot be detected safely, so those worktrees are kept with that reason.
+
+Everything is revalidated immediately before each removal. Worktrees are removed with `git worktree remove` without `--force`; if only known ignored directories get in the way, those directories are deleted first without following symlinks and only inside the worktree. Symlinks at the worktree root and folders not registered as git worktrees are only listed. Branches are never deleted. Each removal publishes `runs.<run>.worktree_removed` (or `worktrees.<name>.worktree_removed` when there is no run) and prints the freed disk space at the end.
 
 ## Security model
 

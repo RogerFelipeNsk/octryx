@@ -9,11 +9,12 @@ use octryx_core::SessionId;
 use octryx_core::api::{
     METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS,
     METHOD_AGENT_TASK_CREATE, METHOD_AGENT_TASK_UPDATE_BASE, METHOD_AGENT_WHOAMI,
-    METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_EVENTS_WAIT, METHOD_HOOK_REPORT,
-    METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND, METHOD_RUN_END,
-    METHOD_RUN_GET, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME, METHOD_SESSION_ATTACH,
-    METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_LIST, METHOD_SESSION_SPAWN,
-    METHOD_SYSTEM_STOP_ALL, METHOD_TASK_RESUME, METHOD_TASK_SIGNAL, MethodClass,
+    METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_CLEAN_APPLY, METHOD_CLEAN_LIST,
+    METHOD_EVENTS_WAIT, METHOD_HOOK_REPORT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY,
+    METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_GET, METHOD_RUN_LIST, METHOD_RUN_PAUSE,
+    METHOD_RUN_RESUME, METHOD_SESSION_ATTACH, METHOD_SESSION_GET, METHOD_SESSION_KILL,
+    METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_RESUME,
+    METHOD_TASK_SIGNAL, MethodClass,
 };
 use serde_json::Value;
 use tokio::net::UnixStream;
@@ -193,6 +194,7 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_RUN_LIST
         | METHOD_RUN_GET
         | METHOD_APPROVAL_LIST
+        | METHOD_CLEAN_LIST
         | "policy.show" => Some(MethodClass::HumanRead),
 
         "task.create"
@@ -207,6 +209,7 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_RUN_RESUME
         | METHOD_SYSTEM_STOP_ALL
         | METHOD_APPROVAL_DECIDE
+        | METHOD_CLEAN_APPLY
         | "policy.apply" => Some(MethodClass::HumanAction),
 
         _ => None,
@@ -254,5 +257,14 @@ mod policy_tests {
         assert!(check_caller_access(Some(&sessao), "policy.apply", &params).is_err());
         assert!(check_caller_access(None, "policy.apply", &params).is_ok());
         assert!(check_caller_access(Some(&sessao), "policy.show", &params).is_ok());
+    }
+
+    #[test]
+    fn clean_apply_exige_humano() {
+        let sessao = SessionId::new("sessao-teste").unwrap();
+        let params = serde_json::json!({});
+        assert!(check_caller_access(Some(&sessao), METHOD_CLEAN_APPLY, &params).is_err());
+        assert!(check_caller_access(None, METHOD_CLEAN_APPLY, &params).is_ok());
+        assert!(check_caller_access(Some(&sessao), METHOD_CLEAN_LIST, &params).is_ok());
     }
 }

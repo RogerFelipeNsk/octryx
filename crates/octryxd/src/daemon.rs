@@ -240,6 +240,16 @@ async fn start_daemon_inner(
             "sessões ativas anteriores marcadas como daemon_restart"
         );
     }
+    let reconciled_approvals = sessions
+        .reconcile_crashed_approvals()
+        .await
+        .context("falha ao reconciliar aprovações abertas após reinício")?;
+    if reconciled_approvals > 0 {
+        tracing::info!(
+            reconciled_approvals,
+            "pedidos de aprovação abertos anteriores marcados como cancelados"
+        );
+    }
     let cleaned_consumers = sessions
         .cleanup_ended_run_consumers()
         .await
@@ -251,11 +261,20 @@ async fn start_daemon_inner(
         );
     }
     let sessions_for_handle = sessions.clone();
+    let exe_path = std::env::current_exe().ok();
+    #[cfg(unix)]
+    let exe_id = exe_path
+        .as_deref()
+        .and_then(octryx_core::api::executable_identity);
+    #[cfg(not(unix))]
+    let exe_id = None;
     let ctx = ControlContext {
         service: CoreService::with_clock(Arc::clone(&bus), Arc::clone(&clock)),
         sessions,
         started_at: Instant::now(),
         data_dir: Arc::new(data_dir),
+        exe_path,
+        exe_id,
     };
 
     let sock_for_cleanup = socket_path.clone();

@@ -658,6 +658,7 @@ async fn pause_mid_round_then_resume_redelivers_inbox_keeps_worktree_and_reaches
 command = []
 
 [policy]
+lead_sandbox = "none"
 worker_sandbox = "none"
 
 [pause]
@@ -993,7 +994,10 @@ async fn resume_uses_resume_args_for_same_profile_and_briefing_for_different_pro
         write_fake_agent_script(&lead_script, "LEAD");
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 3
 
 [agents.native_lead]
@@ -1178,7 +1182,10 @@ async fn resume_reports_divergence_without_overwriting_and_end_manages_checkpoin
         write_fake_agent_script(&worker_script, "WORKER");
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 3
 keep_checkpoints = false
 
@@ -1394,7 +1401,10 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
         let lead_b = repo_b.join("lead_fake.py");
         write_fake_agent_script(&lead_b, "LEAD");
         let toml_b = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 2
 keep_checkpoints = true
 
@@ -1518,7 +1528,10 @@ async fn pause_stops_guardrail_clocks_k6() {
         write_fake_agent_script(&worker_script, "WORKER");
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 1
 
 [guardrails]

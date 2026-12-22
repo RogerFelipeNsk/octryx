@@ -129,6 +129,12 @@ pub trait Adapter {
         HookOutput::default()
     }
 
+    /// Indica se o hook `PreToolUse` deste harness entrega texto ao agente na decisão `allow`
+    /// (por exemplo, a nota do humano ao aprovar). Quando `false`, o daemon envia mensagem do runtime.
+    fn hook_allow_carries_reason(&self) -> bool {
+        false
+    }
+
     /// Entradas de "pasta confiável" que o harness pode gravar na config global ao aceitar o
     /// modal de confiança para esta sessão (D27). O daemon registra quais **não existiam**
     /// antes do spawn e chama [`Adapter::forget_trust`] no fim da sessão só para essas.

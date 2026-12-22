@@ -257,6 +257,10 @@ impl Adapter for AntigravityAdapter {
         agy_hook_output(event, decision)
     }
 
+    fn hook_allow_carries_reason(&self) -> bool {
+        true
+    }
+
     fn trust_entries(&self, spec: &SessionSpec) -> Vec<TrustEntry> {
         crate::trust::entries_for(
             crate::trust::home_join(".gemini/antigravity-cli/settings.json"),

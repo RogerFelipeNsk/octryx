@@ -124,6 +124,31 @@ pub struct SystemPingResult {
     pub data_dir: PathBuf,
     /// PID do processo do daemon.
     pub pid: u32,
+    /// Caminho do executável na subida do daemon (ausente em daemons antigos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<PathBuf>,
+    /// Identidade do executável (`dev:ino:size:mtime.nsec`) na subida (ausente em daemons antigos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_id: Option<String>,
+    /// Tempo acumulado de CPU do processo do daemon, em microssegundos (ausente em daemons antigos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time_us: Option<u64>,
+}
+
+/// Identidade estável do arquivo executável em sistemas Unix (`dev:ino:size:mtime.nsec`).
+#[cfg(unix)]
+#[must_use]
+pub fn executable_identity(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(format!(
+        "{}:{}:{}:{}.{:09}",
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
 }
 
 /// Visão de uma sessão (`session.get`, itens de `session.list` e projeção `sessions`, D25).
@@ -1299,6 +1324,116 @@ mod tests {
 pub const METHOD_APPROVAL_LIST: &str = "approval.list";
 /// Decide um pedido de aprovação (humano).
 pub const METHOD_APPROVAL_DECIDE: &str = "approval.decide";
+/// Lista worktrees gerenciados e informa quais podem ser removidos com segurança (leitura).
+pub const METHOD_CLEAN_LIST: &str = "clean.list";
+/// Remove apenas os worktrees gerenciados liberados, com revalidação imediata (humano).
+pub const METHOD_CLEAN_APPLY: &str = "clean.apply";
+
+/// Parâmetros de `clean.apply`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanApplyParams {
+    /// Lista opcional dos nomes liberados exibidos antes da confirmação.
+    /// Quando informada, só esses nomes são considerados (e ainda revalidados).
+    #[serde(default)]
+    pub candidates: Option<Vec<String>>,
+}
+
+/// Diagnóstico de uma entrada em `<data_dir>/worktrees`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanWorktreeEntry {
+    /// Nome da entrada dentro de `<data_dir>/worktrees`.
+    pub name: String,
+    /// Caminho completo da entrada.
+    pub path: PathBuf,
+    /// Tamanho alocado em disco (bytes), sem seguir links simbólicos.
+    pub size_bytes: u64,
+    /// Raiz do repositório git associado, quando identificada.
+    pub repo: Option<PathBuf>,
+    /// Branch atual do worktree, quando identificada.
+    pub branch: Option<String>,
+    /// Sessão mais recente associada ao worktree, quando houver.
+    pub session_id: Option<SessionId>,
+    /// Se alguma sessão associada ainda está ativa.
+    pub session_active: bool,
+    /// Run mais recente associada ao worktree, quando houver.
+    pub run_id: Option<RunId>,
+    /// Estado da run associada, quando houver.
+    pub run_status: Option<RunStatus>,
+    /// Task mais recente associada ao worktree, quando houver.
+    pub task_id: Option<TaskId>,
+    /// Estado da task associada (ex.: `APPROVED`, `IN_PROGRESS`), quando existir.
+    pub task_status: Option<String>,
+    /// Se a pasta é um worktree registrado do git.
+    pub git_registered: bool,
+    /// Se o worktree cumpre todos os critérios para remoção segura.
+    pub removable: bool,
+    /// Motivos que impedem a remoção (vazio quando `removable == true`).
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// Resultado de `clean.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanListResult {
+    /// Diretório inspecionado (`<data_dir>/worktrees`).
+    pub worktrees_dir: PathBuf,
+    /// Soma do tamanho de todas as entradas listadas.
+    pub total_bytes: u64,
+    /// Soma do tamanho das entradas liberadas para remoção.
+    pub removable_bytes: u64,
+    /// Entradas encontradas, em ordem alfabética por `name`.
+    pub entries: Vec<CleanWorktreeEntry>,
+    /// Avisos gerais da varredura (ex.: raiz de worktrees é symlink).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Registro de um worktree removido por `clean.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanRemovedEntry {
+    /// Nome da pasta removida.
+    pub name: String,
+    /// Caminho removido.
+    pub path: PathBuf,
+    /// Repositório git do qual o worktree foi desregistrado.
+    pub repo: PathBuf,
+    /// Branch mantida intacta.
+    pub branch: Option<String>,
+    /// Sessão associada, quando houver.
+    pub session_id: Option<SessionId>,
+    /// Run associada, quando houver.
+    pub run_id: Option<RunId>,
+    /// Tamanho estimado liberado (bytes).
+    pub size_bytes: u64,
+}
+
+/// Resultado de `clean.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanApplyResult {
+    /// Worktrees efetivamente removidos.
+    pub removed: Vec<CleanRemovedEntry>,
+    /// Worktrees mantidos (incluindo os que mudaram entre a lista e a remoção).
+    pub kept: Vec<CleanWorktreeEntry>,
+    /// Total estimado liberado (bytes).
+    pub freed_bytes: u64,
+    /// Avisos gerais da execução.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Payload do evento `runs.<run>.worktree_removed` (ou `worktrees.<nome>.worktree_removed` sem run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRemovedPayload {
+    pub name: String,
+    pub path: PathBuf,
+    pub repo: PathBuf,
+    pub branch: Option<String>,
+    pub session_id: Option<SessionId>,
+    pub run_id: Option<RunId>,
+    pub task_id: Option<TaskId>,
+    pub size_bytes: u64,
+}
 
 /// Variável de ambiente dos workers em worktree gerenciado: a única ref de branch que o
 /// hook `reference-transaction` deixa o worker atualizar (ex.: `refs/heads/octryx/<sessão>`).
@@ -1331,14 +1466,27 @@ pub struct ApprovalRequest {
     pub task_id: Option<TaskId>,
     /// Ferramenta do harness (ex.: `Bash`).
     pub tool: String,
-    /// Resumo do comando (dado não confiável, truncado).
+    /// Resumo curto do comando (dado não confiável, truncado, usado em notificações).
     pub summary: String,
+    /// Comando inteiro (dado não confiável), com segredos mascarados e caracteres de controle
+    /// visíveis (`\n`, `\x1b`), limitado a 16 KiB.
+    #[serde(default)]
+    pub command: String,
+    /// `true` quando o comando excedeu 16 KiB e foi cortado; só pode ser negado.
+    #[serde(default)]
+    pub command_truncated: bool,
+    /// Pasta de trabalho onde o comando seria executado.
+    #[serde(default)]
+    pub workdir: String,
     /// Regra da política que pediu aprovação.
     pub rule: Option<String>,
     /// Quando foi aberto.
     pub requested_at: DateTime<Utc>,
-    /// Quando expira (vira negação).
+    /// Quando o hook deixa de esperar (o pedido permanece aberto aguardando decisão).
     pub expires_at: DateTime<Utc>,
+    /// `true` após o prazo do hook vencer, indicando que o agente aguarda decisão humana.
+    #[serde(default)]
+    pub waiting_decision: bool,
 }
 
 /// Resultado de `approval.list`.

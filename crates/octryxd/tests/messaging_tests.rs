@@ -115,7 +115,7 @@ fn write_test_toml(workdir: &Path, script: &Path, extra_toml: &str) {
     fs::write(
         workdir.join("octryx.toml"),
         format!(
-            "{extra_toml}\n[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOKEN_FILE\"]\n",
+            "{extra_toml}\n[policy]\nlead_sandbox = \"none\"\n\n[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOKEN_FILE\"]\n",
             script.display()
         ),
     )

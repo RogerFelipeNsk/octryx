@@ -9,6 +9,8 @@ use regex::Regex;
 use serde_json::Value;
 
 const MAX_SUMMARY_CHARS: usize = 200;
+/// Limite de bytes do comando sanitizado exibido em pedidos de aprovação.
+pub const MAX_APPROVAL_COMMAND_BYTES: usize = 16 * 1024;
 
 /// Política compilada de uma sessão a partir de `[policy]` no `octryx.toml`.
 #[derive(Debug, Clone)]
@@ -316,6 +318,82 @@ fn first_string(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<S
         .map(ToString::to_string)
 }
 
+/// Texto que identifica a ação aprovada. Em ferramenta de comando, o comando exato e as opções que
+/// mudam onde ele roda; nas demais, a entrada inteira, porque o resumo mostra só o caminho.
+pub(crate) fn approval_fingerprint(payload: &Value) -> String {
+    let (tool, input) = extract_tool_and_input(payload);
+    if !is_command_tool(&tool.to_ascii_lowercase()) {
+        return input.map(ToString::to_string).unwrap_or_default();
+    }
+    let (_, command) = extract_evaluable_and_summary(&tool, input);
+    let flag = |key: &str| input.and_then(|i| i.get(key)).cloned();
+    serde_json::json!([
+        command,
+        flag("dangerouslyDisableSandbox"),
+        flag("BypassSandbox")
+    ])
+    .to_string()
+}
+
+/// Caracteres que não aparecem ou invertem o texto na tela e esconderiam o comando real.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        | '\u{e0000}'..='\u{e007f}')
+}
+
+pub(crate) fn extract_raw_command_and_workdir(payload: &Value) -> (String, Option<String>) {
+    let (tool, input) = extract_tool_and_input(payload);
+    let (_, raw_command) = extract_evaluable_and_summary(&tool, input);
+    let workdir = payload
+        .get("cwd")
+        .or_else(|| payload.get("toolCall").and_then(|tc| tc.get("cwd")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    (raw_command, workdir)
+}
+
+pub(crate) fn sanitize_command_for_approval(
+    raw: &str,
+    session_token: Option<&str>,
+    max_bytes: usize,
+) -> (String, bool) {
+    let mut redacted = raw.to_string();
+    if let Some(tok) = session_token
+        && !tok.is_empty()
+    {
+        redacted = redacted.replace(tok, "<redacted>");
+    }
+    let redacted = redact_known_tokens(&redacted);
+    let mut out = String::with_capacity(redacted.len().min(max_bytes));
+    let mut truncated = false;
+    let mut buf = [0u8; 4];
+    for ch in redacted.chars() {
+        let escaped_owned;
+        let escaped: &str = match ch {
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                escaped_owned = format!("\\x{:02x}", c as u32);
+                &escaped_owned
+            }
+            c if c.is_control() || is_invisible_format(c) => {
+                escaped_owned = format!("\\u{{{:x}}}", c as u32);
+                &escaped_owned
+            }
+            c => c.encode_utf8(&mut buf),
+        };
+        if out.len() + escaped.len() > max_bytes {
+            truncated = true;
+            break;
+        }
+        out.push_str(escaped);
+    }
+    (out, truncated)
+}
+
 pub(crate) fn sanitize_summary(raw: &str, session_token: Option<&str>) -> String {
     let mut text = raw.replace(['\r', '\n'], " ");
     if let Some(tok) = session_token
@@ -598,5 +676,58 @@ mod tests {
         );
         assert_eq!(allowed.decision.action, HookAction::Allow);
         assert_eq!(allowed.decision.reason, "permitido pela política");
+    }
+
+    #[test]
+    fn comando_exibido_revela_caracteres_invisiveis_e_de_direcao() {
+        let (texto, _) = sanitize_command_for_approval("rm \u{202e}a\u{200b}b", None, 1024);
+        assert_eq!(texto, "rm \\u{202e}a\\u{200b}b");
+    }
+
+    #[test]
+    fn identidade_da_aprovacao_cobre_conteudo_e_ignora_descricao() {
+        let escrita = |conteudo: &str| {
+            approval_fingerprint(&serde_json::json!({
+                "tool_name": "Write",
+                "tool_input": {"file_path": "/r/a", "content": conteudo}
+            }))
+        };
+        assert_ne!(escrita("um"), escrita("dois"));
+        assert_eq!(escrita("um"), escrita("um"));
+        let bash = |descricao: &str, sem_sandbox: bool| {
+            approval_fingerprint(&serde_json::json!({
+                "tool_name": "Bash",
+                "tool_input": {"command": "rm -r x", "description": descricao,
+                    "dangerouslyDisableSandbox": sem_sandbox}
+            }))
+        };
+        assert_eq!(bash("a", false), bash("b", false));
+        assert_ne!(bash("a", false), bash("a", true));
+    }
+
+    #[test]
+    fn sanitize_command_masks_secrets_escapes_controls_and_truncates_at_limit() {
+        // Montado em partes para a varredura de dados sensíveis não acusar o arquivo.
+        let falso = format!("ghp_{}", "0123456789".repeat(3) + "01");
+        let raw = format!("echo tok-123\n\x1b[31m{falso}\x1b[0m\tok");
+        let (clean, truncated) =
+            sanitize_command_for_approval(&raw, Some("tok-123"), MAX_APPROVAL_COMMAND_BYTES);
+        assert!(!truncated);
+        assert!(!clean.contains("tok-123"));
+        assert!(!clean.contains("ghp_"));
+        assert!(clean.contains("<redacted>"));
+        assert!(clean.contains("\\n"));
+        assert!(clean.contains("\\x1b[31m"));
+        assert!(clean.contains("\\t"));
+
+        let huge = format!(
+            "echo {}\n\x1b",
+            "a".repeat(MAX_APPROVAL_COMMAND_BYTES + 100)
+        );
+        let (cut, truncated) =
+            sanitize_command_for_approval(&huge, None, MAX_APPROVAL_COMMAND_BYTES);
+        assert!(truncated);
+        assert!(cut.len() <= MAX_APPROVAL_COMMAND_BYTES);
+        assert!(cut.starts_with("echo aaaa"));
     }
 }

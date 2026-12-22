@@ -1,6 +1,7 @@
 //! CLI `octryx` para inspecionar e operar o daemon `octryxd`.
 
 mod attach;
+mod clean;
 mod client;
 mod doctor;
 mod launcher;
@@ -81,6 +82,15 @@ enum Commands {
         /// Inclui verificações `ok` de hooks e binários duplicados na tabela.
         #[arg(long)]
         verbose: bool,
+    },
+    /// Lista ou remove worktrees gerenciados antigos com segurança.
+    Clean {
+        /// Remove apenas os worktrees liberados após confirmação.
+        #[arg(long)]
+        apply: bool,
+        /// Dispensa a confirmação no terminal ao usar `--apply`.
+        #[arg(long)]
+        yes: bool,
     },
     /// Consulta ou aplica a política da run.
     Policy {
@@ -443,6 +453,9 @@ async fn main() -> Result<()> {
                     "Política aplicada. Vale para sessões abertas daqui em diante; as abertas seguem com a anterior."
                 );
             }
+        }
+        Commands::Clean { apply, yes } => {
+            crate::clean::run(&mut client, apply, yes, cli.json).await?;
         }
         Commands::Status => {
             let res = client.call("system.ping", Value::Null).await?;
@@ -1272,15 +1285,34 @@ fn format_approval_line(req: &ApprovalRequest) -> String {
         .as_ref()
         .map_or_else(|| "-".to_string(), ToString::to_string);
     let rule = req.rule.as_deref().unwrap_or("-");
-    format!(
-        "{}  sess={}  {}  tool={}  task={task}  regra={rule}  expira={}  {}",
+    let workdir = if req.workdir.is_empty() {
+        "-"
+    } else {
+        req.workdir.as_str()
+    };
+    let status = if req.waiting_decision {
+        "  status=agente esperando decisão"
+    } else {
+        ""
+    };
+    let command = if req.command.is_empty() {
+        req.summary.as_str()
+    } else {
+        req.command.as_str()
+    };
+    let mut out = format!(
+        "{}  sess={}  {}  tool={}  task={task}  regra={rule}  pasta={workdir}  pedido={}  expira={}{status}\n  comando: {command}",
         req.approval_id,
         req.session_id,
         role_name(req.role),
         req.tool,
+        req.requested_at.to_rfc3339(),
         req.expires_at.to_rfc3339(),
-        req.summary
-    )
+    );
+    if req.command_truncated {
+        out.push_str("\n  AVISO: comando cortado acima de 16 KiB; só pode ser negado");
+    }
+    out
 }
 
 fn emit_hook_output(output: &HookOutput) {
@@ -1678,6 +1710,33 @@ mod tests {
             }
             other => panic!("esperado Deny, obtido {other:?}"),
         }
+    }
+
+    #[test]
+    fn format_approval_line_shows_full_command_workdir_waiting_and_truncation() {
+        let req: ApprovalRequest = serde_json::from_value(serde_json::json!({
+            "approval_id": "apr-1",
+            "session_id": "sess-w1",
+            "role": "worker",
+            "task_id": "TASK-1",
+            "tool": "Bash",
+            "summary": "echo short",
+            "command": "echo line1\\n\\x1b[31m<redacted>",
+            "command_truncated": true,
+            "workdir": "/repo/sub",
+            "rule": "ask-echo",
+            "requested_at": "2026-12-22T12:00:00Z",
+            "expires_at": "2026-12-22T12:02:00Z",
+            "waiting_decision": true
+        }))
+        .unwrap();
+        let line = format_approval_line(&req);
+        assert!(line.contains("apr-1"), "{line}");
+        assert!(line.contains("pasta=/repo/sub"), "{line}");
+        assert!(line.contains("regra=ask-echo"), "{line}");
+        assert!(line.contains("status=agente esperando decisão"), "{line}");
+        assert!(line.contains("echo line1\\n\\x1b[31m<redacted>"), "{line}");
+        assert!(line.contains("só pode ser negado"), "{line}");
     }
 
     #[test]

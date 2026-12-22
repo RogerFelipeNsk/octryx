@@ -159,7 +159,7 @@ fn write_claude_toml(workdir: &Path, script: &Path) {
     fs::write(
         workdir.join("octryx.toml"),
         format!(
-            "[agents.claude]\ncommand = \"{}\"\nadapter = \"claude-code\"\nenv_allow = [\"PATH\", \"TOKEN_FILE\", \"INPUT_LOG\"]\n",
+            "[policy]\nlead_sandbox = \"none\"\n\n[agents.claude]\ncommand = \"{}\"\nadapter = \"claude-code\"\nenv_allow = [\"PATH\", \"TOKEN_FILE\", \"INPUT_LOG\"]\n",
             script.display()
         ),
     )
