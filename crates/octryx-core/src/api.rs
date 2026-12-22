@@ -686,6 +686,9 @@ pub struct TaskSignalResult {
     pub status: crate::domain::TaskStatus,
     /// Rodada atual.
     pub round: u32,
+    /// Entrega já recebida.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_received: bool,
 }
 
 /// Resultado de um comando de check.
@@ -1255,4 +1258,22 @@ pub struct ApprovalOutcome {
     pub note: Option<String>,
     /// `human` ou `timeout`.
     pub decided_by: String,
+}
+
+#[cfg(test)]
+mod signal_result_compat_tests {
+    use super::TaskSignalResult;
+
+    #[test]
+    fn resultado_antigo_continua_legivel() {
+        let antigo = serde_json::json!({"task_id":"T-COMPAT", "status":"IN_PROGRESS", "round":1});
+        let result: TaskSignalResult = serde_json::from_value(antigo).unwrap();
+        assert!(!result.already_received);
+        assert!(
+            serde_json::to_value(result)
+                .unwrap()
+                .get("already_received")
+                .is_none()
+        );
+    }
 }

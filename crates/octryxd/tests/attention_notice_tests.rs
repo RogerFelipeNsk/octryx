@@ -142,6 +142,9 @@ async fn scenario(case: u8) {
     .unwrap();
     fs::set_permissions(&notifier, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(repo.join("octryx.toml"), format!("[notify]\ncommand = [\"{}\", \"{{title}}\"]\n[agents.claude]\ncommand = \"{}\"\nadapter = \"claude-code\"\nenv_allow = [\"PATH\", \"TOKEN_PATH\"]\n", notifier.display(), script.display())).unwrap();
+    if case >= 6 {
+        fs::write(repo.join("octryx.toml"), format!("[notify]\ncommand = []\n[policy]\nworker_sandbox = \"none\"\n[agents.claude]\ncommand = \"{}\"\nadapter = \"claude-code\"\nenv_allow = [\"PATH\", \"TOKEN_PATH\", \"HOME\"]\n", script.display())).unwrap();
+    }
     let daemon = start_daemon(DaemonConfig {
         data_dir: data,
         rebuild_projections: false,
@@ -156,13 +159,18 @@ async fn scenario(case: u8) {
     daemon
         .sessions()
         .set_attention_notice_override(Duration::from_millis(200), Duration::from_millis(200));
+    if case >= 6 {
+        daemon
+            .sessions()
+            .set_idle_worker_notice_override(Duration::from_secs(4));
+    }
     let stream = UnixStream::connect(daemon.socket_path()).await.unwrap();
     let (r, w) = stream.into_split();
     let mut rpc = Rpc(BufReader::new(r), w);
     let token_path = tmp.path().join("token");
     rpc.call("session.spawn", json!({"profile":"claude","role":"lead","workdir":repo,"session_id":"lead-test","env":{"PATH":std::env::var("PATH").unwrap_or_default(),"HOME":tmp.path(),"TOKEN_PATH":token_path},"cols":80,"rows":24})).await;
     let lead = token(&token_path).await;
-    rpc.call("agent.task_create", json!({"token":lead,"task":{"id":"TASK-A","goal":"teste","acceptance":["ok"],"allowed_paths":["*"]}})).await;
+    rpc.call("agent.task_create", json!({"token":lead,"task":{"id":"TASK-A","goal":"teste","acceptance":["ok"],"allowed_paths":["*"],"checks": if case == 10 { vec!["sleep 20"] } else { vec![] }}})).await;
     fs::remove_file(&token_path).unwrap();
     let spawned = rpc
         .call(
@@ -180,6 +188,84 @@ async fn scenario(case: u8) {
     )
     .await;
     hook(&mut rpc, &worker, "UserPromptSubmit", json!({})).await;
+    if case >= 6 {
+        if case == 10 {
+            let worktree = Path::new(spawned["worktree"].as_str().unwrap());
+            fs::write(worktree.join("base"), "alterado").unwrap();
+            let status = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@invalid",
+                    "commit",
+                    "-qam",
+                    "entrega",
+                ])
+                .current_dir(worktree)
+                .env("HOME", tmp.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            rpc.call(
+                "task.signal",
+                json!({"token":worker,"signal":{"kind":"submitted","commit":"HEAD"}}),
+            )
+            .await;
+            let id = octryx_core::TaskId::new("TASK-A").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let state = daemon.bus().get_task_state(&id).await.unwrap().unwrap();
+                    if state.status == octryx_core::TaskStatus::Checking {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        hook(&mut rpc, &worker, "Stop", json!({})).await;
+        if case == 7 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            hook(&mut rpc, &worker, "UserPromptSubmit", json!({})).await;
+        }
+        if case == 9 {
+            rpc.call("run.pause", json!({"token":lead,"reason":"user_pause"}))
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let count = |events: Vec<octryx_bus::SequencedEvent>| {
+            events
+                .iter()
+                .filter(|event| {
+                    event.event.payload["body"].as_str().is_some_and(|body| {
+                        body.contains("parado há")
+                            && body.contains("TASK-A")
+                            && body.contains(&worker_id)
+                    })
+                })
+                .count()
+        };
+        let filter = SubjectFilter::parse("msgs.lead-test").unwrap();
+        let events = daemon.bus().list(&filter, Some(1), 100).await.unwrap();
+        assert_eq!(count(events), usize::from(case == 6 || case == 8));
+        if case == 8 {
+            hook(&mut rpc, &worker, "UserPromptSubmit", json!({})).await;
+            hook(&mut rpc, &worker, "Stop", json!({})).await;
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let events = daemon.bus().list(&filter, Some(1), 100).await.unwrap();
+        assert_eq!(
+            count(events),
+            if case == 8 { 2 } else { usize::from(case == 6) }
+        );
+        daemon.shutdown().await.unwrap();
+        return;
+    }
     if case < 2 || case == 5 {
         hook(
             &mut rpc,
@@ -268,4 +354,27 @@ async fn later_hook_cancels_notice() {
 #[tokio::test]
 async fn answered_in_the_terminal_has_no_notice() {
     scenario(5).await;
+}
+
+#[tokio::test]
+async fn worker_ocioso_recebe_um_aviso_por_periodo() {
+    scenario(6).await;
+}
+
+#[tokio::test]
+async fn atividade_cancela_aviso_ocioso() {
+    scenario(7).await;
+}
+#[tokio::test]
+async fn novo_periodo_ocioso_avisa_novamente() {
+    scenario(8).await;
+}
+#[tokio::test]
+async fn pausa_suprime_aviso_ocioso() {
+    scenario(9).await;
+}
+
+#[tokio::test]
+async fn task_entregue_nao_gera_aviso_ocioso() {
+    scenario(10).await;
 }
