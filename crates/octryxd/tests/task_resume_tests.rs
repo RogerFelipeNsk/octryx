@@ -28,6 +28,7 @@ fn task(id: &str) -> Task {
         assignee: None,
         repo: "/Users/example/project".to_string(),
         base_ref: "main".to_string(),
+        base_ref_explicit: false,
         goal: "Resume after a guardrail".to_string(),
         context: None,
         acceptance: vec!["continue".to_string()],

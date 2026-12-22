@@ -17,9 +17,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use octryx_adapters::{
-    Adapter, AdapterError, AntigravityAdapter, ClaudeAdapter, CodexAdapter, GenericAdapter,
-    GitWriteSet, HookEvent, SandboxKind, ScreenSignal, SessionSpec, SpawnPlan, StateDetector,
-    TrustEntry, cleanup, materialize, parse_hook,
+    Adapter, AdapterError, AntigravityAdapter, ClaudeAdapter, ClaudeConversation, CodexAdapter,
+    GenericAdapter, GitWriteSet, HookEvent, SandboxKind, ScreenSignal, SessionSpec, SpawnPlan,
+    StateDetector, TrustEntry, claude_conversation, cleanup, materialize, parse_hook,
 };
 use octryx_bus::{BusError, Clock, Delivery, EventBus, SequencedEvent};
 use octryx_checks::runner::kill_process_group;
@@ -809,7 +809,12 @@ impl SessionService {
         let native_session_id = if let Some(native) = native_session_id_override {
             Some(native)
         } else if adapter.id() == "claude-code" {
-            Some(Uuid::new_v4().to_string())
+            // Ao retomar por argumento do usuário, vale o id da conversa retomada; se ele não é
+            // conhecido aqui, o primeiro hook do Claude informa.
+            match claude_conversation(&extra_args) {
+                ClaudeConversation::New => Some(Uuid::new_v4().to_string()),
+                ClaudeConversation::Resumed(id) => id,
+            }
         } else {
             None
         };
@@ -2377,10 +2382,16 @@ impl SessionService {
         let mut default_prompt: Option<String> = None;
         let mut reassign_from: Option<Participant> = None;
         let mut previous_worktree: Option<(PathBuf, String)> = None;
+        let mut base_ref: Option<String> = None;
         if let Some(ref tid) = params.task_id {
             let Some(task_state) = self.inner.bus.get_task_state(tid).await? else {
                 return Err(SessionError::Core(CoreServiceError::NotFound(tid.clone())));
             };
+            base_ref = task_state
+                .contract
+                .as_ref()
+                .and_then(Task::requested_base_ref)
+                .map(str::to_string);
             match task_state.status {
                 TaskStatus::Created => {
                     default_prompt = Some(default_task_prompt(
@@ -2487,7 +2498,12 @@ impl SessionService {
                         .hook_lock
                         .lock()
                         .expect("hook_lock mutex poisoned");
-                    create_managed_worktree(&lead_workdir, &new_path, &new_branch)?
+                    create_managed_worktree(
+                        &lead_workdir,
+                        &new_path,
+                        &new_branch,
+                        base_ref.as_deref(),
+                    )?
                 };
                 (new_path, new_branch, Some(repo_root))
             };
@@ -5116,10 +5132,13 @@ fn worker_git_write_set(workdir: &Path, allowed_ref: Option<&str>) -> Option<Git
     })
 }
 
+/// Cria o worktree a partir de `base_ref` ou, sem ele, do `HEAD` do lead. A referência é
+/// resolvida antes de criar branch ou pasta, e nunca com `git fetch`.
 fn create_managed_worktree(
     lead_workdir: &Path,
     worktree_path: &Path,
     branch: &str,
+    base_ref: Option<&str>,
 ) -> Result<PathBuf, SessionError> {
     let top_out = git_cmd(lead_workdir)
         .args(["rev-parse", "--show-toplevel"])
@@ -5135,19 +5154,34 @@ fn create_managed_worktree(
     }
     let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
 
-    let head_out = git_cmd(&repo_root)
-        .args(["rev-parse", "HEAD"])
+    if let Some(base_ref) = base_ref {
+        octryx_checks::validate_git_ref("base_ref", base_ref)
+            .map_err(|err| SessionError::InvalidParams(err.to_string()))?;
+    }
+    let start = base_ref.unwrap_or("HEAD");
+    let start_out = git_cmd(&repo_root)
+        .args(["rev-parse", "--verify", &format!("{start}^{{commit}}")])
         .output()
         .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
-    if !head_out.status.success() {
-        let stderr = String::from_utf8_lossy(&head_out.stderr);
-        return Err(SessionError::SpawnFailed(format!(
-            "repositório '{}' sem HEAD válido: {}",
-            repo_root.display(),
-            stderr.trim()
-        )));
+    if !start_out.status.success() {
+        let stderr = String::from_utf8_lossy(&start_out.stderr);
+        return Err(match base_ref {
+            Some(base_ref) => SessionError::InvalidParams(format!(
+                "base_ref '{base_ref}' não aponta para um commit do repositório '{}'; o Octryx não \
+                 faz git fetch: traga a referência antes ou recrie a task com outra ({})",
+                repo_root.display(),
+                stderr.trim()
+            )),
+            None => SessionError::SpawnFailed(format!(
+                "repositório '{}' sem HEAD válido: {}",
+                repo_root.display(),
+                stderr.trim()
+            )),
+        });
     }
-    let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let start_commit = String::from_utf8_lossy(&start_out.stdout)
+        .trim()
+        .to_string();
 
     let add_out = git_cmd(&repo_root)
         .arg("worktree")
@@ -5155,7 +5189,7 @@ fn create_managed_worktree(
         .arg("-b")
         .arg(branch)
         .arg(worktree_path)
-        .arg(&head)
+        .arg(&start_commit)
         .output()
         .map_err(|err| SessionError::SpawnFailed(format!("falha ao criar git worktree: {err}")))?;
     if !add_out.status.success() {

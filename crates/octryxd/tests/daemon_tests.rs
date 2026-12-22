@@ -37,6 +37,7 @@ fn sample_task(id: &str) -> Task {
         assignee: None,
         repo: ".".to_string(),
         base_ref: "main".to_string(),
+        base_ref_explicit: false,
         goal: "Testar Control API".to_string(),
         context: None,
         acceptance: vec!["critério 1".to_string()],

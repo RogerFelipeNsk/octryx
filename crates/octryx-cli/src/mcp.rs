@@ -550,7 +550,10 @@ fn catalog_entry(name: &str) -> Option<Value> {
                             "checks": { "type": "array", "items": { "type": "string" } },
                             "context": { "type": "string" },
                             "repo": { "type": "string" },
-                            "base_ref": { "type": "string" }
+                            "base_ref": {
+                                "type": "string",
+                                "description": "Commit, branch ou tag de onde o worktree do worker parte e base dos diffs. Omita para partir do HEAD atual do lead."
+                            }
                         },
                         "required": ["id", "goal", "acceptance", "allowed_paths"]
                     }

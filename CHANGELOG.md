@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-22
+
+### Changed
+
+- A task with an explicit `base_ref` now starts its worktree from that commit, branch or tag. If the reference does not exist, `spawn_agent` fails before creating a branch or worktree; Octryx never runs `git fetch`. Without `base_ref`, the worktree still starts from the lead's `HEAD`.
+- In Claude Code sessions, `@file` mentions are read through the `Read` tool (`CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`), so they go through the same checks as any other read.
+
+### Fixed
+
+- Resuming a run whose lead or worker is Claude Code no longer exits immediately: Octryx stopped sending `--session-id` together with `--resume`. The same applies when you pass `--resume`/`-r` or `--continue`/`-c` to Claude yourself.
+- Claude Code sessions can read their own project's memory and their own session's `tool-results` under `~/.claude`.
+
+### Security
+
+- The rest of `~/.claude` stays closed to Claude Code sessions: known files by static deny rules, everything else by a local read guard that resolves `..` and symlinks and blocks the call when it fails or is in doubt. All writes in `~/.claude` stay denied.
+
 ## [0.1.3] - 2026-12-22
 
 ### Added
@@ -70,7 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.0...v0.1.1

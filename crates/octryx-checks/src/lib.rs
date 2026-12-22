@@ -19,6 +19,7 @@ use octryx_core::config::ChecksConfig;
 pub use error::ChecksError;
 pub use hash::{
     compute_diff_hash, failure_signature, hash_normalized_diff, normalize_failure_line,
+    validate_git_ref,
 };
 pub use runner::{
     CommandWrapper, run_command_with_timeout, run_command_with_timeout_and_pgids,

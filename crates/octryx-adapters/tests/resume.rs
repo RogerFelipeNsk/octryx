@@ -260,16 +260,29 @@ fn real_claude_native_resume_recalls_prior_token() {
     fs::create_dir_all(&workdir).unwrap();
     git_init(&workdir);
     let id = probe_uuid();
+    // A mesma linha de comando do daemon: `prepare()` na sessão nova e `prepare()` com
+    // `resume_args` na retomada.
+    let adapter = octryx_adapters::ClaudeAdapter::new();
+    let mut spec = SessionSpec::new(
+        SessionId::new("sess-resume").unwrap(),
+        SessionRole::Lead,
+        &workdir,
+        tmp.path().join("session"),
+        // Hooks e MCP não fazem parte deste teste.
+        PathBuf::from("/usr/bin/true"),
+        "OCTRYX_SESSION_TOKEN",
+    );
+    spec.native_session_id = Some(id.clone());
+    let command_line = |spec: &SessionSpec, prompt: &str| {
+        let plan = adapter.prepare(spec).unwrap();
+        octryx_adapters::materialize(&plan, spec).unwrap();
+        let mut args = plan.args;
+        args.extend(["-p", prompt, "--output-format", "json"].map(String::from));
+        args
+    };
     let first = run_cmd(
         "claude",
-        &[
-            "-p".into(),
-            FIRST.into(),
-            "--output-format".into(),
-            "json".into(),
-            "--session-id".into(),
-            id.clone(),
-        ],
+        &command_line(&spec, FIRST),
         &workdir,
         Duration::from_secs(120),
         "claude first",
@@ -287,16 +300,8 @@ fn real_claude_native_resume_recalls_prior_token() {
         "primeira resposta sem token (len={})",
         stdout1.len()
     );
-    let extra = octryx_adapters::ClaudeAdapter::new()
-        .resume_args(&id)
-        .unwrap();
-    let mut args = vec![
-        "-p".to_string(),
-        SECOND.to_string(),
-        "--output-format".to_string(),
-        "json".to_string(),
-    ];
-    args.extend(extra);
+    spec.extra_args = adapter.resume_args(&id).unwrap();
+    let args = command_line(&spec, SECOND);
     let second = run_cmd(
         "claude",
         &args,

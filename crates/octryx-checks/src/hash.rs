@@ -118,7 +118,8 @@ pub fn normalize_failure_line(line: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(crate) fn validate_git_ref(label: &str, value: &str) -> Result<(), ChecksError> {
+/// Recusa referência vazia ou que o git leria como opção (começa com `-`).
+pub fn validate_git_ref(label: &str, value: &str) -> Result<(), ChecksError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(ChecksError::InvalidInput(format!(

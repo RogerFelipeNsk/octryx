@@ -28,6 +28,7 @@ fn sample_task(id: &str) -> Task {
         assignee: None,
         repo: ".".to_string(),
         base_ref: "main".to_string(),
+        base_ref_explicit: false,
         goal: "Testar bus".to_string(),
         context: None,
         acceptance: vec!["critério".to_string()],
