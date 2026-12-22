@@ -1,0 +1,8 @@
+# Configuração do cargo-audit para o repositório Octryx.
+
+[advisories]
+ignore = [
+  # chrono 0.4.45 — aviso de falta de manutenção, não de falha de segurança.
+  # Mantido até decisão de migração (ex.: jiff ou time).
+  "RUSTSEC-2026-0543",
+]
