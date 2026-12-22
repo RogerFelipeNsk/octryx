@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-22
+
+### Changed
+
+- Checks, the reviewer and the resume briefing compare a worker's delivery with the exact commit its worktree started from, recorded when the task is assigned. The worker's `.octryx/task.json` shows that commit in `base_ref`. If the worker merges or rebases onto newer commits, those changes count as part of the delivery.
+
+### Fixed
+
+- A task without `base_ref` no longer fails its checks in repositories that have no `main` branch, and is no longer compared with an unrelated `main` where one exists.
+- A relative or moving `base_ref`, such as `HEAD` or a branch the lead keeps committing to, no longer produces an empty or wrong diff in checks and review.
+
 ## [0.1.4] - 2026-12-22
 
 ### Changed

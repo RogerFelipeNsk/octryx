@@ -1406,6 +1406,7 @@ mod tests {
             last_diff_hash: None,
             last_failure_sig: None,
             contract: None,
+            base_commit: None,
         };
         let checks = EventBuilder::new(
             Subject::parse("tasks.TASK-B2.checks.failed").unwrap(),

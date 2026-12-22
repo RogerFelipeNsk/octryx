@@ -160,7 +160,7 @@ Octryx injects slash commands into the lead session and an MCP server (`octryx m
 
 Inside the lead harness, `/dispatch` is a slash command Octryx injects for the session. The lead fills in the task contract (`goal`, `acceptance`, `allowed_paths`, `checks`) and calls the MCP tools `create_task` and `spawn_agent`. The core validates the contract; an incomplete one is rejected with the reason.
 
-Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx/<session>`. The worktree starts from the lead's current `HEAD`, or from the contract's `base_ref` (commit, branch or tag) when the task sets one. The reference must already exist locally: Octryx does not run `git fetch`. Reassigning or resuming a task keeps its existing worktree. The worktree stays after the session for a human merge.
+Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx/<session>`. The worktree starts from the lead's current `HEAD`, or from the contract's `base_ref` (commit, branch or tag) when the task sets one. Checks and review compare the delivery with that same starting commit. The reference must already exist locally: Octryx does not run `git fetch`. Reassigning or resuming a task keeps its existing worktree. The worktree stays after the session for a human merge.
 
 ## Configuration
 

@@ -689,6 +689,8 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
         assert_eq!(state.status, TaskStatus::InProgress);
         assert_eq!(state.round, resumed_state.round);
         assert_eq!(state.rounds_total, resumed_state.rounds_total);
+        let repo_head = git_in(repo, &["rev-parse", "HEAD"]);
+        assert_eq!(state.base_commit.as_deref(), Some(repo_head.as_str()));
         assert_eq!(
             state.assignee,
             Some(Participant::Agent(resumed_spawn.session_id.as_str().to_string()))
@@ -815,6 +817,7 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
             .await
             .unwrap();
         fs::remove_dir_all(&first_missing.worktree).unwrap();
+        git_in(repo, &["commit", "--quiet", "--allow-empty", "-m", "lead segue"]);
         core.block_task_with_guardrail(
             missing_wt_task.clone(),
             &TaskGuardrailPayload {
@@ -852,6 +855,12 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
         assert_ne!(new_missing.worktree, first_missing.worktree);
         assert_ne!(new_missing.branch, first_missing.branch);
         assert!(new_missing.worktree.is_dir());
+        let new_head = git_in(repo, &["rev-parse", "HEAD"]);
+        assert_ne!(new_head, repo_head);
+        assert_eq!(
+            core.get_task(&missing_wt_task).await.unwrap().base_commit,
+            Some(new_head)
+        );
         assert_eq!(
             core.get_task(&missing_wt_task).await.unwrap().assignee,
             Some(Participant::Agent(new_missing.session_id.as_str().to_string()))
