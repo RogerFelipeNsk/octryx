@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Destructive-command guard (`[policy] destructive_guard`, on by default): command hooks read the structure of shell commands and deny, ask or allow according to what would be deleted. It complements the patterns and the OS sandbox and replaces neither.
+- Approval requests show the resolved targets (`targets`, up to 5) in `octryx approvals` and in the launcher.
 - `/start` gives the lead a way of working: it classifies the request (feature, fix, refactor, investigation or resume) and follows the steps for that kind. Without arguments it shows what is open and asks what to do. The lead does nothing when a session opens until you ask.
 - An optional `octryx-playbook.md` next to `octryx.toml` tells the lead which profile, checks and rules your project uses. It guides the lead but grants no permission, and it is fixed when a run starts, like the policy. `octryx init` creates a commented template and never overwrites an existing one.
 - `octryx policy show` and `octryx policy apply [--run <id>] [--yes]` compare the project's `octryx.toml` with the policy a run is using and apply the difference to sessions opened from then on. `apply` is refused from inside an agent session.
@@ -23,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The default `ask_patterns` no longer include the generic `rm -r` pattern, now covered by `destructive_guard`. Existing `octryx.toml` files are unchanged, and the `rm` deny pattern stays.
 - `[policy]`, `[notify]`, `[agents]` and `[roles]` are fixed when a run starts. If you edit them during a run, the run keeps the previous values and you and the lead are told once per change. The other sections are still read live.
 - When a worker is replaced, the new one gets the full round time (`max_minutes`). The total task time does not change.
 - Submitting a commit that is already being checked or reviewed answers "already received" instead of an error. Submitting the commit the worktree started from is refused and does not use a round.

@@ -222,6 +222,9 @@ pub fn render_approval_overlay(pending: Option<&ApprovalRequest>) -> String {
                 lines.push(" status  agente esperando decisão".to_string());
             }
             lines.push(format!(" comando {command}"));
+            if !req.targets.is_empty() {
+                lines.push(format!(" alvos   {}", req.targets.join(", ")));
+            }
             if req.command_truncated {
                 lines.push(" AVISO   comando cortado (>16 KiB); só pode ser negado".to_string());
             }
@@ -1019,6 +1022,7 @@ mod tests {
             "tool": "Bash",
             "summary": "git checkout main",
             "rule": "ask-checkout",
+            "targets": ["/repo/main"],
             "requested_at": "2026-11-20T20:00:00Z",
             "expires_at": "2026-11-20T20:02:00Z"
         }))
@@ -1026,6 +1030,7 @@ mod tests {
         let shown = render_approval_overlay(Some(&req));
         assert!(shown.contains("appr-1"), "{shown}");
         assert!(shown.contains("git checkout main"), "{shown}");
+        assert!(shown.contains("alvos   /repo/main"), "{shown}");
         assert!(shown.contains("[y/n]"), "{shown}");
     }
 

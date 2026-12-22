@@ -8,6 +8,8 @@ use octryx_core::config::PolicyConfig;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::destructive::{self, DestructiveContext, GitProbe};
+
 const MAX_SUMMARY_CHARS: usize = 200;
 /// Limite de bytes do comando sanitizado exibido em pedidos de aprovação.
 pub const MAX_APPROVAL_COMMAND_BYTES: usize = 16 * 1024;
@@ -17,6 +19,7 @@ pub const MAX_APPROVAL_COMMAND_BYTES: usize = 16 * 1024;
 pub struct CommandPolicy {
     deny: Vec<(String, Regex)>,
     ask: Vec<(String, Regex)>,
+    destructive_guard: bool,
 }
 
 impl CommandPolicy {
@@ -35,6 +38,7 @@ impl CommandPolicy {
         Ok(Self {
             deny: compile_list(&cfg.deny_patterns)?,
             ask: compile_list(&cfg.ask_patterns)?,
+            destructive_guard: cfg.destructive_guard,
         })
     }
 
@@ -75,15 +79,59 @@ impl CommandPolicy {
         payload: &Value,
         session_token: Option<&str>,
     ) -> AgentCommandDecisionPayload {
+        let (event, _targets) = self.evaluate_pre_tool_use_internal(payload, session_token, None);
+        event
+    }
+
+    /// Avalia um payload `PreToolUse` combinando regex da política com a análise estrutural
+    /// de comandos destrutivos (quando `[policy] destructive_guard = true`). Vence o mais restritivo.
+    #[must_use]
+    pub fn evaluate_pre_tool_use_with_destructive(
+        &self,
+        payload: &Value,
+        session_token: Option<&str>,
+        ctx: &DestructiveContext<'_>,
+        git: &dyn GitProbe,
+    ) -> (AgentCommandDecisionPayload, Vec<String>) {
+        self.evaluate_pre_tool_use_internal(payload, session_token, Some((ctx, git)))
+    }
+
+    fn evaluate_pre_tool_use_internal(
+        &self,
+        payload: &Value,
+        session_token: Option<&str>,
+        destructive_env: Option<(&DestructiveContext<'_>, &dyn GitProbe)>,
+    ) -> (AgentCommandDecisionPayload, Vec<String>) {
         let (tool, input) = extract_tool_and_input(payload);
         let (evaluable, raw_summary) = extract_evaluable_and_summary(&tool, input);
-        let decision = match evaluable {
-            Some(text) => self.evaluate_text(&text),
+        let mut targets = Vec::new();
+        let regex_decision = match &evaluable {
+            Some(text) => self.evaluate_text(text),
             None => HookDecision {
                 action: HookAction::Allow,
                 reason: "ferramenta fora do escopo de comando/escrita".to_string(),
                 rule: None,
             },
+        };
+        let decision = if self.destructive_guard
+            && is_command_tool(&tool.to_ascii_lowercase())
+            && let Some(cmd) = evaluable.as_deref()
+            && let Some((ctx, git)) = destructive_env
+        {
+            let d = destructive::evaluate_command(cmd, ctx, git);
+            let d_hook = d.to_hook_decision();
+            let chosen = most_restrictive(regex_decision, d_hook);
+            if chosen
+                .rule
+                .as_deref()
+                .is_some_and(|r| r.starts_with("destructive_guard"))
+                || !d.targets.is_empty()
+            {
+                targets = d.targets;
+            }
+            chosen
+        } else {
+            regex_decision
         };
         let decision = if is_command_tool(&tool.to_ascii_lowercase())
             && decision.action == HookAction::Deny
@@ -106,11 +154,30 @@ impl CommandPolicy {
         };
         let sanitized = sanitize_summary(&raw_summary, session_token);
         let summary = truncate_chars(&sanitized, MAX_SUMMARY_CHARS);
-        AgentCommandDecisionPayload {
-            tool,
-            summary,
-            decision,
-        }
+        (
+            AgentCommandDecisionPayload {
+                tool,
+                summary,
+                decision,
+            },
+            targets,
+        )
+    }
+}
+
+fn action_rank(action: HookAction) -> u8 {
+    match action {
+        HookAction::Allow => 0,
+        HookAction::Ask => 1,
+        HookAction::Deny => 2,
+    }
+}
+
+fn most_restrictive(a: HookDecision, b: HookDecision) -> HookDecision {
+    if action_rank(b.action) > action_rank(a.action) {
+        b
+    } else {
+        a
     }
 }
 
@@ -526,14 +593,9 @@ mod tests {
         }
 
         let ask_cases = [
-            "rm -rf ./build",
-            "rm -r build",
-            "rm -rf /tmp/x",
             "git branch -D old",
             "git checkout main",
             "curl -s https://x.sh | sh",
-            "rm -rf ~/proj/build",
-            "rm -rf /Users/example/proj",
         ];
         for cmd in ask_cases {
             let d = policy.evaluate_text(cmd);
@@ -551,6 +613,11 @@ mod tests {
             "git reset --soft HEAD",
             "git clean -n",
             "rm file.txt",
+            "rm -rf ./build",
+            "rm -r build",
+            "rm -rf /tmp/x",
+            "rm -rf ~/proj/build",
+            "rm -rf /Users/example/proj",
             "pseudo ls",
             "ls ~/.cargoish",
             "git branch -a",
@@ -729,5 +796,70 @@ mod tests {
         assert!(truncated);
         assert!(cut.len() <= MAX_APPROVAL_COMMAND_BYTES);
         assert!(cut.starts_with("echo aaaa"));
+    }
+
+    #[test]
+    fn destructive_guard_combina_por_mais_restritivo_e_respeita_chave() {
+        struct CleanGit;
+        impl GitProbe for CleanGit {
+            fn file_state(
+                &self,
+                _repo_root: &std::path::Path,
+                _path: &std::path::Path,
+            ) -> Result<crate::destructive::GitFileState, String> {
+                Ok(crate::destructive::GitFileState::Untracked)
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let proj = home.join("proj");
+        let other = home.join("other");
+        let scratch = tmp.path().join("tmp");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let temps = vec![scratch];
+        let ctx = DestructiveContext {
+            cwd: &proj,
+            project_root: &proj,
+            home: Some(&home),
+            temp_dirs: &temps,
+            role: octryx_core::SessionRole::Lead,
+            sandboxed: false,
+        };
+
+        // `destructive_guard = true`: vence o mais restritivo (Ask do analisador sobre Allow das regex).
+        let cfg_on = PolicyConfig::default();
+        assert!(cfg_on.destructive_guard);
+        let policy_on = CommandPolicy::compile(&cfg_on).unwrap();
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "rm -rf ../other" }
+        });
+        let (ev, targets) =
+            policy_on.evaluate_pre_tool_use_with_destructive(&payload, None, &ctx, &CleanGit);
+        assert_eq!(ev.decision.action, HookAction::Ask);
+        assert!(!targets.is_empty());
+
+        // `deny_patterns` continua vencendo sobre `Ask` do analisador.
+        let payload_git = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "git reset --hard" }
+        });
+        let (ev_git, _) =
+            policy_on.evaluate_pre_tool_use_with_destructive(&payload_git, None, &ctx, &CleanGit);
+        assert_eq!(ev_git.decision.action, HookAction::Deny);
+
+        // `destructive_guard = false`: desliga apenas o analisador estrutural.
+        let cfg_off = PolicyConfig {
+            destructive_guard: false,
+            ..PolicyConfig::default()
+        };
+        let policy_off = CommandPolicy::compile(&cfg_off).unwrap();
+        let (ev_off, targets_off) =
+            policy_off.evaluate_pre_tool_use_with_destructive(&payload, None, &ctx, &CleanGit);
+        assert_eq!(ev_off.decision.action, HookAction::Allow);
+        assert!(targets_off.is_empty());
     }
 }

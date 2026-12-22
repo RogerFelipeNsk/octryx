@@ -1276,6 +1276,9 @@ fn format_approval_line(req: &ApprovalRequest) -> String {
         req.requested_at.to_rfc3339(),
         req.expires_at.to_rfc3339(),
     );
+    if !req.targets.is_empty() {
+        out.push_str(&format!("\n  alvos: {}", req.targets.join(", ")));
+    }
     if req.command_truncated {
         out.push_str("\n  AVISO: comando cortado acima de 16 KiB; só pode ser negado");
     }
@@ -1576,6 +1579,7 @@ mod tests {
             "command_truncated": true,
             "workdir": "/repo/sub",
             "rule": "ask-echo",
+            "targets": ["/repo/sub/a", "/other/b"],
             "requested_at": "2026-12-22T12:00:00Z",
             "expires_at": "2026-12-22T12:02:00Z",
             "waiting_decision": true
@@ -1585,6 +1589,7 @@ mod tests {
         assert!(line.contains("apr-1"), "{line}");
         assert!(line.contains("pasta=/repo/sub"), "{line}");
         assert!(line.contains("regra=ask-echo"), "{line}");
+        assert!(line.contains("alvos: /repo/sub/a, /other/b"), "{line}");
         assert!(line.contains("status=agente esperando decisão"), "{line}");
         assert!(line.contains("echo line1\\n\\x1b[31m<redacted>"), "{line}");
         assert!(line.contains("só pode ser negado"), "{line}");

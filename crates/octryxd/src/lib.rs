@@ -3,6 +3,7 @@
 pub mod approvals;
 pub mod cycle;
 pub mod daemon;
+pub mod destructive;
 pub mod error;
 pub mod guardrails;
 pub mod landlock;

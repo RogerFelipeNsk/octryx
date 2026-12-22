@@ -286,8 +286,13 @@ env_allow = ["PATH", "TOKEN_OUT"]
         ),
         (
             "Bash",
-            serde_json::json!({ "command": "rm -r build" }),
+            serde_json::json!({ "command": "rm -r /nonexistent-octryx-outside/build" }),
             HookAction::Ask,
+        ),
+        (
+            "Bash",
+            serde_json::json!({ "command": "rm -r build" }),
+            HookAction::Allow,
         ),
         (
             "Bash",
@@ -343,8 +348,13 @@ env_allow = ["PATH", "TOKEN_OUT"]
         ),
         (
             "run_command",
-            serde_json::json!({ "CommandLine": "rm -r build" }),
+            serde_json::json!({ "CommandLine": "rm -r /nonexistent-octryx-outside/build" }),
             HookAction::Ask,
+        ),
+        (
+            "run_command",
+            serde_json::json!({ "CommandLine": "rm -r build" }),
+            HookAction::Allow,
         ),
         (
             "run_command",

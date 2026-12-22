@@ -410,6 +410,9 @@ pub struct PolicyConfig {
     /// Prazo, em segundos, para o humano decidir um pedido `ask`; depois vira negação.
     #[serde(default = "default_approval_timeout_seconds")]
     pub approval_timeout_seconds: u64,
+    /// Análise estrutural de comandos destrutivos (aviso antecipado; o limite real é o sandbox do SO).
+    #[serde(default = "default_destructive_guard")]
+    pub destructive_guard: bool,
     /// Sandbox do Codex quando ele é o **lead** (o Codex não tem hook de pré-execução, então o
     /// sandbox nativo é a única proteção). O worker Codex sempre usa `workspace-write`.
     #[serde(default)]
@@ -493,6 +496,10 @@ fn default_approval_timeout_seconds() -> u64 {
     120
 }
 
+fn default_destructive_guard() -> bool {
+    true
+}
+
 impl Default for PolicyConfig {
     fn default() -> Self {
         let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
@@ -509,12 +516,12 @@ impl Default for PolicyConfig {
             ask_patterns: v(&[
                 r"\bgit\s+branch\s+-[dD]\b",
                 r"\bgit\s+checkout\s+(main|master)\b",
-                r"\brm\s+-[a-zA-Z]*[rR]",
                 r"\bcurl\b[^|]*\|\s*(ba)?sh\b",
             ]),
             trusted_workdirs: Vec::new(),
             max_auto_responses: 5,
             approval_timeout_seconds: default_approval_timeout_seconds(),
+            destructive_guard: default_destructive_guard(),
             codex_lead_sandbox: CodexSandboxMode::default(),
             worker_sandbox: WorkerSandboxMode::default(),
             sandbox_deny_read: DEFAULT_SANDBOX_DENY_READ
@@ -538,10 +545,24 @@ mod tests {
             cfg.policy.codex_lead_sandbox,
             CodexSandboxMode::WorkspaceWrite
         );
+        assert!(cfg.policy.destructive_guard);
         let cfg = OctryxConfig::from_toml_str("").unwrap();
         assert_eq!(
             cfg.policy.codex_lead_sandbox,
             CodexSandboxMode::WorkspaceWrite
+        );
+        assert!(cfg.policy.destructive_guard);
+        let def = PolicyConfig::default();
+        assert!(def.destructive_guard);
+        assert!(
+            !def.ask_patterns.iter().any(|p| p.contains(r"\brm\s+")),
+            "ask padrão não deve conter regex genérica de rm -r: {:?}",
+            def.ask_patterns
+        );
+        assert!(
+            def.deny_patterns.iter().any(|p| p.contains(r"\brm\s+")),
+            "deny padrão deve manter regex de rm: {:?}",
+            def.deny_patterns
         );
     }
 

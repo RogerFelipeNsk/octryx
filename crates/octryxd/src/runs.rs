@@ -3615,10 +3615,15 @@ mod config_snapshot_tests {
                 .is_empty()
         );
         alterada.policy.deny_patterns.clear();
+        alterada.policy.destructive_guard = false;
         alterada.notify.command = vec!["segredo".into()];
         assert_eq!(
             chaves_protegidas_alteradas(&original, &alterada).unwrap(),
-            vec!["policy.deny_patterns", "notify.command"]
+            vec![
+                "policy.deny_patterns",
+                "policy.destructive_guard",
+                "notify.command"
+            ]
         );
         // Nome de perfil com ponto e barra: o humano precisa ver o valor real.
         let mut perfil = original.clone();

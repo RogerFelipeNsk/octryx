@@ -2550,12 +2550,57 @@ impl SessionService {
 
         let mut allowed_file_tool = None;
         let decision = if is_pre_tool_use {
-            let decision_payload = entry
-                .policy
-                .evaluate_pre_tool_use(&raw_payload, Some(&params.token));
-            let task_id = {
+            let (_raw_cmd_preview, hook_workdir) =
+                crate::policy::extract_raw_command_and_workdir(&raw_payload);
+            let hook_cwd = hook_workdir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| entry.spec.workdir.clone());
+            let home = entry.inherited_env.get("HOME").map(PathBuf::from);
+            let mut temp_dirs = Vec::new();
+            if let Some(t) = entry.inherited_env.get("TMPDIR").filter(|s| !s.is_empty()) {
+                temp_dirs.push(PathBuf::from(t));
+            }
+            let std_tmp = std::env::temp_dir();
+            if !temp_dirs.iter().any(|p| p == &std_tmp) {
+                temp_dirs.push(std_tmp);
+            }
+            let slash_tmp = PathBuf::from("/tmp");
+            if !temp_dirs.iter().any(|p| p == &slash_tmp) {
+                temp_dirs.push(slash_tmp);
+            }
+            let (task_id, sandboxed) = {
                 let guard = entry.info.lock().expect("session info mutex poisoned");
-                guard.task_id.clone()
+                (
+                    guard.task_id.clone(),
+                    guard.sandbox.kind != SessionSandboxKind::None,
+                )
+            };
+            // A análise pode consultar o git: fora das threads que atendem o daemon.
+            let (decision_payload, targets) = {
+                let entry = Arc::clone(&entry);
+                let payload = raw_payload.clone();
+                let token = params.token.clone();
+                tokio::task::spawn_blocking(move || {
+                    let ctx = crate::destructive::DestructiveContext {
+                        cwd: &hook_cwd,
+                        project_root: &entry.spec.workdir,
+                        home: home.as_deref(),
+                        temp_dirs: &temp_dirs,
+                        role: entry.role,
+                        sandboxed,
+                    };
+                    entry.policy.evaluate_pre_tool_use_with_destructive(
+                        &payload,
+                        Some(&token),
+                        &ctx,
+                        &crate::destructive::SystemGitProbe,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    SessionError::InvalidParams(format!("a análise do comando falhou: {err}"))
+                })?
             };
             publish_agent_event(
                 &*self.inner.bus,
@@ -2588,6 +2633,7 @@ impl SessionService {
                         command_truncated,
                         workdir,
                         rule: decision_payload.decision.rule,
+                        targets,
                     },
                 )
                 .await?
