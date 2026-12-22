@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
 ### Added
 
 - Dependency auditing configuration (`deny.toml`), CI workflow (`.github/workflows/audit.yml` running `cargo audit` and `cargo deny check`) and weekly grouped Dependabot updates (`.github/dependabot.yml`).
@@ -43,5 +45,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.1.0
