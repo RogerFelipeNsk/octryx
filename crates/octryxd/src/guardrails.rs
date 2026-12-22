@@ -157,7 +157,7 @@ impl TaskEpochHistory {
 
         for ev in slice {
             match ev.event_type.as_str() {
-                "started" | "resumed" => {
+                "started" | "resumed" | "reassigned" => {
                     round_started_at = ev.ts;
                 }
                 "review_resumed" if ev.source == Participant::Human => {

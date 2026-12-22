@@ -258,7 +258,7 @@ async fn submit_review_task(
     tok_file: &Path,
     id: &str,
 ) -> AgentSpawnResult {
-    rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({"token":lead,"task":{"id":id,"goal":"review retry test","acceptance":["ok"],"allowed_paths":["src/**"]}})).await;
+    rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({"token":lead,"task":{"id":id,"goal":"review retry test","acceptance":["ok"],"allowed_paths":["src/**"],"checks":["printf evidencia_c4"]}})).await;
     let _ = fs::write(tok_file, "");
     let result = rpc
         .call(
@@ -844,6 +844,7 @@ impl ReviewFixture {
             format!(
                 r#"#!/usr/bin/env python3
 import json, os, sys
+open({prompt_path:?}, "a").write(sys.argv[sys.argv.index("--prompt") + 1] + "\n---\n")
 mode = open({mode:?}).read().strip()
 n = int(open({count:?}).read().strip() or "0") + 1
 open({count:?}, "w").write(str(n))
@@ -859,6 +860,7 @@ else:
     print(json.dumps({{"envelope": {{"verdict": "approved", "summary": "ok", "items": []}}}}))
 "#,
                 mode = mode.display().to_string(),
+                prompt_path = out.path().join("prompts").display().to_string(),
                 count = count.display().to_string()
             ),
         )
@@ -961,6 +963,19 @@ async fn reviewer_resume_approves_without_new_worker() {
         )
         .await
         .unwrap();
+    let prompts = fs::read_to_string(f._out.path().join("prompts")).unwrap();
+    assert!(prompts.matches("evidencia_c4").count() >= 2);
+    let passed = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-REVIEW-RESUME.checks.passed").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(passed.len(), 1);
     assert_eq!(workers.len(), 2);
     let messages = f
         .daemon

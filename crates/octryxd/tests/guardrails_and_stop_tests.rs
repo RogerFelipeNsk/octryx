@@ -1144,3 +1144,71 @@ env_allow = ["PATH", "TOK_OUT", "CHILD_PID_OUT"]
 
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn substituto_recebe_prazo_inteiro() {
+    let data = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = repo_tmp.path();
+    init_git_repo(repo);
+    let script = repo.join("agent.py");
+    write_fake_agent(&script);
+    fs::write(repo.join("octryx.toml"), format!("[policy]\nworker_sandbox = \"none\"\n\n[notify]\ncommand = []\n\n[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\", \"HOME\"]\n", script.display())).unwrap();
+    let clock = Arc::new(ManualClock::new(
+        Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap(),
+    ));
+    let bus: Arc<dyn EventBus> = Arc::new(
+        SqliteBus::open_with_clock(data.path().join("octryx.db"), Arc::clone(&clock) as _).unwrap(),
+    );
+    let daemon = start_daemon_with_bus(
+        DaemonConfig {
+            data_dir: data.path().to_path_buf(),
+            rebuild_projections: false,
+        },
+        bus,
+        Arc::clone(&clock) as _,
+    )
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let token_path = data.path().join("token");
+    let lead = rpc.call(METHOD_SESSION_SPAWN, serde_json::json!({"profile":"custom", "role":"lead", "workdir":repo, "session_id":"lead-prazo", "env":{"PATH":std::env::var("PATH").unwrap_or_default(), "HOME":data.path(), "TOK_OUT":token_path}, "cols":80, "rows":24})).await;
+    assert!(lead.get("error").is_none(), "{lead:?}");
+    let token = wait_for_file(&token_path).await;
+    let created = rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({"token":token, "task":{"id":"T-PRAZO", "goal":"testar prazo", "acceptance":["ok"], "allowed_paths":["**"], "limits":{"max_rounds":3,"max_minutes":10,"max_total_minutes":30}}})).await;
+    assert!(created.get("error").is_none(), "{created:?}");
+    fs::write(&token_path, "").unwrap();
+    let first = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({"token":token,"profile":"custom","task_id":"T-PRAZO"}),
+        )
+        .await;
+    let first: AgentSpawnResult = serde_json::from_value(first["result"].clone()).unwrap();
+    let _ = wait_for_file(&token_path).await;
+    clock.advance(ChronoDuration::minutes(9));
+    daemon
+        .sessions()
+        .kill(&first.session_id, Some(100))
+        .await
+        .unwrap();
+    fs::write(&token_path, "").unwrap();
+    let replacement = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({"token":token,"profile":"custom","task_id":"T-PRAZO"}),
+        )
+        .await;
+    assert!(replacement.get("error").is_none(), "{replacement:?}");
+    let worker = wait_for_file(&token_path).await;
+    clock.advance(ChronoDuration::minutes(9));
+    let signal = rpc.call(METHOD_TASK_SIGNAL, serde_json::json!({"token":worker,"signal":{"kind":"progress","note":"ainda no prazo"}})).await;
+    assert!(signal.get("error").is_none(), "{signal:?}");
+    clock.advance(ChronoDuration::minutes(2));
+    let signal = rpc.call(METHOD_TASK_SIGNAL, serde_json::json!({"token":worker,"signal":{"kind":"progress","note":"prazo esgotado"}})).await;
+    assert!(
+        [ERR_GUARDRAIL, -32001].contains(&signal["error"]["code"].as_i64().unwrap_or_default()),
+        "{signal:?}"
+    );
+    daemon.shutdown().await.unwrap();
+}

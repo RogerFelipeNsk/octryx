@@ -254,6 +254,8 @@ pub(crate) struct SessionEntry {
     pub(crate) wait_for_events_timeout: Duration,
     pub(crate) recent_message_ts: Mutex<VecDeque<DateTime<Utc>>>,
     pub(crate) active_waiters: Mutex<Vec<(u64, Option<EventId>)>>,
+    pending_lead_questions: Mutex<Vec<EventId>>,
+    auto_submit_in_progress: Arc<AtomicU64>,
     pub(crate) next_waiter_id: AtomicU64,
     cmd_tx: mpsc::UnboundedSender<SessionSignal>,
     pub(crate) state_watch_tx: watch::Sender<SessionState>,
@@ -515,6 +517,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) profile_adapter_overrides: RwLock<HashMap<String, AdapterFactory>>,
     pub(crate) round_timeout_override: RwLock<Option<Duration>>,
     pub(crate) attention_notice_override: RwLock<Option<(Duration, Duration)>>,
+    pub(crate) idle_worker_notice_override: RwLock<Option<Duration>>,
     pub(crate) reviewer_retry_override: RwLock<Option<(Duration, Duration)>>,
     reviewer_wait_intervals: Mutex<HashMap<TaskId, Vec<PauseInterval>>>,
     pub(crate) approval_timeout_override: RwLock<Option<Duration>>,
@@ -633,6 +636,7 @@ impl SessionService {
                 profile_adapter_overrides: RwLock::new(HashMap::new()),
                 round_timeout_override: RwLock::new(None),
                 attention_notice_override: RwLock::new(None),
+                idle_worker_notice_override: RwLock::new(None),
                 reviewer_retry_override: RwLock::new(None),
                 reviewer_wait_intervals: Mutex::new(HashMap::new()),
                 approval_timeout_override: RwLock::new(None),
@@ -763,6 +767,15 @@ impl SessionService {
             .attention_notice_override
             .write()
             .expect("attention notice lock poisoned") = Some((attention, file_tool));
+    }
+
+    #[doc(hidden)]
+    pub fn set_idle_worker_notice_override(&self, timeout: Duration) {
+        *self
+            .inner
+            .idle_worker_notice_override
+            .write()
+            .expect("idle notice lock poisoned") = Some(timeout);
     }
 
     #[doc(hidden)]
@@ -1250,6 +1263,8 @@ impl SessionService {
             wait_for_events_timeout,
             recent_message_ts: Mutex::new(VecDeque::new()),
             active_waiters: Mutex::new(Vec::new()),
+            pending_lead_questions: Mutex::new(Vec::new()),
+            auto_submit_in_progress: Arc::new(AtomicU64::new(0)),
             next_waiter_id: AtomicU64::new(1),
             cmd_tx,
             state_watch_tx,
@@ -2857,6 +2872,44 @@ impl SessionService {
         let config =
             load_config_with_fallback(&entry.spec.workdir, entry.config_fallback_dir.as_deref())?;
 
+        if let TaskSignal::Submitted { ref commit, .. } = params.signal {
+            let resolved = if entry.spec.workdir.join(".git").exists() {
+                resolve_commit_sha(&entry.spec.workdir, commit)?
+            } else if commit.trim().is_empty() {
+                return Err(SessionError::InvalidParams(
+                    "commit não pode ser vazio".to_string(),
+                ));
+            } else {
+                commit.trim().to_string()
+            };
+            if matches!(
+                task_state.status,
+                TaskStatus::Submitted | TaskStatus::Checking | TaskStatus::Reviewing
+            ) {
+                let events = core.list_task_events(&task_id).await?;
+                if events
+                    .iter()
+                    .rev()
+                    .find(|event| event.event_type == "submitted")
+                    .and_then(|event| event.payload.get("commit"))
+                    .and_then(|value| value.as_str())
+                    == Some(resolved.as_str())
+                {
+                    return Ok(TaskSignalResult {
+                        task_id,
+                        status: task_state.status,
+                        round: task_state.round,
+                        already_received: true,
+                    });
+                }
+            }
+            if task_state.status == TaskStatus::InProgress
+                && task_state.base_commit.as_deref() == Some(resolved.as_str())
+            {
+                return Err(SessionError::InvalidParams("não há trabalho entregue; faça o commit da mudança ou use blocked com o motivo".to_string()));
+            }
+        }
+
         if task_state.status == TaskStatus::InProgress
             && let Some(ref contract) = task_state.contract
             && matches!(
@@ -2909,6 +2962,7 @@ impl SessionService {
                     task_id,
                     status: task_state.status,
                     round: task_state.round,
+                    already_received: false,
                 })
             }
             TaskSignal::Blocked { reason } => {
@@ -2933,6 +2987,7 @@ impl SessionService {
                     task_id,
                     status: next.status,
                     round: next.round,
+                    already_received: false,
                 })
             }
             TaskSignal::Submitted { commit, summary } => {
@@ -2951,7 +3006,6 @@ impl SessionService {
                     commit.trim().to_string()
                 };
 
-                entry.cancel_watchdog();
                 let (next, submitted_ev_id) = core
                     .submit_task(
                         task_id.clone(),
@@ -2960,6 +3014,7 @@ impl SessionService {
                         summary.clone(),
                     )
                     .await?;
+                entry.cancel_watchdog();
 
                 let reviewer_adapter_override = self
                     .inner
@@ -3014,6 +3069,7 @@ impl SessionService {
                     task_id,
                     status: next.status,
                     round: next.round,
+                    already_received: false,
                 })
             }
         }
@@ -3426,7 +3482,48 @@ impl SessionService {
         }
         let sender = Participant::Agent(entry.id.as_str().to_string());
         let event = builder.build_with_source(sender, EventId::new(), now);
-        let published = self.inner.bus.publish(event.clone()).await?;
+        let tracks_question = params.expects_reply
+            && entry
+                .lead_session_id
+                .as_ref()
+                .is_some_and(|lead| dest == Participant::Agent(lead.to_string()));
+        if tracks_question {
+            entry
+                .pending_lead_questions
+                .lock()
+                .expect("questions mutex poisoned")
+                .push(event.id);
+        }
+        let published = match self.inner.bus.publish(event.clone()).await {
+            Ok(published) => published,
+            Err(err) => {
+                if tracks_question {
+                    entry
+                        .pending_lead_questions
+                        .lock()
+                        .expect("questions mutex poisoned")
+                        .retain(|id| *id != event.id);
+                }
+                return Err(err.into());
+            }
+        };
+        // Mensagem do lead ao worker também responde a pergunta pendente.
+        if let Participant::Agent(ref to) = dest
+            && let Ok(id) = SessionId::new(to.clone())
+            && let Some(worker) = self
+                .inner
+                .entries
+                .read()
+                .expect("entries rwlock poisoned")
+                .get(&id)
+            && worker.lead_session_id.as_ref() == Some(&entry.id)
+        {
+            worker
+                .pending_lead_questions
+                .lock()
+                .expect("questions mutex poisoned")
+                .clear();
+        }
         let unread = self
             .report_unread_with_piggyback(&entry, &inbox_consumer_name(&entry.id))
             .await?;
@@ -3507,6 +3604,21 @@ impl SessionService {
         let sender = Participant::Agent(entry.id.as_str().to_string());
         let event = builder.build_with_source(sender, EventId::new(), now);
         let published = self.inner.bus.publish(event.clone()).await?;
+        if let Participant::Agent(ref sender) = orig.source
+            && let Ok(id) = SessionId::new(sender.clone())
+            && let Some(worker) = self
+                .inner
+                .entries
+                .read()
+                .expect("entries rwlock poisoned")
+                .get(&id)
+        {
+            worker
+                .pending_lead_questions
+                .lock()
+                .expect("questions mutex poisoned")
+                .retain(|id| *id != orig.id);
+        }
         let unread = self
             .report_unread_with_piggyback(&entry, &inbox_consumer_name(&entry.id))
             .await?;
@@ -4036,6 +4148,9 @@ async fn run_session_supervisor(
     let mut silence_deadline: Option<Instant> = None;
     let mut notify_deadline: Option<Instant> = None;
     let mut attention_deadline: Option<Instant> = None;
+    let mut idle_worker_deadline: Option<Instant> = None;
+    let mut idle_worker_notified = false;
+    let mut idle_worker_since = Instant::now();
     let mut attention_since = Instant::now();
     let mut attention_notified = false;
     let mut file_tool_deadline: Option<(Instant, String)> = None;
@@ -4061,6 +4176,22 @@ async fn run_session_supervisor(
         } else {
             attention_deadline = None;
             attention_notified = false;
+        }
+        if current_state == SessionState::Idle
+            && entry.role == SessionRole::Worker
+            && pending_initial_prompt.is_none()
+        {
+            if idle_worker_deadline.is_none() && !idle_worker_notified {
+                let timeout = weak_inner
+                    .upgrade()
+                    .and_then(|inner| *inner.idle_worker_notice_override.read().ok()?)
+                    .unwrap_or(Duration::from_secs(120));
+                idle_worker_since = Instant::now();
+                idle_worker_deadline = Some(idle_worker_since + timeout);
+            }
+        } else {
+            idle_worker_deadline = None;
+            idle_worker_notified = false;
         }
         let pause_settle_deadline = *entry
             .pause_idle_settle_deadline
@@ -4408,6 +4539,23 @@ async fn run_session_supervisor(
                 }
                 infer_handoff_if_idle(&entry, current_state);
             }
+            () = sleep_until_opt(idle_worker_deadline), if idle_worker_deadline.is_some() => {
+                idle_worker_deadline = None;
+                idle_worker_notified = true;
+                let task_id = entry.info.lock().expect("session info mutex poisoned").task_id.clone();
+                if let (Some(task_id), Some(lead), Some(inner)) = (task_id, entry.lead_session_id.as_ref(), weak_inner.upgrade()) {
+                    let svc = SessionService { inner };
+                    if !svc.is_run_pausing_or_paused(entry.run_id.as_ref())
+                        && entry.auto_submit_in_progress.load(Ordering::Acquire) == 0
+                        && entry.pending_lead_questions.lock().expect("questions mutex poisoned").is_empty()
+                        && bus.get_task_state(&task_id).await.ok().flatten().is_some_and(|state| state.status == TaskStatus::InProgress)
+                        && matches!(auto_submit_commit(&svc, &task_id, &entry.spec.workdir).await, Ok(None))
+                    {
+                        let seconds = idle_worker_since.elapsed().as_secs();
+                        svc.publish_runtime_message(lead, Some(&task_id), format!("worker {} da task {} está parado há {} s; pode estar esperando um comando em segundo plano. Pergunte ao worker ou veja com `octryx attach {}`.", entry.id, task_id, seconds, entry.id)).await;
+                    }
+                }
+            }
             () = sleep_until_opt(attention_deadline), if attention_deadline.is_some() && !attention_notified => {
                 attention_notified = true;
                 // Quem já digitou no terminal viu o pedido: alguns harnesses só mudam de estado
@@ -4667,6 +4815,8 @@ fn spawn_auto_submit_check(
     let token = token.to_string();
     let workdir = entry.spec.workdir.clone();
     let session_id = entry.id.clone();
+    let auto_submit_in_progress = Arc::clone(&entry.auto_submit_in_progress);
+    auto_submit_in_progress.fetch_add(1, Ordering::AcqRel);
     tokio::spawn(async move {
         // Carência: o hook `post-commit` ou a tool `submit` têm prioridade quando funcionam.
         tokio::time::sleep(AUTO_SUBMIT_GRACE).await;
@@ -4688,6 +4838,7 @@ fn spawn_auto_submit_check(
             Ok(None) => {}
             Err(err) => debug!(session = %session_id, error = %err, "checagem de entrega falhou"),
         }
+        auto_submit_in_progress.fetch_sub(1, Ordering::AcqRel);
     });
 }
 

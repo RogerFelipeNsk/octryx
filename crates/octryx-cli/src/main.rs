@@ -974,6 +974,13 @@ async fn run_signal_inner(
         return Ok(());
     }
     let reported: TaskSignalResult = serde_json::from_value(result)?;
+    if reported.already_received {
+        println!(
+            "task {} já recebido, em avaliação (rodada {})",
+            reported.task_id, reported.round
+        );
+        return Ok(());
+    }
     println!(
         "task {} sinalizada → {} (rodada {})",
         reported.task_id,

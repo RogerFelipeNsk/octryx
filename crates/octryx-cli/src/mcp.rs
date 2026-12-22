@@ -201,11 +201,16 @@ impl Server {
             token: token.to_string(),
             signal: TaskSignal::Submitted { commit, summary },
         };
-        self.daemon_call(
-            METHOD_TASK_SIGNAL,
-            serde_json::to_value(params).expect("TaskSignalParams"),
-        )
-        .await
+        let mut result = self
+            .daemon_call(
+                METHOD_TASK_SIGNAL,
+                serde_json::to_value(params).expect("TaskSignalParams"),
+            )
+            .await?;
+        if result.get("already_received").and_then(Value::as_bool) == Some(true) {
+            result["message"] = json!("já recebido, em avaliação");
+        }
+        Ok(result)
     }
 
     async fn whoami(&mut self) -> Result<WhoAmIResult, CallErr> {

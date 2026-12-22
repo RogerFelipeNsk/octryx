@@ -1143,6 +1143,8 @@ async fn idle_worker_does_not_deliver_the_commit_it_started_from() {
             )
             .await;
         assert!(created.get("error").is_none(), "{created:?}");
+        // O worker herda `TOK_OUT` do lead: o próximo token aparece no mesmo arquivo.
+        fs::write(&lead_token_path, "").unwrap();
         let spawned = rpc
             .call(
                 METHOD_AGENT_SPAWN,
@@ -1152,6 +1154,16 @@ async fn idle_worker_does_not_deliver_the_commit_it_started_from() {
         assert!(spawned.get("error").is_none(), "{spawned:?}");
         let spawned: AgentSpawnResult = serde_json::from_value(spawned["result"].clone()).unwrap();
         assert_eq!(git_in(&spawned.worktree, &["rev-parse", "HEAD"]), base);
+        let worker_token = wait_for_file(&lead_token_path).await;
+        let task_id = TaskId::new("T-REMOTE").unwrap();
+        let before = daemon.bus().get_task_state(&task_id).await.unwrap().unwrap();
+        let empty = rpc.call(METHOD_TASK_SIGNAL, serde_json::json!({
+            "token": worker_token, "signal": {"kind": "submitted", "commit": "HEAD"}
+        })).await;
+        assert_eq!(empty["error"]["code"], -32602, "{empty:?}");
+        let after = daemon.bus().get_task_state(&task_id).await.unwrap().unwrap();
+        assert_eq!(after.status, TaskStatus::InProgress);
+        assert_eq!(after.round, before.round);
 
         let submitted = async || -> Vec<String> {
             daemon
@@ -1195,4 +1207,130 @@ async fn idle_worker_does_not_deliver_the_commit_it_started_from() {
     })
     .await
     .unwrap();
+}
+
+async fn entrega_repetida_em(status: TaskStatus, diferente: bool) {
+    let data = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = repo_tmp.path();
+    init_git_repo(repo);
+    let agent = repo.join("agent.sh");
+    fs::write(&agent, "#!/bin/sh\nprintf %s \"$OCTRYX_SESSION_TOKEN\" > \"${TOK_OUT:-.octryx/token}\"\nsleep 60\n").unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(repo.join("octryx.toml"), format!("[notify]\ncommand = []\n[policy]\nworker_sandbox = \"none\"\n[agents.fake]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\", \"HOME\"]\n", agent.display())).unwrap();
+    let reviewer = data.path().join("reviewer.sh");
+    fs::write(
+        &reviewer,
+        "#!/bin/sh\nsleep 10\necho '{\"verdict\":\"approved\",\"summary\":\"ok\",\"items\":[]}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&reviewer, fs::Permissions::from_mode(0o755)).unwrap();
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data.path().to_path_buf(),
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    daemon
+        .sessions()
+        .set_reviewer_adapter_override(Arc::new(StubApproveReviewerAdapter(reviewer)));
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let token_path = data.path().join("lead.token");
+    let lead = rpc.call(METHOD_SESSION_SPAWN, serde_json::json!({"profile":"fake", "role":"lead", "workdir":repo, "session_id":"lead-c2", "env":{"PATH":std::env::var("PATH").unwrap_or_default(),"HOME":data.path(),"TOK_OUT":token_path},"cols":80,"rows":24})).await;
+    assert!(lead.get("error").is_none(), "{lead:?}");
+    let token = wait_for_file(&token_path).await;
+    let checks = if status == TaskStatus::Checking {
+        vec!["sleep 10"]
+    } else {
+        vec![]
+    };
+    let created = rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({"token":token,"task":{"id":"T-C2","goal":"teste","acceptance":["ok"],"allowed_paths":["src/**"],"checks":checks}})).await;
+    assert!(created.get("error").is_none(), "{created:?}");
+    // O worker herda `TOK_OUT` do lead.
+    fs::write(&token_path, "").unwrap();
+    let spawn = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({"token":token,"profile":"fake","task_id":"T-C2"}),
+        )
+        .await;
+    let worker: AgentSpawnResult = serde_json::from_value(spawn["result"].clone()).unwrap();
+    let worker_token = wait_for_file(&token_path).await;
+    let base = git_in(&worker.worktree, &["rev-parse", "HEAD"]);
+    fs::write(worker.worktree.join("src/lib.rs"), "// entrega\n").unwrap();
+    git_in(&worker.worktree, &["commit", "--quiet", "-am", "entrega"]);
+    let commit = git_in(&worker.worktree, &["rev-parse", "HEAD"]);
+    let request = |commit: &str| serde_json::json!({"token":worker_token,"signal":{"kind":"submitted","commit":commit}});
+    let first = rpc.call(METHOD_TASK_SIGNAL, request(&commit)).await;
+    assert!(first.get("error").is_none(), "{first:?}");
+    let id = TaskId::new("T-C2").unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if daemon
+                .bus()
+                .get_task_state(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == status
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = daemon.bus().get_task_state(&id).await.unwrap().unwrap();
+    let again = rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            request(if diferente { &base } else { &commit }),
+        )
+        .await;
+    if diferente {
+        assert!(again.get("error").is_some(), "{again:?}");
+    } else {
+        assert_eq!(again["result"]["already_received"], true);
+        assert_eq!(again["result"]["round"], before.round);
+        assert_eq!(
+            again["result"]["status"],
+            serde_json::to_value(status).unwrap()
+        );
+    }
+    let events = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-C2.submitted").unwrap(),
+            Some(1),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    let checking = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-C2.checking").unwrap(),
+            Some(1),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(checking.len(), 1);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn entrega_repetida_durante_checks() {
+    entrega_repetida_em(TaskStatus::Checking, false).await;
+}
+#[tokio::test]
+async fn entrega_repetida_durante_revisao() {
+    entrega_repetida_em(TaskStatus::Reviewing, false).await;
+}
+#[tokio::test]
+async fn entrega_diferente_durante_checks_recusada() {
+    entrega_repetida_em(TaskStatus::Checking, true).await;
 }
