@@ -71,6 +71,13 @@ impl Adapter for AntigravityAdapter {
         "antigravity"
     }
 
+    fn credential_paths(&self) -> &'static [&'static str] {
+        &[
+            ".gemini/oauth_creds.json",
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+        ]
+    }
+
     fn adapt_plan_for_os_sandbox(&self, plan: &mut SpawnPlan) {
         // O agy roda cada `run_command` no próprio seatbelt (grava perfis em
         // `~/.gemini/sandbox/profiles`), que não aninha no perfil do Octryx. Desliga o dele

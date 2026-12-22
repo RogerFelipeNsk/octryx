@@ -176,3 +176,161 @@ fn landlock_preserves_program_arguments_and_exit_code() {
     assert_eq!(output.status.code(), Some(23));
     assert_eq!(output.stdout, b"forwarded");
 }
+
+#[test]
+fn landlock_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_neighbor() {
+    use octryx_adapters::{
+        Adapter, ClaudeAdapter, SandboxKind, SandboxSpec, all_harness_credential_paths,
+        generate_landlock_rules, resolve_deny_read,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let work = temp.path().join("work");
+    let data = temp.path().join("data");
+    let scratch = temp.path().join("scratch");
+    for path in [&home, &work, &data, &scratch] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let default_files = [
+        ".ssh/id_example",
+        ".aws/credentials",
+        ".gnupg/secring",
+        ".netrc",
+        ".config/gh/hosts.yml",
+        ".docker/config.json",
+        ".npmrc",
+        ".git-credentials",
+        ".cargo/credentials.toml",
+    ];
+    // `.kube` fica propositalmente ausente para provar que pastas ausentes não derrubam o spawn.
+    let cred_files = all_harness_credential_paths();
+    for rel in default_files.iter().chain(cred_files.iter()) {
+        // Deixa `.local/share/kiro-cli/data.sqlite3` ausente também.
+        if *rel == ".local/share/kiro-cli/data.sqlite3" {
+            continue;
+        }
+        let full = home.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, "example-secret").unwrap();
+    }
+    let locked = home.join(".config/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let neighbor = home.join("vizinho.txt");
+    std::fs::write(&neighbor, "example-ok").unwrap();
+
+    let claude = ClaudeAdapter::new();
+    let mut cfg_deny = octryx_core::OctryxConfig::default()
+        .policy
+        .sandbox_deny_read;
+    cfg_deny.push("~/.config/locked/secret".to_string());
+    let allow_read = vec!["~/.npmrc".to_string()];
+
+    // 1. Worker Claude com ~/.npmrc liberado.
+    let worker_spec = SandboxSpec {
+        kind: SandboxKind::Worker,
+        workdir: work.clone(),
+        git: None,
+        home: home.clone(),
+        tmp_dirs: vec![scratch.clone()],
+        state_dirs: claude.sandbox_state_dirs(&home),
+        extra_writable: Vec::new(),
+        deny_read: resolve_deny_read(
+            SandboxKind::Worker,
+            &home,
+            Some(&claude),
+            &[],
+            &cfg_deny,
+            &allow_read,
+        ),
+        data_dir: data.clone(),
+    };
+    let worker_rules = generate_landlock_rules(&worker_spec).unwrap();
+    let worker_rules_path = rules_file(&temp, &worker_rules);
+    let mut worker_script = String::from("set -e\n");
+    for rel in [
+        ".claude/.credentials.json",
+        ".claude.json",
+        ".npmrc",
+        "vizinho.txt",
+    ] {
+        worker_script.push_str(&format!("cat '{}' >/dev/null\n", home.join(rel).display()));
+    }
+    worker_script.push_str(&format!(
+        "printf updated >> '{}'\n",
+        home.join(".claude/.credentials.json").display()
+    ));
+    for rel in default_files.iter().chain(cred_files.iter()) {
+        if *rel == ".local/share/kiro-cli/data.sqlite3"
+            || matches!(
+                *rel,
+                ".claude/.credentials.json" | ".claude.json" | ".claude/backups" | ".npmrc"
+            )
+        {
+            continue;
+        }
+        worker_script.push_str(&format!(
+            "if cat '{}' >/dev/null 2>&1; then echo 'LEU {}' >&2; exit 41; fi\n",
+            home.join(rel).display(),
+            rel
+        ));
+    }
+    let output = sh(&worker_rules_path, &worker_script);
+    assert!(
+        output.status.success(),
+        "worker landlock falhou ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // 2. Checks sem liberações: nega todas as credenciais e padrões, mas lê vizinho.
+    let checks_spec = SandboxSpec {
+        kind: SandboxKind::Checks,
+        workdir: work,
+        git: None,
+        home: home.clone(),
+        tmp_dirs: vec![scratch],
+        state_dirs: Vec::new(),
+        extra_writable: Vec::new(),
+        deny_read: resolve_deny_read(SandboxKind::Checks, &home, None, &[], &cfg_deny, &[]),
+        data_dir: data,
+    };
+    let checks_rules = generate_landlock_rules(&checks_spec).unwrap();
+    let checks_rules_path = rules_file(&temp, &checks_rules);
+    let mut checks_script = format!("set -e\ncat '{}' >/dev/null\n", neighbor.display());
+    for rel in default_files.iter().chain(cred_files.iter()) {
+        if *rel == ".local/share/kiro-cli/data.sqlite3" {
+            continue;
+        }
+        checks_script.push_str(&format!(
+            "if cat '{}' >/dev/null 2>&1; then echo 'CHECK LEU {}' >&2; exit 42; fi\n",
+            home.join(rel).display(),
+            rel
+        ));
+    }
+    let output = sh(&checks_rules_path, &checks_script);
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+    assert!(
+        output.status.success(),
+        "checks landlock falhou ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn landlock_skips_allowed_paths_that_vanished_before_launch() {
+    let temp = TempDir::new().unwrap();
+    let gone = temp.path().join("sumiu.tmp");
+    let mut read = system_reads();
+    read.push(gone.clone());
+    let path = rules_file(&temp, &rules(read, vec![], vec![gone]));
+    let output = sh(&path, "echo ok");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

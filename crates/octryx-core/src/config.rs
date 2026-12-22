@@ -123,6 +123,10 @@ impl OctryxConfig {
             "sandbox_writable = [\"~/.cursor\"]",
             "sandbox_writable = [\"~/.cursor\"] # Add the real agent state directory here if it differs.",
         )
+        .replace(
+            "sandbox_allow_read = []",
+            "sandbox_allow_read = [] # Exact paths (after expanding ~) removed from deny-read, e.g. [\"~/.npmrc\"].",
+        )
     }
 }
 
@@ -347,6 +351,9 @@ pub struct PolicyConfig {
     pub worker_sandbox: WorkerSandboxMode,
     /// Caminhos que o worker não pode ler dentro do sandbox de SO.
     pub sandbox_deny_read: Vec<String>,
+    /// Caminhos exatos removidos da lista de leituras negadas, após expandir `~`.
+    #[serde(default)]
+    pub sandbox_allow_read: Vec<String>,
 }
 
 /// Modo do sandbox de SO aplicado aos workers (`[policy] worker_sandbox`).
@@ -387,6 +394,20 @@ impl CodexSandboxMode {
     }
 }
 
+/// Caminhos padrão (relativos ao `HOME`) que o sandbox impede de ler.
+pub const DEFAULT_SANDBOX_DENY_READ: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".netrc",
+    ".config/gh",
+    ".kube",
+    ".docker/config.json",
+    ".npmrc",
+    ".git-credentials",
+    ".cargo/credentials.toml",
+];
+
 fn default_approval_timeout_seconds() -> u64 {
     120
 }
@@ -415,7 +436,11 @@ impl Default for PolicyConfig {
             approval_timeout_seconds: default_approval_timeout_seconds(),
             codex_lead_sandbox: CodexSandboxMode::default(),
             worker_sandbox: WorkerSandboxMode::default(),
-            sandbox_deny_read: v(&["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc"]),
+            sandbox_deny_read: DEFAULT_SANDBOX_DENY_READ
+                .iter()
+                .map(|path| format!("~/{path}"))
+                .collect(),
+            sandbox_allow_read: Vec::new(),
         }
     }
 }
@@ -476,6 +501,8 @@ mod tests {
         );
         assert_eq!(parsed.agents["cursor"].sandbox_writable, ["~/.cursor"]);
         assert!(template.contains("sandbox_writable = [\"~/.cursor\"] # Add the real agent state directory here if it differs."));
+        assert!(template.contains("sandbox_allow_read = [] # Exact paths (after expanding ~) removed from deny-read, e.g. [\"~/.npmrc\"]."));
+        assert!(parsed.policy.sandbox_allow_read.is_empty());
     }
 
     #[test]
@@ -484,7 +511,30 @@ mod tests {
         assert_eq!(defaults.policy.worker_sandbox, WorkerSandboxMode::Auto);
         assert_eq!(
             defaults.policy.sandbox_deny_read,
-            ["~/.ssh", "~/.aws", "~/.gnupg", "~/.netrc"]
+            [
+                "~/.ssh",
+                "~/.aws",
+                "~/.gnupg",
+                "~/.netrc",
+                "~/.config/gh",
+                "~/.kube",
+                "~/.docker/config.json",
+                "~/.npmrc",
+                "~/.git-credentials",
+                "~/.cargo/credentials.toml",
+            ]
+        );
+        assert!(defaults.policy.sandbox_allow_read.is_empty());
+        let parsed_allow = OctryxConfig::from_toml_str(
+            "[policy]\nsandbox_allow_read = [\"~/.npmrc\", \"~/.config/gh\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_allow.policy.sandbox_allow_read,
+            ["~/.npmrc", "~/.config/gh"]
+        );
+        assert!(
+            OctryxConfig::from_toml_str("[policy]\nsandbox_allow_read = \"~/.npmrc\"\n").is_err()
         );
         for (value, expected) in [
             ("auto", WorkerSandboxMode::Auto),

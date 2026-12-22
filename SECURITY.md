@@ -27,6 +27,8 @@ Notable limits include:
 
 - No isolation from other processes running as the same OS user.
 - No protection against broad permissions the user has already granted to a harness.
+- General disk reads outside the default deny list (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.config/gh`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.git-credentials`, `~/.cargo/credentials.toml`) and other harnesses' credential files remain readable unless added to `sandbox_deny_read`. Paths listed in `sandbox_allow_read` are explicitly reopened by exact path.
+- Credentials stored in the macOS Keychain are not covered by the OS sandbox.
 - Network access, CPU usage and cloud spend are not restricted by the OS sandbox.
 - On Linux, Landlock cannot express the regex rules of the macOS profile and protects paths by allowing their existing siblings at session start.
 - Windows is not supported.

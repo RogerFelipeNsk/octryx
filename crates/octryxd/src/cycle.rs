@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use octryx_adapters::{Adapter, SandboxKind, SandboxPath, SandboxSpec, cleanup, materialize};
+use octryx_adapters::{Adapter, SandboxKind, cleanup, materialize};
 use octryx_bus::{Clock, EventBus};
 use octryx_checks::runner::kill_process_group;
 use octryx_checks::{
@@ -35,8 +35,9 @@ use crate::guardrails::{
     TaskEpochHistory, dispatch_notification, evaluate_post_checks, evaluate_post_verdict_changes,
 };
 use crate::sandbox::{
-    DEFAULT_SANDBOX_EXEC, default_launcher_path, effective_home, expand_home_path, git_sandbox_env,
-    platform, remove_profile, resolve_worker_sandbox, write_profile, write_rules,
+    DEFAULT_SANDBOX_EXEC, WorkerSandboxSpecInput, default_launcher_path, effective_home,
+    git_sandbox_env, platform, remove_profile, resolve_worker_sandbox, sandbox_spec_for_worker,
+    write_profile, write_rules,
 };
 use crate::service::CoreService;
 use crate::sessions::{SessionError, SessionService, build_adapter};
@@ -85,7 +86,8 @@ fn prepare_cycle_sandbox(
     params: &CycleRunParams,
     kind: SandboxKind,
     env: &BTreeMap<String, String>,
-    state_dirs: Vec<SandboxPath>,
+    adapter: Option<&dyn Adapter>,
+    extra_writable: &[String],
     configure_git: bool,
 ) -> Result<Option<CycleSandbox>, String> {
     match params.config.policy.worker_sandbox {
@@ -115,29 +117,22 @@ fn prepare_cycle_sandbox(
     let mut effective_env: BTreeMap<String, String> = std::env::vars().collect();
     effective_env.extend(env.iter().map(|(key, value)| (key.clone(), value.clone())));
     let home = effective_home(&effective_env, &params.workdir);
-    let tmp_dirs = effective_env
+    let tmpdir = effective_env
         .get("TMPDIR")
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
-    let spec = SandboxSpec {
+        .map(Path::new);
+    let spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
         kind,
-        workdir: params.workdir.clone(),
+        workdir: &params.workdir,
         git: None,
-        home,
-        tmp_dirs,
-        state_dirs,
-        extra_writable: Vec::new(),
-        deny_read: params
-            .config
-            .policy
-            .sandbox_deny_read
-            .iter()
-            .map(|path| expand_home_path(path, &effective_home(&effective_env, &params.workdir)))
-            .collect(),
-        data_dir: params.data_dir.clone(),
-    };
+        home: &home,
+        tmpdir,
+        adapter,
+        extra_writable,
+        deny_read: &params.config.policy.sandbox_deny_read,
+        allow_read: &params.config.policy.sandbox_allow_read,
+        data_dir: &params.data_dir,
+    });
     let profile_tag = match kind {
         SandboxKind::Worker => "worker",
         SandboxKind::Reviewer => "reviewer",
@@ -754,7 +749,8 @@ async fn execute_checks_and_review(
         params,
         SandboxKind::Checks,
         &params.inherited_env,
-        Vec::new(),
+        None,
+        &[],
         true,
     );
     let checks_res = match sandbox {
@@ -1307,12 +1303,15 @@ async fn execute_reviewer_attempt(
             env_map.insert("HOME".to_string(), home);
         }
     }
-    let reviewer_home = effective_home(&env_map, &params.workdir);
+    let extra_writable = profile_info
+        .map(|(profile, _)| profile.sandbox_writable.as_slice())
+        .unwrap_or(&[]);
     let reviewer_sandbox = match prepare_cycle_sandbox(
         params,
         SandboxKind::Reviewer,
         &env_map,
-        adapter.sandbox_state_dirs(&reviewer_home),
+        Some(adapter),
+        extra_writable,
         true,
     ) {
         Ok(sandbox) => sandbox,
@@ -1687,7 +1686,7 @@ mod sandbox_tests {
 
         for kind in [SandboxKind::Checks, SandboxKind::Reviewer] {
             assert!(
-                prepare_cycle_sandbox(&params, kind, &BTreeMap::new(), Vec::new(), false)
+                prepare_cycle_sandbox(&params, kind, &BTreeMap::new(), None, &[], false)
                     .unwrap()
                     .is_none(),
                 "worker_sandbox=none não deve envolver {kind:?} em sandbox-exec"

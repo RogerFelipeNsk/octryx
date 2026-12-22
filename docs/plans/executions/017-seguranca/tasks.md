@@ -59,7 +59,7 @@
 
 - Padrão de `[policy] sandbox_deny_read` e `default_deny_read` ganham `~/.config/gh`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.git-credentials` e `~/.cargo/credentials.toml`. Um teste garante que as duas listas não divergem.
 - **Credenciais de outros harnesses.** Cada adapter declara as próprias num método do trait `Adapter` (caminhos relativos ao `HOME`):
-  - claude: `.claude/.credentials.json`, `.claude.json`
+  - claude: `.claude/.credentials.json`, `.claude.json`, `.claude/backups`
   - codex: `.codex/auth.json`
   - antigravity: `.gemini/oauth_creds.json`, `.gemini/antigravity-cli/antigravity-oauth-token`
   - kiro: `.kiro/secrets.json`, `Library/Application Support/kiro-cli/data.sqlite3`, `.local/share/kiro-cli/data.sqlite3` (e os `-wal` e `-shm`)

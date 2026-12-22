@@ -36,12 +36,38 @@ pub use marker::{comment_marker_line, contents_have_marker, json_marker_field};
 pub use plan::{FileLocation, PlannedFile, SpawnPlan, cleanup, explicit_shell, materialize};
 pub use sandbox::{
     GitWriteSet, LandlockRules, SandboxKind, SandboxPath, SandboxSpec, claude_json_state_regex,
-    default_deny_read, generate_landlock_rules, generate_profile,
+    default_deny_read, expand_home_path, generate_landlock_rules, generate_profile,
+    resolve_deny_read,
 };
 pub use spec::{
     DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MCP_TIMEOUT_SECS, PRE_EXEC_HOOK_TIMEOUT_SLACK_SECS,
     SessionSpec, approval_timeout_seconds, pre_exec_hook_timeout_secs,
 };
+
+/// Credenciais de harnesses sem adapter próprio (Cursor e Grok), relativas ao `HOME`.
+pub const GENERIC_HARNESS_CREDENTIAL_PATHS: &[&str] =
+    &[".config/cursor/auth.json", ".grok/auth.json"];
+
+/// Fonte única de todos os adapters dedicados conhecidos pelo Octryx.
+fn all_adapters() -> [Box<dyn Adapter + Send + Sync>; 4] {
+    [
+        Box::new(ClaudeAdapter::new()),
+        Box::new(CodexAdapter::new()),
+        Box::new(AntigravityAdapter::new()),
+        Box::new(KiroAdapter::new()),
+    ]
+}
+
+/// Todas as credenciais de harness conhecidas, relativas ao `HOME` (EXEC-017, T8).
+#[must_use]
+pub fn all_harness_credential_paths() -> Vec<&'static str> {
+    let mut paths = Vec::new();
+    for adapter in all_adapters() {
+        paths.extend_from_slice(adapter.credential_paths());
+    }
+    paths.extend_from_slice(GENERIC_HARNESS_CREDENTIAL_PATHS);
+    paths
+}
 
 /// Adapter conhecido pelo id canônico ou alias (`claude`, `agy`, …).
 ///

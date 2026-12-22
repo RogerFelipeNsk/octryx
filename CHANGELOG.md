@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SECURITY.md` with supported versions, private GitHub vulnerability reporting instructions and sandbox scope limits.
 - `CHANGELOG.md` following Keep a Changelog.
 - Build provenance attestations (`actions/attest-build-provenance`) generated for release tarballs before publishing.
+- `[policy] sandbox_allow_read` (default empty) to remove exact paths (after expanding `~`) from both `sandbox_deny_read` and cross-harness credential denials, including in the `octryx init` template.
 
 ### Changed
 
@@ -27,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - Updated `serde_json` to `1.0.157` and `rusqlite` to `0.41` (`libsqlite3-sys` `0.39.1`) to fix reported vulnerabilities, and moved `serde`/`pin-project-lite` off yanked versions. `chrono` (`RUSTSEC-2026-0543`, unmaintained notice) remains ignored with justification in `.cargo/audit.toml` and `deny.toml`.
+- Expanded default sandbox read denials (`[policy] sandbox_deny_read` and `default_deny_read`) to include `~/.config/gh`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.git-credentials` and `~/.cargo/credentials.toml`.
+- Denied reading other harnesses' credential files across workers, the oneshot reviewer and task checks (even when `sandbox_deny_read` is customized), while keeping each adapter's own credentials and paths under `sandbox_writable` readable for workers and reviewers. Documented that the macOS Keychain is not covered.
 
 ## [0.1.0] - 2026-12-19
 
