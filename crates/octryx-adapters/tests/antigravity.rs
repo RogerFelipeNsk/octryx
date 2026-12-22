@@ -132,13 +132,17 @@ fn spawn_plan_writes_agents_and_cleanup_restores_the_worktree() {
     .unwrap();
     assert_eq!(mcp["mcpServers"]["octryx"]["command"], "/opt/octryx bin");
     assert_eq!(mcp["mcpServers"]["octryx"]["timeout"], 300_000);
-    for slug in ["dispatch", "ask", "status", "pause", "end"] {
+    for slug in ["start", "dispatch", "ask", "status", "pause", "end"] {
         let skill = fs::read_to_string(
             workdir.join(format!(".agents/plugins/octryx/skills/{slug}/SKILL.md")),
         )
         .unwrap();
         assert!(skill.contains("# _octryx: sess-1"), "{slug}");
     }
+    let start =
+        fs::read_to_string(workdir.join(".agents/plugins/octryx/skills/start/SKILL.md")).unwrap();
+    assert!(start.contains("get_playbook"));
+    assert!(start.contains("octryx_octryx"));
     let dispatch =
         fs::read_to_string(workdir.join(".agents/plugins/octryx/skills/dispatch/SKILL.md"))
             .unwrap();

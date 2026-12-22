@@ -289,6 +289,7 @@ fn spawn_plan_sets_env_vars_and_skill_in_the_worktree() {
     assert_eq!(
         plan.git_exclude,
         vec![
+            ".agents/skills/octryx-start/".to_string(),
             ".agents/skills/octryx-dispatch/".to_string(),
             ".agents/skills/octryx-ask/".to_string(),
             ".agents/skills/octryx-status/".to_string(),
@@ -303,12 +304,14 @@ fn spawn_plan_sets_env_vars_and_skill_in_the_worktree() {
     );
 
     materialize(&plan, &spec).unwrap();
-    for slug in ["dispatch", "ask", "status", "pause", "end"] {
+    for slug in ["start", "dispatch", "ask", "status", "pause", "end"] {
         let skill =
             fs::read_to_string(workdir.join(format!(".agents/skills/octryx-{slug}/SKILL.md")))
                 .unwrap();
         assert!(skill.contains("# _octryx: sess-1"), "{slug}");
     }
+    let start = fs::read_to_string(workdir.join(".agents/skills/octryx-start/SKILL.md")).unwrap();
+    assert!(start.contains("get_playbook"));
     let dispatch =
         fs::read_to_string(workdir.join(".agents/skills/octryx-dispatch/SKILL.md")).unwrap();
     assert!(dispatch.contains("create_task"));

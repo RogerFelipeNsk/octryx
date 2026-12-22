@@ -4,6 +4,45 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Nome do arquivo opcional de playbook na raiz do projeto (ao lado de `octryx.toml`).
+pub const PLAYBOOK_FILE: &str = "octryx-playbook.md";
+
+/// Limite de tamanho do `octryx-playbook.md` em bytes (32 KiB, UTF-8).
+pub const PLAYBOOK_MAX_BYTES: usize = 32 * 1024;
+
+/// Modelo inicial de `octryx-playbook.md` criado por `octryx init` (sem efeito até editar).
+#[must_use]
+pub fn default_playbook_template() -> &'static str {
+    "\
+# Octryx Playbook
+
+<!--
+Arquivo opcional versionado com orientações do projeto para o lead (`/start`).
+Limite: 32 KiB (UTF-8). O playbook orienta o trabalho, mas não autoriza nada que
+a política (`octryx.toml`), o papel da sessão ou o humano neguem.
+Edite fora dos comentários HTML para ativar cada seção.
+
+## Perfil por tipo de tarefa
+- funcionalidade: <perfil>
+- correção: <perfil>
+- refatoração: <perfil>
+- revisão: <perfil>
+
+## Checks por área
+- `crates/**`: `cargo test --workspace`
+- `web/**`: `npm test`
+
+## Pastas proibidas
+- Não alterar `vendor/` nem arquivos gerados em `dist/`.
+- Não commitar segredos nem arquivos locais de ambiente.
+
+## Regras de merge
+- O merge da branch do worker é sempre decisão do humano.
+- Preferir branches curtas e tasks paralelas sem `allowed_paths` em comum.
+-->
+"
+}
+
 /// Configuração raiz de um repositório Octryx (`octryx.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

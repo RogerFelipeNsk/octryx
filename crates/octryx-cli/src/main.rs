@@ -393,12 +393,18 @@ async fn main() -> Result<()> {
             } else {
                 println!("run {run}:");
                 for mudanca in &mudancas {
-                    println!(
-                        "{}\n  antes:  {}\n  depois: {}",
-                        mudanca["chave"].as_str().unwrap_or_default(),
-                        mudanca["antes"],
-                        mudanca["depois"]
-                    );
+                    let chave = mudanca["chave"].as_str().unwrap_or_default();
+                    if chave == "playbook" {
+                        println!(
+                            "playbook: {}",
+                            mudanca["depois"].as_str().unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "{chave}\n  antes:  {}\n  depois: {}",
+                            mudanca["antes"], mudanca["depois"]
+                        );
+                    }
                 }
             }
             if aplicar && !mudancas.is_empty() {
@@ -825,16 +831,48 @@ fn run_init(force: bool, json: bool) -> Result<()> {
         }
     }
 
+    let playbook_target = cwd.join(octryx_core::config::PLAYBOOK_FILE);
+    let playbook_created = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&playbook_target)
+    {
+        Ok(mut file) => {
+            file.write_all(octryx_core::config::default_playbook_template().as_bytes())
+                .with_context(|| format!("falha ao gravar '{}'", playbook_target.display()))?;
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("falha ao criar '{}'", playbook_target.display()));
+        }
+    };
+
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "path": target.display().to_string(),
                 "overwritten": existed && force,
+                "playbook_path": playbook_target.display().to_string(),
+                "playbook_created": playbook_created,
             }))?
         );
     } else {
         println!("octryx.toml criado em {}", target.display());
+        if playbook_created {
+            println!(
+                "{} criado em {}",
+                octryx_core::config::PLAYBOOK_FILE,
+                playbook_target.display()
+            );
+        } else {
+            println!(
+                "{} já existe; mantido sem alterações",
+                octryx_core::config::PLAYBOOK_FILE
+            );
+        }
     }
     Ok(())
 }

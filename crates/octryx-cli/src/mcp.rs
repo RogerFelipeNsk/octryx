@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use anyhow::Result;
 use octryx_core::api::{
     ERR_FORBIDDEN, ERR_GUARDRAIL, ERR_INVALID_TOKEN, ERR_SESSION_EXITED, ERR_SESSION_NOT_FOUND,
-    ERR_SPAWN_FAILED, HandoffDoneParams, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_SPAWN,
-    METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_TASK_UPDATE_BASE,
-    METHOD_AGENT_WHOAMI, METHOD_EVENTS_WAIT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY,
-    METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_PAUSE, METHOD_TASK_SIGNAL, PauseReason,
-    RunPauseParams, SESSION_TOKEN_ENV, TaskSignal, TaskSignalParams, WhoAmIResult, tools,
+    ERR_SPAWN_FAILED, HandoffDoneParams, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK,
+    METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
+    METHOD_AGENT_TASK_UPDATE_BASE, METHOD_AGENT_WHOAMI, METHOD_EVENTS_WAIT, METHOD_INBOX_ACK,
+    METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_PAUSE,
+    METHOD_TASK_SIGNAL, PauseReason, RunPauseParams, SESSION_TOKEN_ENV, TaskSignal,
+    TaskSignalParams, WhoAmIResult, tools,
 };
 use octryx_core::{MessageKind, MessageRefs};
 use serde::Deserialize;
@@ -398,6 +399,7 @@ fn daemon_call(name: &str, args: &Value, token: &str) -> Result<(&'static str, V
             Ok((METHOD_AGENT_SPAWN, params))
         }
         tools::STATUS => Ok((METHOD_AGENT_STATUS, json!({ "token": token }))),
+        tools::GET_PLAYBOOK => Ok((METHOD_AGENT_PLAYBOOK, json!({ "token": token }))),
         tools::REPORT_PROGRESS => {
             let note = required_str(args, "note")?;
             Ok((
@@ -604,6 +606,10 @@ fn catalog_entry(name: &str) -> Option<Value> {
             "Sessões da run visíveis para esta sessão.",
             json!({ "type": "object", "properties": {} }),
         ),
+        tools::GET_PLAYBOOK => (
+            "Lê o playbook congelado da run (octryx-playbook.md) e os perfis disponíveis (somente lead).",
+            json!({ "type": "object", "properties": {} }),
+        ),
         tools::SUBMIT => (
             "Entrega da rodada: calcula git rev-parse HEAD no worktree da sessão e sinaliza submitted. O Core roda os checks e a revisão.",
             json!({
@@ -778,6 +784,13 @@ mod tests {
         assert_eq!(method, METHOD_RUN_END);
         assert_eq!(params["token"], "tok-lead");
         assert!(params.get("run_id").is_none() || params["run_id"].is_null());
+    }
+
+    #[test]
+    fn get_playbook_calls_agent_playbook_with_token() {
+        let (method, params) = daemon_call(tools::GET_PLAYBOOK, &json!({}), "tok-lead").unwrap();
+        assert_eq!(method, METHOD_AGENT_PLAYBOOK);
+        assert_eq!(params, json!({ "token": "tok-lead" }));
     }
 
     #[test]
