@@ -96,6 +96,12 @@ pub trait Adapter {
     /// próprio sandbox tem de desligá-lo, e o perfil de fora passa a garantir os limites.
     fn adapt_plan_for_os_sandbox(&self, _plan: &mut SpawnPlan) {}
 
+    /// Opções de linha de comando para `model` e `effort` do perfil. `None` quando o harness não
+    /// tem uma forma conhecida de recebê-las.
+    fn model_options(&self) -> Option<crate::ModelOptions> {
+        None
+    }
+
     /// Whether this harness accepts new input while a turn is busy.
     fn accepts_input_while_busy(&self) -> bool {
         false

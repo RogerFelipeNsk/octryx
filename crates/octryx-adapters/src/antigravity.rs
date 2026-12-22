@@ -40,14 +40,19 @@ fn skill_path(slug: &str) -> String {
 
 const HOOK_EVENTS: &[&str] = &["SessionStart", "PreInvocation", "PreToolUse", "Stop"];
 
-/// Padrões destrutivos expressáveis em `permissions.deny` do `--settings` do agy.
+/// Padrões destrutivos expressáveis em `permissions.deny` do `--settings` do agy, que casa por
+/// prefixo do comando. Regras no formato `Bash(...)` são ignoradas por ele (medido no 1.6.1).
 const AGY_DENY_RULES: &[&str] = &[
-    "Bash(git push *)",
-    "Bash(git reset --hard *)",
-    "Bash(git clean *)",
-    "Bash(git rebase *)",
-    "Bash(sudo *)",
+    "command(git push)",
+    "command(git reset --hard)",
+    "command(git clean)",
+    "command(git rebase)",
+    "command(sudo)",
 ];
+
+/// O `agy -p` nega comandos de terminal e, quando o modelo tenta um, sai com resposta vazia.
+const AGY_REVIEW_NOTE: &str = "\n\nVocê está em modo só leitura e sem terminal: não execute \
+comandos (nem git). Use apenas o diff acima e as ferramentas de leitura de arquivos.";
 
 /// Adapter interativo do `agy`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -100,6 +105,10 @@ impl Adapter for AntigravityAdapter {
             .into_iter()
             .map(|path| crate::sandbox::SandboxPath::Subpath(home.join(path)))
             .collect()
+    }
+
+    fn model_options(&self) -> Option<crate::ModelOptions> {
+        Some(crate::ModelOptions::FLAGS)
     }
 
     fn prepare(&self, spec: &SessionSpec) -> Result<SpawnPlan, AdapterError> {
@@ -221,7 +230,7 @@ impl Adapter for AntigravityAdapter {
         let schema = crate::oneshot::schema_file(verdict_schema_json)?;
         let mut args = vec![
             "-p".to_string(),
-            prompt.to_string(),
+            format!("{prompt}{AGY_REVIEW_NOTE}"),
             "--output-format".to_string(),
             "json".to_string(),
             "--mode".to_string(),
@@ -319,7 +328,14 @@ fn hooks_json(
         if matches!(*event, "PreToolUse" | "PreInvocation") {
             hook_cmd.insert("timeout".to_string(), json!(pre_exec_timeout_secs));
         }
-        group.insert((*event).to_string(), json!([Value::Object(hook_cmd)]));
+        // O agy só dispara `PreToolUse` com o comando dentro de `hooks`; na forma direta, usada
+        // pelos outros eventos, ele ignora o hook sem avisar (medido no 1.6.1).
+        let entry = if *event == "PreToolUse" {
+            json!({ "matcher": "*", "hooks": [Value::Object(hook_cmd)] })
+        } else {
+            Value::Object(hook_cmd)
+        };
+        group.insert((*event).to_string(), json!([entry]));
     }
     let mut root = serde_json::Map::new();
     root.insert("octryx".to_string(), Value::Object(group));

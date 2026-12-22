@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-22
+
+### Added
+
+- `model` and `effort` on `[agents.<name>]` profiles, applied to the lead, workers, resumed sessions and the reviewer for Claude Code, Codex, Antigravity and Kiro. Command-line flags still win.
+
+### Security
+
+- Antigravity sessions now go through `[policy]`: the pre-command hook was written in a form that `agy` silently ignores, so `deny_patterns` and `ask_patterns` did not apply to it. The fallback deny rules had the same problem.
+
+### Fixed
+
+- Claude Code workers no longer stop at the new "Trust this repository?" screen.
+- The Antigravity reviewer no longer returns an empty answer after trying to run a terminal command.
+
 ## [0.1.2] - 2026-12-22
 
 ### Changed
@@ -55,7 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.1.0

@@ -16,6 +16,7 @@ mod generic;
 mod hook;
 mod kiro;
 mod marker;
+mod model;
 mod oneshot;
 mod plan;
 mod sandbox;
@@ -33,6 +34,7 @@ pub use generic::GenericAdapter;
 pub use hook::{HookEvent, parse_hook};
 pub use kiro::{KIRO_TESTED_VERSION, KiroAdapter};
 pub use marker::{comment_marker_line, contents_have_marker, json_marker_field};
+pub use model::{EffortOption, ModelOptions, profile_model_args};
 pub use plan::{FileLocation, PlannedFile, SpawnPlan, cleanup, explicit_shell, materialize};
 pub use sandbox::{
     GitWriteSet, LandlockRules, SandboxKind, SandboxPath, SandboxSpec, claude_json_state_regex,

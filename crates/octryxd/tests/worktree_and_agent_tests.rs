@@ -1086,3 +1086,105 @@ with open(path, "w") as f:
 
     service.shutdown_all().await;
 }
+
+/// O modelo e o esforço do perfil chegam ao comando de cada harness, e a linha de comando vence.
+#[tokio::test]
+async fn profile_model_and_effort_reach_the_harness_command() {
+    let data_dir = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = repo_tmp.path();
+    init_git_repo_with_commit(repo);
+    let script = repo.join("fake-harness.sh");
+    fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut toml = String::from("[notify]\ncommand = []\n\n[policy]\nworker_sandbox = \"none\"\n");
+    for (name, adapter) in [
+        ("claude", "claude-code"),
+        ("codex", "codex"),
+        ("agy", "antigravity"),
+        ("kiro", "kiro"),
+        ("other", "pty-generic"),
+    ] {
+        toml.push_str(&format!(
+            "\n[agents.{name}]\ncommand = \"{}\"\nadapter = \"{adapter}\"\nmodel = \"m-1\"\neffort = \"high\"\nenv_allow = [\"PATH\"]\n",
+            script.display()
+        ));
+    }
+    fs::write(repo.join("octryx.toml"), toml).unwrap();
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+
+    let flags = ["--model", "m-1", "--effort", "high"];
+    for (sid, profile, extra, expected) in [
+        ("m-claude", "claude", vec![], flags),
+        ("m-agy", "agy", vec![], flags),
+        ("m-kiro", "kiro", vec![], flags),
+        (
+            "m-codex",
+            "codex",
+            vec![],
+            ["--model", "m-1", "-c", "model_reasoning_effort=\"high\""],
+        ),
+        (
+            "m-user",
+            "claude",
+            vec!["--model", "m-2"],
+            ["--effort", "high", "--model", "m-2"],
+        ),
+    ] {
+        let spawned = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": profile, "role": "worker", "workdir": repo,
+                    "session_id": sid, "extra_args": extra, "cols": 80, "rows": 24,
+                }),
+            )
+            .await;
+        assert!(spawned.get("error").is_none(), "{sid}: {spawned:?}");
+        let events = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse(&format!("agents.{sid}.spawned")).unwrap(),
+                None,
+                10,
+            )
+            .await
+            .unwrap();
+        let args: Vec<&str> = events[0].event.payload["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert!(args.ends_with(&expected), "{sid}: {args:?}");
+        assert_eq!(
+            args.iter().filter(|arg| **arg == "--model").count(),
+            1,
+            "{sid}: {args:?}"
+        );
+        rpc.call(
+            METHOD_SESSION_KILL,
+            serde_json::json!({ "session_id": sid, "grace_ms": 50 }),
+        )
+        .await;
+    }
+
+    let refused = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile": "other", "role": "worker", "workdir": repo,
+                "session_id": "m-other", "cols": 80, "rows": 24,
+            }),
+        )
+        .await;
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("não aceita `model`"), "{message}");
+    daemon.shutdown().await.unwrap();
+}
