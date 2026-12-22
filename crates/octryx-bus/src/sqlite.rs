@@ -28,7 +28,8 @@ use crate::error::BusError;
 use crate::sqlite_consumers::{
     FetchOutcome, handle_ack, handle_count_unread, handle_dismiss_inbox_event,
     handle_ensure_consumer, handle_nak, handle_next_pending_deadline, handle_pending_inbox_events,
-    handle_process_expired, handle_try_fetch_correlated, handle_unread_event_ids,
+    handle_process_expired, handle_remove_consumers, handle_try_fetch_correlated,
+    handle_unread_event_ids,
 };
 
 const DEFAULT_BROADCAST_CAPACITY: usize = 1024;
@@ -97,6 +98,10 @@ enum DbCommand {
         consumer: String,
         seq: u64,
         reply: oneshot::Sender<Result<(), BusError>>,
+    },
+    RemoveConsumers {
+        names: Vec<String>,
+        reply: oneshot::Sender<Result<usize, BusError>>,
     },
     GetEventById {
         id: EventId,
@@ -465,6 +470,15 @@ fn writer_loop(
                 if res.is_ok() {
                     bump_watch(&pending_watch_tx);
                 }
+                let _ = reply.send(res);
+            }
+            DbCommand::RemoveConsumers { names, reply } => {
+                let res = handle_remove_consumers(&mut conn, &names).map(|(removed, changed)| {
+                    if changed {
+                        bump_watch(&pending_watch_tx);
+                    }
+                    removed
+                });
                 let _ = reply.send(res);
             }
             DbCommand::GetEventById { id, reply } => {
@@ -1128,6 +1142,14 @@ impl EventBus for SqliteBus {
                 reply,
             })
             .await
+        })
+    }
+
+    fn remove_consumers(&self, names: &[String]) -> BoxFuture<'_, Result<usize, BusError>> {
+        let names = names.to_vec();
+        Box::pin(async move {
+            self.send_cmd(|reply| DbCommand::RemoveConsumers { names, reply })
+                .await
         })
     }
 

@@ -834,3 +834,122 @@ async fn submicrosecond_deadline_does_not_cause_duplicate_signal() {
     let _ = bus.process_expired().await.unwrap();
     assert_eq!(*pending_rx.borrow(), v1);
 }
+
+fn table_count(conn: &rusqlite::Connection, table: &str, col: &str, consumer: &str) -> i64 {
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM {table} WHERE {col} = ?1"),
+        rusqlite::params![consumer],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn remove_consumers_deletes_only_requested_and_preserves_events() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("octryx.db");
+    let clock = Arc::new(ManualClock::new(base_time()));
+    let bus = SqliteBus::open_with_clock(&db_path, clock).unwrap();
+    let pending_rx = bus.subscribe_pending_changes();
+
+    for name in ["c-del-1", "c-del-2", "c-keep"] {
+        bus.ensure_consumer(
+            name,
+            SubjectFilter::parse("msgs.>").unwrap(),
+            Duration::from_secs(60),
+            5,
+        )
+        .await
+        .unwrap();
+    }
+
+    let corr_id = EventId::new();
+    let ev_deferred = make_event("msgs.a", "msg", 1);
+    let ev_matched = EventBuilder::new(Subject::parse("msgs.b").unwrap(), "msg")
+        .correlation_id(corr_id)
+        .payload(serde_json::json!({ "n": 2 }))
+        .build_with_source(Participant::Core, EventId::new(), base_time());
+    bus.publish(ev_deferred).await.unwrap();
+    bus.publish(ev_matched).await.unwrap();
+
+    // c-del-1 e c-keep ficam com linha em pending e em inbox_deferred; c-del-2 fica com pending.
+    assert_eq!(
+        bus.fetch_correlated("c-del-1", Some(corr_id), 10, Duration::ZERO)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        bus.fetch_correlated("c-keep", Some(corr_id), 10, Duration::ZERO)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        bus.fetch("c-del-2", 10, Duration::ZERO)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let events_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(table_count(&conn, "consumers", "name", "c-del-1"), 1);
+    assert_eq!(table_count(&conn, "pending", "consumer", "c-del-1"), 1);
+    assert_eq!(
+        table_count(&conn, "inbox_deferred", "consumer", "c-del-1"),
+        1
+    );
+    assert_eq!(table_count(&conn, "pending", "consumer", "c-del-2"), 2);
+    assert_eq!(table_count(&conn, "consumers", "name", "c-keep"), 1);
+    assert_eq!(table_count(&conn, "pending", "consumer", "c-keep"), 1);
+    assert_eq!(
+        table_count(&conn, "inbox_deferred", "consumer", "c-keep"),
+        1
+    );
+
+    let v0 = *pending_rx.borrow();
+    let removed = bus
+        .remove_consumers(&[
+            "c-inexistente".to_string(),
+            "c-del-1".to_string(),
+            "c-del-2".to_string(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(removed, 2);
+    let v1 = *pending_rx.borrow();
+    assert!(v1 > v0, "remoção deve sinalizar mudança de pendências");
+
+    for gone in ["c-del-1", "c-del-2"] {
+        assert_eq!(table_count(&conn, "consumers", "name", gone), 0);
+        assert_eq!(table_count(&conn, "pending", "consumer", gone), 0);
+        assert_eq!(table_count(&conn, "inbox_deferred", "consumer", gone), 0);
+    }
+    assert_eq!(table_count(&conn, "consumers", "name", "c-keep"), 1);
+    assert_eq!(table_count(&conn, "pending", "consumer", "c-keep"), 1);
+    assert_eq!(
+        table_count(&conn, "inbox_deferred", "consumer", "c-keep"),
+        1
+    );
+    let events_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(events_after, events_before);
+
+    // Remover apenas inexistente ou lista vazia não é erro e não sinaliza mudança.
+    assert_eq!(
+        bus.remove_consumers(&["c-inexistente".to_string()])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(*pending_rx.borrow(), v1);
+    assert_eq!(bus.remove_consumers(&[]).await.unwrap(), 0);
+    assert_eq!(*pending_rx.borrow(), v1);
+}

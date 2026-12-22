@@ -1028,6 +1028,9 @@ impl EventBus for CountingBus {
     fn dismiss_inbox_event(&self, consumer: &str, seq: u64) -> BoxFuture<'_, Result<(), BusError>> {
         self.inner.dismiss_inbox_event(consumer, seq)
     }
+    fn remove_consumers(&self, names: &[String]) -> BoxFuture<'_, Result<usize, BusError>> {
+        self.inner.remove_consumers(names)
+    }
 }
 
 #[tokio::test]

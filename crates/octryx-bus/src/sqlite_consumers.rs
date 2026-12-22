@@ -663,6 +663,34 @@ pub(crate) fn handle_dismiss_inbox_event(
     Ok(())
 }
 
+/// Remove os consumers informados e suas linhas em `pending` e `inbox_deferred` na mesma transação.
+/// Retorna `(consumers_removidos, houve_mudanca_em_alguma_tabela)`.
+pub(crate) fn handle_remove_consumers(
+    conn: &mut Connection,
+    names: &[String],
+) -> Result<(usize, bool), BusError> {
+    if names.is_empty() {
+        return Ok((0, false));
+    }
+    let tx = conn.transaction()?;
+    let mut removed_consumers = 0usize;
+    let mut changed = false;
+    for name in names {
+        let pending = tx.execute("DELETE FROM pending WHERE consumer = ?1", params![name])?;
+        let deferred = tx.execute(
+            "DELETE FROM inbox_deferred WHERE consumer = ?1",
+            params![name],
+        )?;
+        let consumers = tx.execute("DELETE FROM consumers WHERE name = ?1", params![name])?;
+        removed_consumers += consumers;
+        if pending > 0 || deferred > 0 || consumers > 0 {
+            changed = true;
+        }
+    }
+    tx.commit()?;
+    Ok((removed_consumers, changed))
+}
+
 pub(crate) fn handle_ack(conn: &mut Connection, consumer: &str, seq: u64) -> Result<(), BusError> {
     let tx = conn.transaction()?;
     let _ = load_consumer(&tx, consumer)?;

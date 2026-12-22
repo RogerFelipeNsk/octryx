@@ -240,6 +240,16 @@ async fn start_daemon_inner(
             "sessões ativas anteriores marcadas como daemon_restart"
         );
     }
+    let cleaned_consumers = sessions
+        .cleanup_ended_run_consumers()
+        .await
+        .context("falha ao limpar consumidores de inbox de runs encerradas")?;
+    if cleaned_consumers > 0 {
+        tracing::info!(
+            cleaned_consumers,
+            "consumidores de inbox de runs encerradas removidos"
+        );
+    }
     let sessions_for_handle = sessions.clone();
     let ctx = ControlContext {
         service: CoreService::with_clock(Arc::clone(&bus), Arc::clone(&clock)),

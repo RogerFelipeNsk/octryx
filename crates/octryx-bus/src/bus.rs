@@ -142,8 +142,8 @@ pub trait EventBus: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<SessionInfo>, BusError>>;
 
     /// Retorna um receptor `watch` notificado sempre que o conjunto de entregas pendentes muda
-    /// (`fetch`, `ack`, `nak`, `dismiss_inbox_event` ou `process_expired` quando há advisory novo
-    /// ou entrega com prazo posterior à marca).
+    /// (`fetch`, `ack`, `nak`, `dismiss_inbox_event`, `remove_consumers` ou `process_expired`
+    /// quando há advisory novo ou entrega com prazo posterior à marca).
     fn subscribe_pending_changes(&self) -> watch::Receiver<u64>;
 
     /// Busca um evento persistido pelo seu `EventId` único.
@@ -217,6 +217,19 @@ pub trait EventBus: Send + Sync {
         Box::pin(async {
             Err(BusError::InvalidArgument(
                 "dismiss_inbox_event não suportado".to_string(),
+            ))
+        })
+    }
+
+    /// Remove os consumers informados e suas entradas em `pending` e `inbox_deferred` numa
+    /// transação, sinalizando a mudança de pendências quando alguma linha é removida.
+    /// Nomes inexistentes não são erro e o log `events` permanece intacto.
+    /// Retorna quantos registros foram removidos da tabela `consumers`.
+    fn remove_consumers(&self, names: &[String]) -> BoxFuture<'_, Result<usize, BusError>> {
+        let _ = names;
+        Box::pin(async {
+            Err(BusError::InvalidArgument(
+                "remove_consumers não suportado".to_string(),
             ))
         })
     }
