@@ -5319,6 +5319,20 @@ async fn run_session_supervisor(
     }
     remove_profile(entry.sandbox_profile_path.as_deref());
 
+    let ended_at = clock.now();
+    let reason = entry
+        .end_reason_override
+        .lock()
+        .expect("end_reason mutex poisoned")
+        .clone()
+        .unwrap_or_else(|| "exit".to_string());
+    // Antes do estado: quem lê `exited` já encontra o motivo e o horário.
+    {
+        let mut guard = entry.info.lock().expect("session info mutex poisoned");
+        guard.ended_at = Some(ended_at);
+        guard.end_reason = Some(reason.clone());
+    }
+
     if let Some(change) = detector.on_exit(exit_code) {
         let _ = apply_state_change(
             &entry,
@@ -5331,21 +5345,11 @@ async fn run_session_supervisor(
         .await;
     }
 
-    let ended_at = clock.now();
-    let reason = entry
-        .end_reason_override
-        .lock()
-        .expect("end_reason mutex poisoned")
-        .clone()
-        .unwrap_or_else(|| "exit".to_string());
-
     let task_id = {
         let mut guard = entry.info.lock().expect("session info mutex poisoned");
         let final_state = SessionState::Exited { code: exit_code };
         guard.state = final_state;
         guard.pid = None;
-        guard.ended_at = Some(ended_at);
-        guard.end_reason = Some(reason.clone());
         guard.attached_clients = 0;
         let _ = entry.state_watch_tx.send(final_state);
         guard.task_id.clone()

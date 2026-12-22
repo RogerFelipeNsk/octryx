@@ -21,4 +21,5 @@ trap 'rm -rf "$src"' EXIT
     -v octryx-linux-cargo:/octryx/cargo \
     -v octryx-linux-target:/octryx/target \
     -e CARGO_TARGET_DIR=/octryx/target -e CARGO_HOME=/octryx/cargo \
+    -e CARGO_INCREMENTAL=0 \
     "$image" sh -c 'cp -R --preserve=mode /octryx/host/. /octryx/src && exec "$@"' sh "$@"
