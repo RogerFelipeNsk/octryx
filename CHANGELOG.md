@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Destructive-command guard (`[policy] destructive_guard`, on by default): command hooks read the structure of shell commands and deny, ask or allow according to what would be deleted. It complements the patterns and the OS sandbox and replaces neither.
+- Approval requests show the resolved targets (`targets`, up to 5) in `octryx approvals` and in the launcher.
 - `octryx clean` lists managed worktrees with size, repository, branch, session and the reason each one is kept. `octryx clean --apply` asks for confirmation and removes only those that are finished, merged into the main branch and free of local changes. It never uses `--force`, never deletes branches and is refused from inside an agent session.
 - `octryx doctor` now warns about a daemon older than the installed binary, high daemon CPU, worktrees over 10 GiB and runs paused for more than 7 days.
 - `/start` gives the lead a way of working: it classifies the request (feature, fix, refactor, investigation or resume) and follows the steps for that kind. Without arguments it shows what is open and asks what to do. The lead does nothing when a session opens until you ask.
@@ -25,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The default `ask_patterns` no longer include the generic `rm -r` pattern, now covered by `destructive_guard`. Existing `octryx.toml` files are unchanged, and the `rm` deny pattern stays.
 - The lead now runs inside an OS sandbox by default. It can write in the project, its Git directory, temporary folders, build caches and the harness state, but not in the rest of your home or in other projects. Reads and network stay open. Use `--no-sandbox` for one run, `[policy] lead_writable` for extra folders or `lead_sandbox = "none"` to turn it off. Codex leads keep Codex's own sandbox.
 - `worker_sandbox = "auto"` now refuses to start workers, the reviewer and checks when the OS sandbox is unavailable, instead of continuing unsandboxed. To go back to running without the OS sandbox, set `worker_sandbox = "none"` in `octryx.toml`.
 - `[policy]`, `[notify]`, `[agents]` and `[roles]` are fixed when a run starts. If you edit them during a run, the run keeps the previous values and you and the lead are told once per change. The other sections are still read live.

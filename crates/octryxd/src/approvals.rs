@@ -247,6 +247,7 @@ pub(crate) struct HookAskContext {
     pub(crate) command_truncated: bool,
     pub(crate) workdir: String,
     pub(crate) rule: Option<String>,
+    pub(crate) targets: Vec<String>,
 }
 
 impl SessionService {
@@ -390,6 +391,7 @@ impl SessionService {
             command_truncated: ctx.command_truncated,
             workdir: ctx.workdir,
             rule: ctx.rule.clone(),
+            targets: ctx.targets,
             requested_at,
             expires_at,
             waiting_decision: false,
@@ -822,6 +824,7 @@ mod tests {
             command_truncated: truncated,
             workdir: "/repo".to_string(),
             rule: Some("rm -rf".to_string()),
+            targets: Vec::new(),
             requested_at: now,
             expires_at: now + ChronoDuration::seconds(120),
             waiting_decision: false,

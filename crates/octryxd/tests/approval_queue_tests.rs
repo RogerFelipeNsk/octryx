@@ -207,7 +207,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
                         "token": tok_a,
                         "harness": "claude-code",
                         "event": "PreToolUse",
-                        "payload": { "tool_name": "Bash", "tool_input": { "command": "rm -rf ./build" } },
+                        "payload": { "tool_name": "Bash", "tool_input": { "command": "rm -rf /nonexistent-octryx-outside/build" } },
                     }),
                 )
                 .await
@@ -217,7 +217,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
         let req1 = &list1.pending[0];
         assert_eq!(req1.session_id, spawned.session_id);
         assert_eq!(req1.tool, "Bash");
-        assert_eq!(req1.summary, "rm -rf ./build");
+        assert_eq!(req1.summary, "rm -rf /nonexistent-octryx-outside/build");
 
         let sock_path_c = daemon.socket_path().to_path_buf();
         let tok_c = token.clone();
@@ -250,12 +250,17 @@ env_allow = ["PATH", "TOKEN_OUT"]
         let notify_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let notify_raw = loop {
             let raw = fs::read_to_string(&notify_log).unwrap_or_default();
-            if raw.contains("rm -rf ./build") || tokio::time::Instant::now() >= notify_deadline {
+            if raw.contains("rm -rf /nonexistent-octryx-outside/build")
+                || tokio::time::Instant::now() >= notify_deadline
+            {
                 break raw;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        assert!(notify_raw.contains("rm -rf ./build"), "{notify_raw}");
+        assert!(
+            notify_raw.contains("rm -rf /nonexistent-octryx-outside/build"),
+            "{notify_raw}"
+        );
 
         // Aprovar o primeiro pedido libera o hook A com Allow.
         let approve_resp = conn_b
@@ -469,7 +474,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
                         "token": token,
                         "harness": "claude-code",
                         "event": "PreToolUse",
-                        "payload": { "tool_name": "Bash", "tool_input": { "command": "rm -rf ./tmp_dir" } },
+                        "payload": { "tool_name": "Bash", "tool_input": { "command": "rm -rf /nonexistent-octryx-outside/tmp_dir" } },
                     }),
                 )
                 .await
@@ -592,7 +597,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
                         "token": token,
                         "harness": "claude-code",
                         "event": "PreToolUse",
-                        "payload": { "tool_name": "Bash", "tool_input": { "command": "rm -rf ./tmp_dir" } },
+                        "payload": { "tool_name": "Bash", "tool_input": { "command": "rm -rf /nonexistent-octryx-outside/tmp_dir" } },
                     }),
                 )
                 .await
@@ -715,7 +720,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
 
         // Comando longo (abaixo de 16 KiB) aparece inteiro, com segredo mascarado e controles visíveis.
         let long_cmd = format!(
-            "rm -rf ./build # {}\n\x1b[31m{token}\x1b[0m FIM_EXATO",
+            "rm -rf /nonexistent-octryx-outside/build # {}\n\x1b[31m{token}\x1b[0m FIM_EXATO",
             "x".repeat(400)
         );
         let _ = conn
@@ -742,6 +747,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
         assert!(!req.command.contains(&token));
         assert_eq!(req.workdir, workdir.display().to_string());
         assert!(req.rule.is_some());
+        assert_eq!(req.targets, vec!["/nonexistent-octryx-outside/build"]);
         assert!(req.waiting_decision);
 
         // Notificação continua curta.
@@ -750,7 +756,10 @@ env_allow = ["PATH", "TOKEN_OUT"]
         assert!(notify_val["message"].as_str().unwrap().chars().count() <= 210);
 
         // Comando acima de 16 KiB é marcado como cortado e NÃO pode ser aprovado, só negado.
-        let huge_cmd = format!("rm -rf ./huge # {}", "y".repeat(17 * 1024));
+        let huge_cmd = format!(
+            "rm -rf /nonexistent-octryx-outside/huge # {}",
+            "y".repeat(17 * 1024)
+        );
         let _ = conn
             .call(
                 METHOD_HOOK_REPORT,
@@ -905,7 +914,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
         assert!(spawn_w2.get("error").is_none(), "{spawn_w2:?}");
         let tok2 = wait_for_file(&token_file, Duration::from_secs(5)).await;
 
-        let cmd = "rm -rf ./scope_dir";
+        let cmd = "rm -rf /nonexistent-octryx-outside/scope_dir";
         let cwd1 = workdir.display().to_string();
 
         // 1. Primeiro hook expira e fica aberto.
@@ -1006,7 +1015,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
                     "token": tok1,
                     "harness": "claude-code",
                     "event": "PreToolUse",
-                    "payload": { "cwd": cwd1, "tool_name": "Bash", "tool_input": { "command": "rm -rf ./scope_dir " } },
+                    "payload": { "cwd": cwd1, "tool_name": "Bash", "tool_input": { "command": "rm -rf /nonexistent-octryx-outside/scope_dir " } },
                 }),
             )
             .await["result"]
@@ -1190,7 +1199,7 @@ env_allow = ["PATH", "TOKEN_OUT", "DECIDE_OUT", "OCTRYX_CONTROL_SOCKET"]
                     "token": token,
                     "harness": "claude-code",
                     "event": "PreToolUse",
-                    "payload": { "cwd": workdir.display().to_string(), "tool_name": "Bash", "tool_input": { "command": "rm -rf ./open_before_restart" } },
+                    "payload": { "cwd": workdir.display().to_string(), "tool_name": "Bash", "tool_input": { "command": "rm -rf /nonexistent-octryx-outside/open_before_restart" } },
                 }),
             )
             .await;
@@ -1350,7 +1359,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
                         "token": tok_clone,
                         "harness": "claude-code",
                         "event": "PreToolUse",
-                        "payload": { "tool_name": "Bash", "tool_input": { "command": "rm -rf ./note_dir" } },
+                        "payload": { "tool_name": "Bash", "tool_input": { "command": "rm -rf /nonexistent-octryx-outside/note_dir" } },
                     }),
                 )
                 .await

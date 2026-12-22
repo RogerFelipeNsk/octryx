@@ -193,7 +193,7 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 | `[roles.reviewer]` | `profile`: which harness reviews each delivery |
 | `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run, `close_approved_after_minutes` (default 15, `0` = never) closes an idle worker after its task is approved |
 | `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
-| `[policy]` | `deny_patterns`, `ask_patterns`, `approval_timeout_seconds`, `lead_sandbox`, `lead_writable`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
+| `[policy]` | `deny_patterns`, `ask_patterns`, `destructive_guard`, `approval_timeout_seconds`, `lead_sandbox`, `lead_writable`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
 | `[ui]` | `prefix_key`, `open_workers`, `status_line` |
@@ -280,6 +280,14 @@ Before a worker runs a matching tool, a pre-execution hook asks the core. `[poli
 - **ask** — queued for a human;
 - **allow** — runs.
 
+With `[policy] destructive_guard = true` (the default, frozen per run), command hooks also read the structure of each shell command, including pipes, loops, subshells, heredocs and wrappers such as `sudo`, `xargs`, `timeout` and `bash -c`, and work out what it would delete:
+
+- **deny**: `/`, `HOME` and its ancestors, credential folders in `HOME`, any `.git`, the project or worktree root, and disk formatting;
+- **ask**: targets outside the project and temporary folders, targets that cannot be determined, uncommitted or untracked files in a lead's project, destructive git commands, and destructive calls to `terraform`, `kubectl`, `helm`, `docker`, `gh`, cloud CLIs, SQL clients and package registries. Commands that cannot be parsed also ask, except for a worker inside an active OS sandbox;
+- **allow**: a worker's own worktree, temporary folders, and files in a lead's project that are ignored or committed without changes.
+
+`deny_patterns` and `ask_patterns` still run, and the most restrictive decision wins. This is an early warning, not a security boundary: the OS sandbox enforces the real limits. It does not look inside project scripts (`make`, `npm run`, `bash scripts/x.sh`) or compiled programs, cannot see files that change between the check and the execution, and does not apply to sessions without a command hook (`pty-generic`).
+
 One exception to the harness-config rule: a plain read (`cat`, `head`, `tail`, `less`, `grep`, `rg`, …) of a Markdown file in those folders, such as `cat ~/.codex/RTK.md` from a global AGENTS.md, is allowed. A redirect, a write command, a non-Markdown file (`auth.json`, `settings.json`) or a `..` in the path keeps the deny.
 
 Claude Code sessions are stricter with `~/.claude`: they can read only their own project's memory (`projects/<project>/memory/`) and their own session's `tool-results/`, and only with the `Read`, `Grep` and `Glob` tools. A local read guard (`octryx hook claude-code ReadGuard`) checks each call without the daemon, resolves `..` and symlinks, and blocks when it fails or cannot decide (needs Claude Code 2.1.295 or newer to block on a crash or timeout). Shell commands that name `~/.claude` are blocked, but a path assembled at run time by a script is not detected. A search that starts in a folder containing `~/.claude`, such as your home directory, is blocked too.
@@ -292,7 +300,7 @@ octryx approve appr-1 --note "one-off checkout"
 octryx deny appr-1 --note "stay on the task branch"
 ```
 
-or with `Ctrl-] a` in the launcher (`y` / `n`). Each request stores and displays (`approval.list`, `octryx approvals`, and `--json`) the full command with known secrets masked and control characters shown visibly (`\n`, `\x1b`) up to 16 KiB, along with the working directory, matching rule, session, task, and timestamps. Commands above 16 KiB are truncated with a warning and can only be denied; system notifications stay short.
+or with `Ctrl-] a` in the launcher (`y` / `n`). Each request stores and displays (`approval.list`, `octryx approvals`, and `--json`) the full command with known secrets masked and control characters shown visibly (`\n`, `\x1b`) up to 16 KiB, along with the working directory, matching rule, resolved targets when identified by `destructive_guard` (up to 5), session, task, and timestamps. Commands above 16 KiB are truncated with a warning and can only be denied; system notifications stay short.
 
 With no decision before `approval_timeout_seconds` (default 120), the hook denies and tells the agent to wait for the runtime message without working around the denial, while the request stays open marked as waiting for a decision. Repeating the exact same command while a request is open denies with the same request ID without duplicating the request or notification. While a worker has an open approval request, its round and total task clocks pause for up to 24 hours.
 

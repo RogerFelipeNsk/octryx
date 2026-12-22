@@ -1480,6 +1480,9 @@ pub struct ApprovalRequest {
     pub workdir: String,
     /// Regra da política que pediu aprovação.
     pub rule: Option<String>,
+    /// Alvos resolvidos pelo analisador de comandos destrutivos (até 5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     /// Quando foi aberto.
     pub requested_at: DateTime<Utc>,
     /// Quando o hook deixa de esperar (o pedido permanece aberto aguardando decisão).
