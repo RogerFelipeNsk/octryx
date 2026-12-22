@@ -54,6 +54,12 @@ const EXCLUDE_BEGIN: &str = "# BEGIN octryx-workspace";
 const EXCLUDE_END: &str = "# END octryx-workspace";
 const MAX_DIFF_PROMPT_BYTES: usize = 64 * 1024;
 const DATA_DIR_ENV: &str = "OCTRYX_DATA_DIR";
+const REVIEWER_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+const REVIEWER_UNAVAILABLE_TIMEOUT: Duration = Duration::from_secs(21_600);
+
+fn reviewer_retry_matches(status: octryx_core::TaskStatus, current: u32, expected: u32) -> bool {
+    status == octryx_core::TaskStatus::Reviewing && current == expected
+}
 
 /// Parâmetros completos para executar o ciclo assíncrono após `task.signal(submitted)`.
 pub(crate) struct CycleRunParams {
@@ -842,7 +848,9 @@ async fn execute_checks_and_review(
             .list_task_events(&params.task_id)
             .await
             .unwrap_or_default();
-        let pause_intervals = params.sessions.run_pause_intervals(params.run_id.as_ref());
+        let pause_intervals = params
+            .sessions
+            .guardrail_pause_intervals(params.run_id.as_ref(), &params.task_id);
         let now = params.clock.now();
         let created_at = contract_created_at(core, &params.task_id)
             .await
@@ -885,7 +893,9 @@ async fn execute_checks_and_review(
         .list_task_events(&params.task_id)
         .await
         .unwrap_or_default();
-    let pause_intervals = params.sessions.run_pause_intervals(params.run_id.as_ref());
+    let pause_intervals = params
+        .sessions
+        .guardrail_pause_intervals(params.run_id.as_ref(), &params.task_id);
     let now = params.clock.now();
     let created_at = contract_created_at(core, &params.task_id)
         .await
@@ -981,6 +991,7 @@ async fn escalate_and_notify(
         warn!(task = %params.task_id, guardrail = %payload.guardrail, error = %err, "falha ao escalar task por guardrail");
         return;
     }
+    params.sessions.clear_reviewer_wait(&params.task_id);
     params
         .sessions
         .notify_lead_task_outcome(
@@ -1060,7 +1071,22 @@ async fn run_oneshot_review(
     let mut last_error = String::new();
     let mut accepted: Option<(Verdict, u32)> = None;
 
-    for attempt in 1..=max_attempts {
+    let (retry_interval, unavailable_timeout) = params
+        .sessions
+        .inner
+        .reviewer_retry_override
+        .read()
+        .expect("reviewer_retry_override rwlock poisoned")
+        .unwrap_or((REVIEWER_RETRY_INTERVAL, REVIEWER_UNAVAILABLE_TIMEOUT));
+    let mut unavailable_since = None;
+    let mut wait_guard = None;
+    let mut attempt = 0;
+    let mut unavailable_notified = false;
+    loop {
+        if attempt >= max_attempts {
+            break;
+        }
+        attempt += 1;
         match execute_reviewer_attempt(
             params,
             &*adapter,
@@ -1072,10 +1098,73 @@ async fn run_oneshot_review(
         .await
         {
             Ok(verdict) => {
+                drop(wait_guard.take());
                 accepted = Some((verdict, attempt));
                 break;
             }
             Err(err) => {
+                if let ReviewerAttemptError::Unavailable { reason, .. } = &err {
+                    if wait_guard.is_none() {
+                        wait_guard = Some(params.sessions.reviewer_wait(&params.task_id));
+                    }
+                    let since = *unavailable_since.get_or_insert_with(tokio::time::Instant::now);
+                    if !unavailable_notified {
+                        unavailable_notified = true;
+                        params.sessions.notify_lead_task_outcome(&params.worker_session_id, &params.task_id,
+                            "revisor temporariamente indisponível; a entrega está salva e não é preciso fazer nada", reason).await;
+                        dispatch_notification(
+                            &params.config.notify,
+                            "reviewer_unavailable",
+                            format!("Octryx: revisor indisponível para {}", params.task_id),
+                            "A entrega está salva e o Octryx tenta de novo sozinho; não é preciso fazer nada.",
+                        );
+                    }
+                    if tokio::time::Instant::now().duration_since(since) >= unavailable_timeout {
+                        escalate_reviewer_unavailable(core, params, round, reason.clone()).await;
+                        return;
+                    }
+                    let wait_until = (tokio::time::Instant::now() + retry_interval)
+                        .min(since + unavailable_timeout);
+                    loop {
+                        if params.cancel.load(std::sync::atomic::Ordering::SeqCst)
+                            || params
+                                .sessions
+                                .is_run_pausing_or_paused(params.run_id.as_ref())
+                        {
+                            return;
+                        }
+                        let task = core.get_task(&params.task_id).await.ok();
+                        if task.as_ref().is_none_or(|task| {
+                            !reviewer_retry_matches(task.status, task.round, round)
+                        }) {
+                            if task.is_some_and(|task| {
+                                matches!(
+                                    task.status,
+                                    octryx_core::TaskStatus::Cancelled
+                                        | octryx_core::TaskStatus::Approved
+                                        | octryx_core::TaskStatus::Escalated
+                                )
+                            }) {
+                                params.sessions.clear_reviewer_wait(&params.task_id);
+                            }
+                            return;
+                        }
+                        if tokio::time::Instant::now() >= wait_until {
+                            break;
+                        }
+                        let remaining =
+                            wait_until.saturating_duration_since(tokio::time::Instant::now());
+                        tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
+                    }
+                    if tokio::time::Instant::now() >= since + unavailable_timeout {
+                        escalate_reviewer_unavailable(core, params, round, reason.clone()).await;
+                        return;
+                    }
+                    attempt -= 1;
+                    continue;
+                }
+                drop(wait_guard.take());
+                unavailable_since = None;
                 warn!(
                     task = %params.task_id,
                     round,
@@ -1084,7 +1173,7 @@ async fn run_oneshot_review(
                     error = %err,
                     "tentativa de revisão oneshot retornou saída inválida"
                 );
-                last_error = err;
+                last_error = err.to_string();
             }
         }
     }
@@ -1117,6 +1206,7 @@ async fn run_oneshot_review(
                 warn!(task = %params.task_id, error = %err, "falha ao registrar approved");
                 return;
             }
+            params.sessions.clear_reviewer_wait(&params.task_id);
             dispatch_notification(
                 &params.config.notify,
                 "approved",
@@ -1138,7 +1228,9 @@ async fn run_oneshot_review(
                 .list_task_events(&params.task_id)
                 .await
                 .unwrap_or_default();
-            let pause_intervals = params.sessions.run_pause_intervals(params.run_id.as_ref());
+            let pause_intervals = params
+                .sessions
+                .guardrail_pause_intervals(params.run_id.as_ref(), &params.task_id);
             let now = params.clock.now();
             let history = TaskEpochHistory::from_task_events(
                 &prior_events,
@@ -1197,6 +1289,26 @@ async fn run_oneshot_review(
                 return;
             }
 
+            if params
+                .sessions
+                .get_live_pty(&params.worker_session_id)
+                .is_err()
+            {
+                params
+                    .sessions
+                    .notify_lead_task_outcome(
+                        &params.worker_session_id,
+                        &params.task_id,
+                        "precisa de alterações",
+                        &format!(
+                            "chame spawn_agent com task_id={}; feedback em .octryx/feedback.md",
+                            params.task_id
+                        ),
+                    )
+                    .await;
+                return;
+            }
+
             if !params
                 .sessions
                 .is_run_pausing_or_paused(params.run_id.as_ref())
@@ -1244,6 +1356,51 @@ async fn escalate_invalid_verdict(
     escalate_and_notify(core, params, &payload).await;
 }
 
+async fn escalate_reviewer_unavailable(
+    core: &CoreService,
+    params: &CycleRunParams,
+    round: u32,
+    reason: String,
+) {
+    let payload = TaskGuardrailPayload {
+        guardrail: "reviewer_unavailable".into(),
+        reason,
+        round,
+    };
+    escalate_and_notify(core, params, &payload).await;
+}
+
+#[derive(Debug)]
+enum ReviewerAttemptError {
+    Invalid {
+        exit_code: Option<i32>,
+        reason: String,
+    },
+    Unavailable {
+        exit_code: Option<i32>,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for ReviewerAttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid { exit_code, reason } | Self::Unavailable { exit_code, reason } => {
+                write!(f, "código de saída {exit_code:?}: {reason}")
+            }
+        }
+    }
+}
+
+impl From<String> for ReviewerAttemptError {
+    fn from(reason: String) -> Self {
+        Self::Invalid {
+            exit_code: None,
+            reason,
+        }
+    }
+}
+
 async fn execute_reviewer_attempt(
     params: &CycleRunParams,
     adapter: &(dyn Adapter + Send + Sync),
@@ -1251,7 +1408,7 @@ async fn execute_reviewer_attempt(
     prompt: &str,
     schema_json: &str,
     timeout: Duration,
-) -> Result<Verdict, String> {
+) -> Result<Verdict, ReviewerAttemptError> {
     let rev_sid = SessionId::new(format!("rev-{}", Uuid::new_v4().simple()))
         .map_err(|err| format!("session_id de revisor inválido: {err}"))?;
     let session_dir = params.data_dir.join("sessions").join(rev_sid.as_str());
@@ -1289,7 +1446,7 @@ async fn execute_reviewer_attempt(
         Ok(p) => p,
         Err(err) => {
             let _ = fs::remove_dir_all(&session_dir);
-            return Err(format!("oneshot_plan falhou: {err}"));
+            return Err(format!("oneshot_plan falhou: {err}").into());
         }
     };
 
@@ -1304,7 +1461,7 @@ async fn execute_reviewer_attempt(
     if let Err(err) = materialize(&plan, &spec) {
         let _ = cleanup(&plan, &spec);
         let _ = fs::remove_dir_all(&session_dir);
-        return Err(format!("materialize do revisor falhou: {err}"));
+        return Err(format!("materialize do revisor falhou: {err}").into());
     }
 
     let mut env_map = plan.env.clone();
@@ -1356,7 +1513,7 @@ async fn execute_reviewer_attempt(
         Err(err) => {
             let _ = cleanup(&plan, &spec);
             let _ = fs::remove_dir_all(&session_dir);
-            return Err(format!("falha ao preparar sandbox do revisor: {err}"));
+            return Err(format!("falha ao preparar sandbox do revisor: {err}").into());
         }
     };
 
@@ -1379,12 +1536,30 @@ async fn execute_reviewer_attempt(
         let _ = fs::remove_dir_all(&session_dir);
     }
 
-    let (exit_ok, stdout, stderr) = run_res?;
-    if !exit_ok {
-        return Err(format!(
-            "processo revisor terminou com erro (stderr: {})",
-            stderr.trim()
-        ));
+    let (exit_code, stdout, stderr) = run_res?;
+    let output_error = octryx_adapters::reviewer_error_message(&stdout, &stderr);
+    let envelope_error = serde_json::from_str::<serde_json::Value>(&stdout)
+        .ok()
+        .and_then(|value| value.get("is_error").and_then(serde_json::Value::as_bool))
+        == Some(true);
+    if exit_code != Some(0) || envelope_error {
+        let reason =
+            output_error.unwrap_or_else(|| "processo revisor terminou sem motivo informado".into());
+        let reason = crate::policy::sanitize_summary(&reason, None);
+        let reason: String = reason
+            .chars()
+            .rev()
+            .take(500)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let unavailable = octryx_adapters::reviewer_temporarily_unavailable(&reason);
+        return Err(if unavailable {
+            ReviewerAttemptError::Unavailable { exit_code, reason }
+        } else {
+            ReviewerAttemptError::Invalid { exit_code, reason }
+        });
     }
 
     let raw_json = adapter
@@ -1393,7 +1568,9 @@ async fn execute_reviewer_attempt(
     let verdict: Verdict = serde_json::from_str(&raw_json)
         .map_err(|err| format!("veredito JSON inválido contra schema Verdict: {err}"))?;
     if verdict.summary.trim().is_empty() {
-        return Err("veredito inválido: campo 'summary' vazio".to_string());
+        return Err("veredito inválido: campo 'summary' vazio"
+            .to_string()
+            .into());
     }
     Ok(verdict)
 }
@@ -1405,7 +1582,7 @@ async fn run_oneshot_subprocess(
     timeout: Duration,
     active_pgids: &Arc<Mutex<Vec<u32>>>,
     wrapper: Option<&CommandWrapper>,
-) -> Result<(bool, String, String), String> {
+) -> Result<(Option<i32>, String, String), String> {
     let mut cmd = if let Some(wrapper) = wrapper {
         let mut cmd = tokio::process::Command::new(&wrapper.program);
         let program = crate::sandbox::resolve_program_for_wrapper(
@@ -1498,7 +1675,7 @@ async fn run_oneshot_subprocess(
 
     let stdout = stdout_task.await.unwrap_or_default();
     let stderr = stderr_task.await.unwrap_or_default();
-    Ok((status.success(), stdout, stderr))
+    Ok((status.code(), stdout, stderr))
 }
 
 fn verdict_schema_json() -> Result<String, SessionError> {
@@ -1689,6 +1866,52 @@ mod sandbox_tests {
     use octryx_bus::{SqliteBus, SystemClock};
     use octryx_core::WorkerSandboxMode;
     use octryx_core::config::AgentProfile;
+
+    #[test]
+    fn reviewer_retry_requires_same_round() {
+        assert!(reviewer_retry_matches(
+            octryx_core::TaskStatus::Reviewing,
+            2,
+            2
+        ));
+        assert!(!reviewer_retry_matches(
+            octryx_core::TaskStatus::Reviewing,
+            3,
+            2
+        ));
+        assert!(!reviewer_retry_matches(
+            octryx_core::TaskStatus::Approved,
+            2,
+            2
+        ));
+    }
+
+    #[tokio::test]
+    async fn reviewer_failure_preserves_tail_and_small_environment_values() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut params, profile) = kiro_reviewer_params(root.path(), WorkerSandboxMode::None);
+        params.inherited_env.insert("FLAG".into(), "1".into());
+        let message = format!("{} erro 1", "á".repeat(510));
+        fs::write(
+            &profile.command,
+            format!("#!/bin/sh\nprintf '%s' '{message}'\nexit 3\n"),
+        )
+        .unwrap();
+        let adapter = octryx_adapters::KiroAdapter;
+        let error = execute_reviewer_attempt(
+            &params,
+            &adapter,
+            Some((&profile, true)),
+            "",
+            "{}",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("erro 1"), "{error}");
+        assert!(!error.contains(&"á".repeat(510)), "{error}");
+    }
 
     #[test]
     fn worker_sandbox_none_leaves_checks_and_reviewer_unwrapped() {

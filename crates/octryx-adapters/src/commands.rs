@@ -103,6 +103,7 @@ Fluxo:
 6. Depois de approved, o merge da branch do worker é humano: avise o usuário com a branch e o resumo.
 
 Regras:
+- Se um worker agy relatar falha do sandbox interno, a orientação da skill dele (`BypassSandbox: true`, só com sandbox do Octryx ativo) é correta; não a proíba.
 - Não monitore o worker por ps, CPU, tela ou arquivos do worktree dele. CPU baixa é o modelo pensando, não travamento. Use status (sessões e estados) e as mensagens.
 - Não estime tempo decorrido de cabeça: use os horários das mensagens e de status.
 - Mensagens que você manda a um worker ocupado só chegam quando ele fica ocioso. Não repita a mesma mensagem.
@@ -135,5 +136,7 @@ mod briefing_tests {
         assert!(worker.contains("teste mais estreito"));
         assert!(worker.contains("commite o progresso"));
         assert!(lead.contains("perto do limite"));
+        assert!(lead.contains("falha do sandbox interno"));
+        assert!(lead.contains("BypassSandbox: true"));
     }
 }

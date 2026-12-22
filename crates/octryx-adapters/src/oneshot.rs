@@ -1,12 +1,59 @@
 //! Plano e extração da saída do revisor oneshot (Fase 4a).
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use serde_json::Value;
 
 use crate::error::AdapterError;
 use crate::plan::{FileLocation, PlannedFile};
 use crate::spec::SessionSpec;
+
+/// Extrai o motivo de falha emitido pelo harness.
+pub fn reviewer_error_message(stdout: &str, stderr: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(stdout.trim()).ok();
+    if let Some(value) = value.as_ref()
+        && value.get("is_error").and_then(Value::as_bool) == Some(true)
+        && let Some(result) = value.get("result").and_then(Value::as_str)
+    {
+        return Some(result.to_string());
+    }
+    for line in stdout.lines().rev() {
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            let kind = value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if kind == "error" || kind == "turn.failed" {
+                let error = value.get("error");
+                if let Some(msg) = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| error.and_then(Value::as_str))
+                    .or_else(|| error.and_then(|e| e.get("message")).and_then(Value::as_str))
+                {
+                    return Some(msg.to_string());
+                }
+            }
+        }
+    }
+    if !stderr.trim().is_empty() {
+        return Some(stderr.trim().to_string());
+    }
+    stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty() && serde_json::from_str::<Value>(line).is_err())
+        .map(|s| s.trim().to_string())
+}
+
+/// Detecta apenas indisponibilidade temporária do provedor.
+pub fn reviewer_temporarily_unavailable(message: &str) -> bool {
+    static UNAVAILABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)hit your .{0,30}limit|usage limit|rate.?limit|too many requests|\b(429|529)\b|quota (exceeded|exhausted)|resource_exhausted|overloaded|cota (esgotada|excedida)").expect("regex válida")
+    });
+    UNAVAILABLE.is_match(message)
+}
 
 /// Nome do schema gravado em `session_dir`.
 pub(crate) const VERDICT_SCHEMA_FILE: &str = "verdict.schema.json";

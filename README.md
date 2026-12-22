@@ -176,7 +176,7 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
 | `[ui]` | `prefix_key`, `open_workers`, `status_line` |
-| `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`); `command = []` turns notifications off |
+| `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`, `needs_attention`, `reviewer_unavailable`); `command = []` turns notifications off |
 | `[daemon]` | `idle_shutdown_minutes` |
 
 ### Model and effort per profile
@@ -215,7 +215,7 @@ A worker delivers by committing. The `post-commit` hook (or the MCP tool `submit
 3. Checks pass → a **oneshot reviewer** (read-only tools) writes a verdict.
 4. `approved` → the task is done. `changes_requested` → another round. Too many rounds, no progress, oscillation or a time budget → **escalated** to the human.
 
-`octryx task show TASK-101` prints the projected state plus the last checks and verdict. `octryx task status TASK-101` is the short form. `octryx task create -f example/task.json`, `octryx task assign`, `octryx task cancel` and `octryx task resume TASK-101 --reason "retry after fixing the blocker"` are the human-side commands. Resume is limited to `ESCALATED` and `BLOCKED` tasks; it starts a new guardrail epoch.
+`octryx task show TASK-101` prints the projected state plus the last checks and verdict. `octryx task status TASK-101` is the short form. `octryx task create -f example/task.json`, `octryx task assign`, `octryx task cancel` and `octryx task resume TASK-101 --reason "retry after fixing the blocker"` are the human-side commands. Resume is limited to `ESCALATED` and `BLOCKED` tasks; it starts a new guardrail epoch. If only the review failed and the delivered commit is unchanged, resume repeats just the review.
 
 ## Pause, resume and end
 
@@ -338,7 +338,7 @@ On macOS, Octryx wraps every worker, oneshot reviewer and task check with `sandb
 
 The git directory of the repository is closed too, even when it sits under a writable root such as `/tmp`: only the worker's own branch ref, its reflog, its worktree folder, `objects/` and the lock above are reopened.
 
-macOS does not nest Seatbelt profiles, so harnesses that sandbox their own commands are adjusted inside the Octryx profile. Codex workers start with `-s danger-full-access`. agy gets `enableTerminalSandbox: false` in `--settings`. agy 1.6.1 ignores that key: its first command attempt fails while it sets up its own sandbox, then it retries in its bypass mode, still inside the Octryx profile.
+macOS does not nest Seatbelt profiles, so harnesses that sandbox their own commands are adjusted inside the Octryx profile. Codex workers start with `-s danger-full-access`. agy gets `enableTerminalSandbox: false` in `--settings`. agy 1.6.1 ignores that key: workers are told to run commands in its bypass mode, still inside the Octryx profile.
 
 Kiro uses a session agent in `.kiro/agents/octryx-<role>.json` in the worktree, in the Kiro V3 native format. Octryx removes it at session end and does not write agent or trust settings under `~/.kiro/`. On resume, Kiro reuses the agent stored in the conversation, so the file name is per role; Octryx waits for Kiro to release the previous conversation before resuming it.
 

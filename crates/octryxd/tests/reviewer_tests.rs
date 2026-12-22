@@ -69,6 +69,16 @@ impl RpcClient {
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {
+        let result = self.call_raw(method, params).await;
+        assert!(
+            result.get("error").is_none(),
+            "RPC {method}: {}",
+            result["error"]
+        );
+        result
+    }
+
+    async fn call_raw(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         let req = serde_json::json!({
@@ -240,6 +250,41 @@ async fn wait_task_terminal(
     }
     let final_st = daemon.bus().get_task_state(task_id).await.unwrap();
     panic!("task {task_id} não chegou em {expected:?}; estado atual: {final_st:?}");
+}
+
+async fn submit_review_task(
+    rpc: &mut RpcClient,
+    lead: &str,
+    tok_file: &Path,
+    id: &str,
+) -> AgentSpawnResult {
+    rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({"token":lead,"task":{"id":id,"goal":"review retry test","acceptance":["ok"],"allowed_paths":["src/**"]}})).await;
+    let _ = fs::write(tok_file, "");
+    let result = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({"token":lead,"profile":"custom","task_id":id}),
+        )
+        .await;
+    let spawned: AgentSpawnResult = serde_json::from_value(result["result"].clone()).unwrap();
+    let worker_token = wait_for_file(tok_file).await;
+    fs::write(
+        spawned.worktree.join("src/lib.rs"),
+        "pub fn v() -> i32 { 10 }\n",
+    )
+    .unwrap();
+    git_in(&spawned.worktree, &["add", "src/lib.rs"]);
+    git_in(
+        &spawned.worktree,
+        &["commit", "--quiet", "-m", "review retry test"],
+    );
+    let commit = git_in(&spawned.worktree, &["rev-parse", "HEAD"]);
+    rpc.call(
+        METHOD_TASK_SIGNAL,
+        serde_json::json!({"token":worker_token,"signal":{"kind":"submitted","commit":commit}}),
+    )
+    .await;
+    spawned
 }
 
 #[tokio::test]
@@ -767,6 +812,519 @@ else:
     assert_eq!(ap_payload.attempts, 3);
 
     daemon.shutdown().await.unwrap();
+}
+
+struct ReviewFixture {
+    _data: TempDir,
+    _out: TempDir,
+    _repo: TempDir,
+    daemon: octryxd::DaemonHandle,
+    rpc: RpcClient,
+    lead: String,
+    token_file: PathBuf,
+    mode: PathBuf,
+    count: PathBuf,
+    worker: Option<AgentSpawnResult>,
+}
+
+impl ReviewFixture {
+    async fn new(interval: Duration, timeout: Duration) -> Self {
+        let data = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        init_git_repo(repo.path());
+        let agent = repo.path().join("agent.py");
+        write_fake_sleep_agent(&agent);
+        fs::write(repo.path().join("octryx.toml"), format!("[notify]\ncommand = []\n\n[pause]\ngrace_seconds = 1\n\n[guardrails]\ninvalid_verdict_threshold = 3\n\n[agents.custom]\ncommand = {:?}\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\"]\n", agent.display().to_string())).unwrap();
+        let mode = data.path().join("mode");
+        let count = out.path().join("count");
+        let script = data.path().join("reviewer.py");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+mode = open({mode:?}).read().strip()
+n = int(open({count:?}).read().strip() or "0") + 1
+open({count:?}, "w").write(str(n))
+if mode == "changes":
+    print(json.dumps({{"envelope": {{"verdict": "changes_requested", "summary": "corrigir", "items": []}}}}))
+    sys.exit(0)
+if mode == "plain_error":
+    print("falha qualquer")
+    sys.exit(3)
+if mode == "always_limit" or (mode == "limit_once" and n == 1):
+    print(json.dumps({{"is_error": True, "result": "rate limit 429"}}))
+else:
+    print(json.dumps({{"envelope": {{"verdict": "approved", "summary": "ok", "items": []}}}}))
+"#,
+                mode = mode.display().to_string(),
+                count = count.display().to_string()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon = start_daemon(DaemonConfig {
+            data_dir: data.path().to_path_buf(),
+            rebuild_projections: false,
+        })
+        .await
+        .unwrap();
+        daemon
+            .sessions()
+            .set_reviewer_adapter_override(Arc::new(ScriptReviewerAdapter {
+                script,
+                inspect_log: out.path().join("inspect"),
+                extra_env: BTreeMap::new(),
+            }));
+        daemon
+            .sessions()
+            .set_reviewer_retry_override(interval, timeout);
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let token_file = out.path().join("token");
+        rpc.call(METHOD_SESSION_SPAWN, serde_json::json!({"profile":"custom", "role":"lead", "workdir":repo.path(), "session_id":"lead-inv", "env":{"PATH":std::env::var("PATH").unwrap_or_default(),"TOK_OUT":token_file.display().to_string()}, "cols":80,"rows":24})).await;
+        let lead = wait_for_file(&token_file).await;
+        Self {
+            _data: data,
+            _out: out,
+            _repo: repo,
+            daemon,
+            rpc,
+            lead,
+            token_file,
+            mode,
+            count,
+            worker: None,
+        }
+    }
+    async fn submit(&mut self, mode: &str, id: &str) {
+        fs::write(&self.mode, mode).unwrap();
+        fs::write(&self.count, "0").unwrap();
+        self.worker =
+            Some(submit_review_task(&mut self.rpc, &self.lead, &self.token_file, id).await);
+    }
+    async fn wait_first(&self) {
+        for _ in 0..300 {
+            if fs::read_to_string(&self.count).unwrap_or_default().trim() == "1" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("revisor não iniciou");
+    }
+}
+
+#[tokio::test]
+async fn reviewer_resume_approves_without_new_worker() {
+    let mut f = ReviewFixture::new(Duration::from_millis(20), Duration::from_secs(2)).await;
+    let id = "T-REVIEW-RESUME";
+    f.submit("plain_error", id).await;
+    let task_id = TaskId::new(id).unwrap();
+    wait_task_terminal(&f.daemon, &task_id, TaskStatus::Escalated).await;
+    fs::write(&f.mode, "approved").unwrap();
+    f.rpc
+        .call(
+            "task.resume",
+            serde_json::json!({"task_id": id, "reason": "retomar"}),
+        )
+        .await;
+    wait_task_terminal(&f.daemon, &task_id, TaskStatus::Approved).await;
+    let events = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-REVIEW-RESUME.*").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event.event_type == "review_resumed")
+            .count(),
+        1
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event.event_type == "resumed")
+    );
+    let workers = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("agents.*.spawned").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(workers.len(), 2);
+    let messages = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("msgs.lead-inv").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap();
+    assert!(messages.iter().any(|event| {
+        let payload = event.event.payload.to_string();
+        payload.contains("revisão") && payload.contains("não suba worker")
+    }));
+    f.daemon.shutdown().await.unwrap();
+}
+
+async fn reviewer_resume_with_changed_worktree(commit_change: bool) {
+    let mut f = ReviewFixture::new(Duration::from_millis(20), Duration::from_secs(2)).await;
+    let id = "T-REVIEW-CHANGED";
+    f.submit("plain_error", id).await;
+    let task = TaskId::new(id).unwrap();
+    wait_task_terminal(&f.daemon, &task, TaskStatus::Escalated).await;
+    let worktree = &f.worker.as_ref().unwrap().worktree;
+    fs::write(worktree.join("src/lib.rs"), "pub fn v() -> i32 { 11 }\n").unwrap();
+    if commit_change {
+        git_in(worktree, &["add", "src/lib.rs"]);
+        git_in(worktree, &["commit", "--quiet", "-m", "alteração"]);
+    }
+    f.rpc
+        .call(
+            "task.resume",
+            serde_json::json!({"task_id": id, "reason": "retomar"}),
+        )
+        .await;
+    wait_task_terminal(&f.daemon, &task, TaskStatus::InProgress).await;
+    let events = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-REVIEW-CHANGED.*").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event.event_type == "resumed")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event.event_type == "review_resumed")
+    );
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewer_resume_with_different_head_uses_worker_path() {
+    reviewer_resume_with_changed_worktree(true).await;
+}
+
+#[tokio::test]
+async fn reviewer_resume_with_dirty_tracked_file_uses_worker_path() {
+    reviewer_resume_with_changed_worktree(false).await;
+}
+
+#[tokio::test]
+async fn reviewer_resume_after_max_rounds_uses_worker_path() {
+    let mut f = ReviewFixture::new(Duration::from_millis(20), Duration::from_secs(2)).await;
+    let id = "T-MAX-RESUME";
+    f.submit("plain_error", id).await;
+    let task = TaskId::new(id).unwrap();
+    wait_task_terminal(&f.daemon, &task, TaskStatus::Escalated).await;
+    let core = octryxd::CoreService::new(Arc::clone(f.daemon.bus()));
+    core.resume_task(task.clone(), None).await.unwrap();
+    core.escalate_task(
+        task.clone(),
+        &TaskGuardrailPayload {
+            guardrail: "max_rounds".into(),
+            reason: "limite".into(),
+            round: 1,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    f.rpc
+        .call("task.resume", serde_json::json!({"task_id":id}))
+        .await;
+    wait_task_terminal(&f.daemon, &task, TaskStatus::InProgress).await;
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewer_resume_changes_with_dead_worker_notifies_lead() {
+    let mut f = ReviewFixture::new(Duration::from_millis(20), Duration::from_secs(2)).await;
+    let id = "T-REVIEW-CHANGES";
+    f.submit("plain_error", id).await;
+    let task = TaskId::new(id).unwrap();
+    wait_task_terminal(&f.daemon, &task, TaskStatus::Escalated).await;
+    fs::write(&f.mode, "changes").unwrap();
+    f.rpc
+        .call("task.resume", serde_json::json!({"task_id":id}))
+        .await;
+    wait_task_terminal(&f.daemon, &task, TaskStatus::InProgress).await;
+    let events = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("msgs.lead-inv").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap();
+    assert!(events.iter().any(|event| {
+        let p = event.event.payload.to_string();
+        p.contains("spawn_agent") && p.contains(id) && p.contains("feedback.md")
+    }));
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewer_resume_uses_the_current_worker_after_reassignment() {
+    let mut f = ReviewFixture::new(Duration::from_millis(20), Duration::from_secs(2)).await;
+    let id = "T-REVIEW-REASSIGNED";
+    f.submit("plain_error", id).await;
+    let task = TaskId::new(id).unwrap();
+    wait_task_terminal(&f.daemon, &task, TaskStatus::Escalated).await;
+    let worktree = f.worker.as_ref().unwrap().worktree.clone();
+    let old = f.worker.as_ref().unwrap().session_id.to_string();
+    fs::write(worktree.join("src/lib.rs"), "pub fn v() -> i32 { 12 }\n").unwrap();
+    f.rpc
+        .call("task.resume", serde_json::json!({"task_id":id}))
+        .await;
+    wait_task_terminal(&f.daemon, &task, TaskStatus::InProgress).await;
+
+    fs::write(&f.token_file, "").unwrap();
+    let spawned = f
+        .rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({"token":f.lead,"profile":"custom","task_id":id}),
+        )
+        .await;
+    let new: AgentSpawnResult = serde_json::from_value(spawned["result"].clone()).unwrap();
+    let token = wait_for_file(&f.token_file).await;
+    git_in(&worktree, &["commit", "--quiet", "-am", "segunda entrega"]);
+    let commit = git_in(&worktree, &["rev-parse", "HEAD"]);
+    f.rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            serde_json::json!({"token":token,"signal":{"kind":"submitted","commit":commit}}),
+        )
+        .await;
+    wait_task_terminal(&f.daemon, &task, TaskStatus::Escalated).await;
+
+    fs::write(&f.mode, "approved").unwrap();
+    f.rpc
+        .call("task.resume", serde_json::json!({"task_id":id}))
+        .await;
+    wait_task_terminal(&f.daemon, &task, TaskStatus::Approved).await;
+    let notices: Vec<String> = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("msgs.lead-inv").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|event| event.event.payload.to_string())
+        .filter(|payload| payload.contains("refazer a revisão"))
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(new.session_id.as_str()), "{notices:?}");
+    assert!(!notices[0].contains(&old), "{notices:?}");
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewer_resume_second_request_is_rejected() {
+    let mut f = ReviewFixture::new(Duration::from_secs(2), Duration::from_secs(20)).await;
+    let id = "T-REVIEW-TWICE";
+    f.submit("plain_error", id).await;
+    let task = TaskId::new(id).unwrap();
+    wait_task_terminal(&f.daemon, &task, TaskStatus::Escalated).await;
+    fs::write(&f.mode, "always_limit").unwrap();
+    f.rpc
+        .call("task.resume", serde_json::json!({"task_id":id}))
+        .await;
+    let response = f
+        .rpc
+        .call_raw("task.resume", serde_json::json!({"task_id": id}))
+        .await;
+    assert!(response.get("error").is_some());
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewer_limit_then_approval() {
+    let mut f = ReviewFixture::new(Duration::from_millis(20), Duration::from_secs(2)).await;
+    f.submit("limit_once", "T-UNAVAILABLE-RETRY").await;
+    wait_task_terminal(
+        &f.daemon,
+        &TaskId::new("T-UNAVAILABLE-RETRY").unwrap(),
+        TaskStatus::Approved,
+    )
+    .await;
+    assert_eq!(fs::read_to_string(&f.count).unwrap().trim(), "2");
+    let escalated = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-UNAVAILABLE-RETRY.escalated").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap();
+    assert!(escalated.is_empty());
+    let exited = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("agents.*.exited").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap();
+    assert!(exited.is_empty());
+    let messages = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("msgs.lead-inv").unwrap(),
+            Some(1),
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|e| e.event.payload.to_string().contains("indisponível"))
+            .count(),
+        1
+    );
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewer_limit_timeout() {
+    let mut f = ReviewFixture::new(Duration::from_millis(20), Duration::from_millis(500)).await;
+    f.submit("always_limit", "T-UNAVAILABLE-TIMEOUT").await;
+    wait_task_terminal(
+        &f.daemon,
+        &TaskId::new("T-UNAVAILABLE-TIMEOUT").unwrap(),
+        TaskStatus::Escalated,
+    )
+    .await;
+    let events = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-UNAVAILABLE-TIMEOUT.escalated").unwrap(),
+            Some(1),
+            10,
+        )
+        .await
+        .unwrap();
+    let payload: TaskGuardrailPayload =
+        serde_json::from_value(events[0].event.payload.clone()).unwrap();
+    assert_eq!(payload.guardrail, "reviewer_unavailable");
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewer_plain_error() {
+    let mut f = ReviewFixture::new(Duration::from_millis(20), Duration::from_secs(2)).await;
+    f.submit("plain_error", "T-PLAIN-ERROR").await;
+    wait_task_terminal(
+        &f.daemon,
+        &TaskId::new("T-PLAIN-ERROR").unwrap(),
+        TaskStatus::Escalated,
+    )
+    .await;
+    assert_eq!(fs::read_to_string(&f.count).unwrap().trim(), "3");
+    let events = f
+        .daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-PLAIN-ERROR.escalated").unwrap(),
+            Some(1),
+            10,
+        )
+        .await
+        .unwrap();
+    let payload: TaskGuardrailPayload =
+        serde_json::from_value(events[0].event.payload.clone()).unwrap();
+    assert_eq!(payload.guardrail, "invalid_verdict");
+    assert!(
+        payload.reason.contains("3") && payload.reason.contains("falha qualquer"),
+        "{}",
+        payload.reason
+    );
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewer_limit_cancel() {
+    let mut f = ReviewFixture::new(Duration::from_secs(2), Duration::from_secs(20)).await;
+    f.submit("always_limit", "T-UNAVAILABLE-CANCEL").await;
+    f.wait_first().await;
+    f.rpc
+        .call(
+            "task.cancel",
+            serde_json::json!({"task_id":"T-UNAVAILABLE-CANCEL","reason":"teste"}),
+        )
+        .await;
+    wait_task_terminal(
+        &f.daemon,
+        &TaskId::new("T-UNAVAILABLE-CANCEL").unwrap(),
+        TaskStatus::Cancelled,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(fs::read_to_string(&f.count).unwrap().trim(), "1");
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewer_limit_pause() {
+    let mut f = ReviewFixture::new(Duration::from_secs(60), Duration::from_secs(120)).await;
+    f.submit("always_limit", "T-UNAVAILABLE-PAUSE").await;
+    f.wait_first().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        f.rpc
+            .call(
+                "run.pause",
+                serde_json::json!({"token":f.lead,"reason":"user_pause"}),
+            )
+            .await;
+        loop {
+            let response = f
+                .rpc
+                .call("run.get", serde_json::json!({"run_id":"run-lead-inv"}))
+                .await;
+            if response["result"]["status"] == "PAUSED" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("pausa demorou 15 segundos");
+    f.daemon.shutdown().await.unwrap();
 }
 
 #[cfg(target_os = "macos")]

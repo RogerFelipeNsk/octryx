@@ -1,14 +1,136 @@
 //! Runtime instruction delivered after a human reopens a blocked task.
 
+use crate::error::CoreServiceError;
+use crate::runs::git_cmd_clean;
+use crate::service::CoreService;
+use crate::sessions::load_config_with_fallback;
 use octryx_bus::BusError;
 use octryx_core::{
-    EventBuilder, EventId, Message, MessageKind, MessageRefs, Participant, RunId, SessionRole,
-    Subject, TaskId,
+    EventBuilder, EventId, Message, MessageKind, MessageRefs, Participant, RunId, SessionId,
+    SessionRole, Subject, TaskId, TaskStatus, api::RunStatus,
 };
 
 use crate::sessions::{SessionError, SessionService};
 
 impl SessionService {
+    pub(crate) async fn resume_review_if_possible(
+        &self,
+        core: &CoreService,
+        task_id: &TaskId,
+        reason: Option<String>,
+    ) -> Result<Option<(u64, u64)>, CoreServiceError> {
+        let _lock = self.inner.task_spawn_lock.lock().await;
+        let state = match core.get_task(task_id).await {
+            Ok(state) => state,
+            Err(_) => return Ok(None),
+        };
+        if state.status != TaskStatus::Escalated {
+            return Ok(None);
+        }
+        let Some(run_id) = state.run_id.as_ref() else {
+            return Ok(None);
+        };
+        if self.ensure_run_active(run_id).await.is_err() {
+            return Ok(None);
+        }
+        let events = core.list_task_events(task_id).await?;
+        let Some(escalated) = events.iter().rev().find(|e| e.event_type == "escalated") else {
+            return Ok(None);
+        };
+        if !matches!(
+            escalated.payload["guardrail"].as_str(),
+            Some("invalid_verdict" | "reviewer_unavailable")
+        ) {
+            return Ok(None);
+        }
+        let Some(index) = events.iter().rposition(|e| e.event_type == "submitted") else {
+            return Ok(None);
+        };
+        let submitted = &events[index];
+        let Some(commit) = submitted.payload["commit"].as_str() else {
+            return Ok(None);
+        };
+        if !events[index + 1..]
+            .iter()
+            .any(|e| e.event_type == "checks.passed" && e.payload["commit"] == commit)
+        {
+            return Ok(None);
+        }
+        // Uma task reatribuída deixa sessões antigas no registro: vale só o responsável atual.
+        let Some(Participant::Agent(owner)) = state.assignee.as_ref() else {
+            return Ok(None);
+        };
+        let Ok(owner) = SessionId::new(owner.clone()) else {
+            return Ok(None);
+        };
+        let owner = self.resolve_latest_session_id(&owner);
+        let worker = {
+            let entries = self.inner.entries.read().expect("entries rwlock poisoned");
+            entries.get(&owner).cloned()
+        };
+        let Some(worker) = worker.filter(|entry| {
+            entry.role == SessionRole::Worker && entry.run_id.as_ref() == Some(run_id)
+        }) else {
+            return Ok(None);
+        };
+        let workdir = &worker.spec.workdir;
+        if !workdir.is_dir() {
+            return Ok(None);
+        }
+        let git = |args: &[&str]| {
+            // O worker controla o worktree: o Git do daemon não executa o fsmonitor dele.
+            git_cmd_clean(workdir)
+                .args(["-c", "core.fsmonitor=false"])
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        };
+        let Some(head) = git(&["rev-parse", "HEAD"]) else {
+            return Ok(None);
+        };
+        if String::from_utf8_lossy(&head.stdout).trim() != commit {
+            return Ok(None);
+        }
+        let Some(status) = git(&["status", "--porcelain", "--untracked-files=no"]) else {
+            return Ok(None);
+        };
+        if !status.stdout.is_empty() {
+            return Ok(None);
+        }
+        let Ok(cfg) = load_config_with_fallback(workdir, worker.config_fallback_dir.as_deref())
+        else {
+            return Ok(None);
+        };
+        let summary = submitted.payload["summary"].as_str().map(str::to_owned);
+        let result = core.resume_task_review(task_id.clone(), reason).await?;
+        let next = core.get_task(task_id).await?;
+        {
+            let runs = self.inner.runs.read().expect("runs rwlock poisoned");
+            if runs
+                .get(run_id)
+                .is_some_and(|run| run.status == RunStatus::Active)
+            {
+                self.spawn_pending_cycle(
+                    &next,
+                    run_id,
+                    (&worker.id, workdir),
+                    cfg,
+                    &worker.inherited_env,
+                    (commit.to_string(), summary, submitted.id),
+                );
+            }
+        }
+        self.notify_lead_task_outcome(
+            &worker.id,
+            task_id,
+            "reaberta só para refazer a revisão",
+            &format!("commit {commit}; não suba worker"),
+        )
+        .await;
+        Ok(Some(result))
+    }
+
     /// Envia a instrução runtime da retomada ao worker vivo ou, se não houver, ao lead da run.
     pub async fn notify_task_resumed(
         &self,

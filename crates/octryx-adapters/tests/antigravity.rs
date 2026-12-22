@@ -312,6 +312,38 @@ fn hooks_drive_busy_and_idle_when_the_file_is_ours() {
 }
 
 #[test]
+fn agy_harness_permission_prompts_need_response_options_and_restore_busy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workdir = tmp.path().join("repo");
+    fs::create_dir_all(&workdir).unwrap();
+    let spec = spec(&workdir, &tmp.path().join("session"));
+    for prompt in [
+        "Allow access to this file?",
+        "Allow access to this URL?",
+        "Allow calling this tool?",
+    ] {
+        let mut detector = AntigravityAdapter::new().detector(&spec);
+        assert_eq!(hook(&mut *detector, "PreInvocation"), SessionState::Busy);
+        assert!(detector.on_screen(&Lines(prompt)).is_none());
+        let full: &'static str =
+            Box::leak(format!("{prompt}\nYes, allow once\nNo, deny access").into_boxed_str());
+        assert_eq!(
+            detector.on_screen(&Lines(full)).unwrap().state,
+            SessionState::NeedsAttention
+        );
+        assert!(
+            detector.on_screen(&Lines(full)).is_none(),
+            "a tela é relida com o pedido ainda aberto"
+        );
+        assert_eq!(
+            detector.on_screen(&Lines("Generating...")).unwrap().state,
+            SessionState::Busy
+        );
+        assert_eq!(hook(&mut *detector, "Stop"), SessionState::Idle);
+    }
+}
+
+#[test]
 fn hook_command_quotes_space_and_apostrophe() {
     let tmp = tempfile::tempdir().unwrap();
     let workdir = tmp.path().join("repo");
@@ -545,6 +577,15 @@ fn os_sandbox_turns_off_the_agy_terminal_sandbox_and_keeps_the_other_settings() 
     AntigravityAdapter.adapt_plan_for_os_sandbox(&mut plan);
     let after: Value = serde_json::from_str(&plan.args[pos + 1]).unwrap();
     assert_eq!(after["enableTerminalSandbox"], Value::Bool(false));
+    let role = plan
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("skills/role/SKILL.md"))
+        .unwrap();
+    assert!(
+        role.contents
+            .contains("Nesta sessão, use `BypassSandbox: true`")
+    );
     assert_eq!(after["permissions"], before["permissions"]);
     assert_eq!(plan.args[plan.args.len() - 2..], ["--mode", "accept-edits"]);
 }
@@ -563,7 +604,26 @@ fn role_briefing_is_a_plugin_skill_for_lead_and_worker() {
         .iter()
         .find(|f| f.path.ends_with("skills/role/SKILL.md"))
         .expect("skill de papel");
+    assert!(
+        !skill
+            .contents
+            .contains("Nesta sessão, use `BypassSandbox: true`")
+    );
     assert!(skill.contents.starts_with("---\nname: role\n"));
     assert!(skill.contents.contains("LEAD"));
     assert!(skill.contents.contains("octryx_octryx"));
+
+    let mut worker = spec(&workdir, &tmp.path().join("worker-session"));
+    worker.role = SessionRole::Worker;
+    let plan = adapter.prepare(&worker).unwrap();
+    let skill = plan
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("skills/role/SKILL.md"))
+        .expect("skill de papel");
+    assert!(
+        !skill
+            .contents
+            .contains("Nesta sessão, use `BypassSandbox: true`")
+    );
 }

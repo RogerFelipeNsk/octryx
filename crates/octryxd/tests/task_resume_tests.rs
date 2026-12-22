@@ -10,8 +10,8 @@ use octryx_core::api::{
     SessionSpawnParams, TaskChecksPayload, TaskGuardrailPayload, TaskVerdictPayload,
 };
 use octryx_core::{
-    Limits, Participant, RunId, SessionId, SessionRole, SubjectFilter, Task, TaskId, TaskStatus,
-    Verdict, VerdictKind,
+    EventBuilder, EventId, Limits, Participant, RunId, SessionId, SessionRole, Subject,
+    SubjectFilter, Task, TaskId, TaskStatus, Verdict, VerdictKind,
 };
 use octryxd::guardrails::TaskEpochHistory;
 use octryxd::{CoreService, DaemonConfig, start_daemon};
@@ -218,6 +218,112 @@ async fn check_resume_from(initial: TaskStatus, id: &str) {
         .unwrap();
     assert_eq!(request.source, Participant::Human);
     assert_eq!(resumed.causation_id, Some(request.id));
+}
+
+#[test]
+fn review_resumed_by_human_starts_a_new_epoch_and_round() {
+    let start = chrono::Utc::now();
+    let later = start + chrono::Duration::hours(2);
+    let id = TaskId::new("T-EPOCH").unwrap();
+    let previous = EventBuilder::new(Subject::task(&id, "started").unwrap(), "started")
+        .task_id(id.clone())
+        .build_with_source(Participant::Core, EventId::new(), start);
+    let event = EventBuilder::new(
+        Subject::task(&id, "review_resumed").unwrap(),
+        "review_resumed",
+    )
+    .task_id(id)
+    .build_with_source(Participant::Human, EventId::new(), later);
+    let history = TaskEpochHistory::from_task_events(&[previous, event], start);
+    assert_eq!(history.epoch_started_at, later);
+    assert_eq!(history.round_started_at, later);
+}
+
+#[tokio::test]
+async fn human_resumes_review_once_and_starts_new_epoch() {
+    let temp = TempDir::new().unwrap();
+    let bus: Arc<dyn EventBus> = Arc::new(SqliteBus::open(temp.path().join("octryx.db")).unwrap());
+    let core = CoreService::with_clock(bus, Arc::new(SystemClock));
+    let id = TaskId::new("T-REVIEW-RESUME").unwrap();
+    core.create_task(task("T-REVIEW-RESUME")).await.unwrap();
+    core.assign_task_from(
+        id.clone(),
+        Participant::Agent("worker-a".into()),
+        Participant::Human,
+        None,
+    )
+    .await
+    .unwrap();
+    core.start_task(id.clone(), None).await.unwrap();
+    core.submit_task(
+        id.clone(),
+        Participant::Agent("worker-a".into()),
+        "commit-test".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    core.begin_checking(id.clone(), "commit-test", None)
+        .await
+        .unwrap();
+    core.record_checks_passed(
+        id.clone(),
+        &TaskChecksPayload {
+            round: 1,
+            commit: "commit-test".into(),
+            results: vec![],
+            scope_violations: vec![],
+            sensitive_findings: vec![],
+            diff_hash: "old".into(),
+            failure_signature: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    core.escalate_task(
+        id.clone(),
+        &TaskGuardrailPayload {
+            guardrail: "reviewer_unavailable".into(),
+            reason: "espera".into(),
+            round: 1,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let before = core.get_task(&id).await.unwrap();
+    core.resume_task_review(id.clone(), Some("retomar".into()))
+        .await
+        .unwrap();
+    let after = core.get_task(&id).await.unwrap();
+    assert_eq!(after.status, TaskStatus::Reviewing);
+    assert_eq!(
+        (after.round, after.rounds_total),
+        (before.round, before.rounds_total)
+    );
+    let events = core.list_task_events(&id).await.unwrap();
+    let event = events.last().unwrap();
+    assert_eq!(event.event_type, "review_resumed");
+    assert_eq!(event.source, Participant::Human);
+    assert_eq!(event.payload["commit"], "commit-test");
+    assert_eq!(event.payload["reason"], "retomar");
+    let history = TaskEpochHistory::from_task_events(&events, before.created_at);
+    assert_eq!(history.epoch_started_at, event.ts);
+    assert_eq!(history.round_started_at, event.ts);
+    assert!(history.previous_diff_hashes.is_empty());
+    assert!(core.resume_task_review(id.clone(), None).await.is_err());
+    let requests = core
+        .list_events(
+            &SubjectFilter::parse("requests.task.resume").unwrap(),
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(event.causation_id, Some(requests[0].id));
+    assert_eq!(requests[1].payload["accepted"], false);
 }
 
 #[tokio::test]
