@@ -382,19 +382,22 @@ stateDiagram-v2
     IN_PROGRESS --> ESCALATED: guardrail
     CHANGES_REQUESTED --> ESCALATED: guardrail
     REVIEWING --> ESCALATED: veredito inválido N vezes
+    REVIEWING --> ESCALATED: revisor indisponível por 6 h
     ESCALATED --> IN_PROGRESS: humano retoma
+    ESCALATED --> REVIEWING: humano retoma só a revisão
     BLOCKED --> IN_PROGRESS: humano retoma
     APPROVED --> [*]
     CREATED --> CANCELLED
     ASSIGNED --> CANCELLED
     IN_PROGRESS --> CANCELLED
+    REVIEWING --> CANCELLED
     CHANGES_REQUESTED --> CANCELLED
     BLOCKED --> CANCELLED
     ESCALATED --> CANCELLED
     CANCELLED --> [*]
 ```
 
-As transições para `CANCELLED` a partir de `ASSIGNED`, `CHANGES_REQUESTED`, `BLOCKED` e `ESCALATED` foram acrescentadas depois da Fase 1 (D21) e ainda precisam ser implementadas. Cancelar durante `SUBMITTED`, `CHECKING` ou `REVIEWING` continua proibido: o Core teria de interromper checks e revisões em andamento, o que fica para quando esses fluxos existirem.
+As transições para `CANCELLED` a partir de `ASSIGNED`, `CHANGES_REQUESTED`, `BLOCKED` e `ESCALATED` foram acrescentadas depois da Fase 1 (D21) e ainda precisam ser implementadas. Cancelar durante `REVIEWING` é permitido desde a v0.1.6 (D42): a espera pelo revisor para, e o veredito de uma revisão já em andamento é descartado. Durante `SUBMITTED` ou `CHECKING` continua proibido.
 
 - Toda transição passa por `transition(from, to)` com CAS em `task_state`. Transição fora do diagrama é rejeitada e logada.
 - Cada volta por `CHANGES_REQUESTED` incrementa `round`, que é o que o guardrail de rodadas conta.
@@ -831,6 +834,7 @@ Rodam a cada evento. Qualquer um que dispare leva a task para `ESCALATED` ou `BL
 | Oscilação | Item do veredito contradiz rodada anterior no mesmo `acceptance_ref` e arquivo | ESCALATED |
 | Escopo | Arquivo alterado fora de `allowed_paths` | `checks.failed` imediato |
 | Veredito inválido | JSON fora do schema 3 vezes | ESCALATED |
+| Revisor indisponível | Limite de uso ou falha temporária do revisor por 6 h, com nova tentativa a cada 5 min; a espera não conta nos limites de tempo | ESCALATED |
 | **Profundidade causal** | `depth` acima do limite numa cadeia de mensagens | Interrompe a cadeia, notifica o lead e o humano |
 | **Taxa de mensagens** | Agente acima de N mensagens por minuto | Throttle; persistindo, pausa a sessão |
 | **Orçamento da run** | Tempo, turnos ou custo acima do limite da run | Pausa a run, ESCALATED |
@@ -1104,7 +1108,7 @@ Concluído na EXEC-013: no macOS, workers de qualquer adapter, revisor oneshot e
 
 Achados da validação que ficam para depois:
 - ~~**`agy` sem as tools MCP do Octryx**~~: resolvido na EXEC-014. O agy registra o servidor do plugin como `octryx_octryx`, e as skills passaram a dizer esse nome.
-- **`agy` e o próprio sandbox de terminal:** a chave `enableTerminalSandbox` no `--settings` não é respeitada pelo agy 1.6.1. O primeiro comando falha em `chmod ~/.gemini/sandbox/profiles` e ele repete no modo de bypass, ainda dentro do perfil do Octryx. Não há forma suportada medida de desligar (EXEC-014); liberar `~/.gemini/sandbox` deixaria o worker alterar os perfis do sandbox do próprio agy, então fica assim.
+- **`agy` e o próprio sandbox de terminal:** a chave `enableTerminalSandbox` no `--settings` não é respeitada pelo agy 1.6.1. O primeiro comando falha em `chmod ~/.gemini/sandbox/profiles` e ele repete no modo de bypass, ainda dentro do perfil do Octryx. Não há forma suportada medida de desligar (EXEC-014); liberar `~/.gemini/sandbox` deixaria o worker alterar os perfis do sandbox do próprio agy. Desde a v0.1.6 (D42), o worker é instruído a usar `BypassSandbox: true` desde o primeiro comando.
 - **Cursor (`cursor-agent` como `agent-host`) e entrada pelo daemon:** numa pasta nova, a TUI não aceita a entrada enviada pelo attach sem terminal, com ou sem sandbox. O modo `-p` funciona sob o perfil. Entra no adapter próprio do Cursor.
 
 #### Kiro CLI
@@ -1190,6 +1194,7 @@ Adapters de protocolo estruturado (ACP, app-server), workflows configuráveis al
 | D39 | **Leitura de `~/.claude` nas sessões Claude (v0.1.4):** a regra `Read(~/.claude/**)` deu lugar a regras estáticas para os itens conhecidos e a um guarda de leitura local (`octryx hook claude-code ReadGuard`, `onFailure: "block"`), que libera só a memória do próprio projeto e os `tool-results` da própria sessão. Menções `@arquivo` passam pela tool Read (`CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`). Toda escrita em `~/.claude` continua negada | No Claude Code, deny vence allow e é avaliado antes dos hooks, então a regra ampla não admite exceção e deixava a sessão sem ler a própria memória e os próprios resultados longos | Allow específico ou `Read(!...)` (não reabrem); redirecionar a leitura pelo hook (o deny vem antes); só remover a regra; guarda dependente do daemon |
 | D40 | **`base_ref` explícito define a origem do worktree (v0.1.4):** o Core registra no contrato se `base_ref` veio no pedido (`base_ref_explicit`). Explícito, o worktree parte desse commit, resolvido antes de criar branch ou pasta e sem `git fetch`; omitido, parte do `HEAD` do lead e `main` segue só como base dos diffs. Contratos gravados antes contam como omitido | O campo era aceito e ignorado na criação do worktree; `main` por omissão não pode mudar a origem de quem nunca pediu isso | `base_ref` opcional no contrato (os já gravados trazem `main` mesmo quando omitido); buscar a referência no remoto |
 | D41 | **Diffs partem do commit de origem do worktree (v0.1.5):** `tasks.<id>.assigned` e `reassigned` levam `base_commit` quando o Octryx cria o worktree, e a projeção o guarda em `TaskState`. Checks, revisão, briefing de retomada e `.octryx/task.json` usam esse commit no lugar de `base_ref`. O contrato gravado não muda. Sem o campo (tasks antigas ou worktree de terceiros), vale `base_ref`. Substitui a parte do D40 que mantinha `main` como base dos diffs | `main` por omissão falhava onde não existe e acusava trabalho do lead onde existe; `HEAD` era resolvido no worktree do worker e dava diff vazio | Exigir `base_ref` sempre; detectar a branch padrão do remoto; `git merge-base` a cada rodada |
+| D42 | **Esperas não perdem a entrega (v0.1.6):** worker agy no sandbox de SO usa `BypassSandbox: true` desde o primeiro comando; limite de uso ou indisponibilidade do revisor não conta como veredito inválido; o Core espera e tenta de novo por até 6 h, sem encerrar o worker nem gastar os limites da task. `task.resume` refaz só a revisão (`review_resumed`, ator humano) se a escalada veio do revisor, os checks passaram no commit entregue e o worktree está igual a ele. `REVIEWING` passa a aceitar `CANCELLED`. Sessão parada em `NeedsAttention` por 10 s, ou muda por 120 s depois de um pedido de arquivo permitido, gera aviso ao humano e ao lead; o Octryx nunca responde ao pedido | Um limite de uso derrubava trabalho pronto e aprovado nos checks, e um pedido de permissão do próprio harness parava o worker sem ninguém saber | Trocar de revisor sozinho; tentar para sempre; responder ao pedido no lugar do humano; liberar a leitura das pastas do harness pelo shell |
 
 ---
 

@@ -462,8 +462,13 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
                 Ok(p) => p,
                 Err((code, msg)) => return err_response(id, code, msg, None),
             };
-            match ctx.service.cancel_task(params.task_id, params.reason).await {
+            match ctx
+                .service
+                .cancel_task(params.task_id.clone(), params.reason)
+                .await
+            {
                 Ok((revision, seq)) => {
+                    ctx.sessions.clear_reviewer_wait(&params.task_id);
                     ok_response(id, serde_json::json!({ "revision": revision, "seq": seq }))
                 }
                 Err(err) => {
@@ -477,6 +482,23 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
                 Ok(p) => p,
                 Err((code, msg)) => return err_response(id, code, msg, None),
             };
+            match ctx
+                .sessions
+                .resume_review_if_possible(&ctx.service, &params.task_id, params.reason.clone())
+                .await
+            {
+                Ok(Some((revision, seq))) => {
+                    return ok_response(
+                        id,
+                        serde_json::json!({ "revision": revision, "seq": seq }),
+                    );
+                }
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    return err_response(id, code, msg, data);
+                }
+                Ok(None) => {}
+            }
             match ctx
                 .service
                 .resume_task(params.task_id.clone(), params.reason.clone())

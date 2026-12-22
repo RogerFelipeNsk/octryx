@@ -316,7 +316,7 @@ fn first_string(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<S
         .map(ToString::to_string)
 }
 
-fn sanitize_summary(raw: &str, session_token: Option<&str>) -> String {
+pub(crate) fn sanitize_summary(raw: &str, session_token: Option<&str>) -> String {
     let mut text = raw.replace(['\r', '\n'], " ");
     if let Some(tok) = session_token
         && !tok.is_empty()

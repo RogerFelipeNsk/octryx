@@ -515,9 +515,55 @@ pub(crate) struct SessionServiceInner {
     pub(crate) profile_adapter_overrides: RwLock<HashMap<String, AdapterFactory>>,
     pub(crate) round_timeout_override: RwLock<Option<Duration>>,
     pub(crate) attention_notice_override: RwLock<Option<(Duration, Duration)>>,
+    pub(crate) reviewer_retry_override: RwLock<Option<(Duration, Duration)>>,
+    reviewer_wait_intervals: Mutex<HashMap<TaskId, Vec<PauseInterval>>>,
     pub(crate) approval_timeout_override: RwLock<Option<Duration>>,
     pub(crate) sandbox_exec_override: RwLock<Option<PathBuf>>,
     pub(crate) approvals: ApprovalQueue,
+}
+
+type PauseInterval = (DateTime<Utc>, Option<DateTime<Utc>>);
+
+fn merge_pause_intervals(mut intervals: Vec<PauseInterval>) -> Vec<PauseInterval> {
+    intervals.sort_by_key(|interval| interval.0);
+    let mut merged: Vec<PauseInterval> = Vec::new();
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && last.1.is_none_or(|previous| start <= previous)
+        {
+            last.1 = match (last.1, end) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+pub(crate) struct ReviewerWaitGuard {
+    inner: Arc<SessionServiceInner>,
+    task_id: TaskId,
+    start: DateTime<Utc>,
+}
+
+impl Drop for ReviewerWaitGuard {
+    fn drop(&mut self) {
+        let mut intervals = self
+            .inner
+            .reviewer_wait_intervals
+            .lock()
+            .expect("reviewer_wait_intervals mutex poisoned");
+        if let Some(entries) = intervals.get_mut(&self.task_id)
+            && let Some(entry) = entries
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.0 == self.start && entry.1.is_none())
+        {
+            entry.1 = Some(self.inner.clock.now());
+        }
+    }
 }
 
 pub(crate) type AdapterFactory = Arc<dyn Fn() -> Box<dyn Adapter + Send + Sync> + Send + Sync>;
@@ -587,11 +633,55 @@ impl SessionService {
                 profile_adapter_overrides: RwLock::new(HashMap::new()),
                 round_timeout_override: RwLock::new(None),
                 attention_notice_override: RwLock::new(None),
+                reviewer_retry_override: RwLock::new(None),
+                reviewer_wait_intervals: Mutex::new(HashMap::new()),
                 approval_timeout_override: RwLock::new(None),
                 sandbox_exec_override: RwLock::new(None),
                 approvals: ApprovalQueue::default(),
             }),
         }
+    }
+
+    pub(crate) fn reviewer_wait(&self, task_id: &TaskId) -> ReviewerWaitGuard {
+        let start = self.inner.clock.now();
+        self.inner
+            .reviewer_wait_intervals
+            .lock()
+            .expect("reviewer_wait_intervals mutex poisoned")
+            .entry(task_id.clone())
+            .or_default()
+            .push((start, None));
+        ReviewerWaitGuard {
+            inner: Arc::clone(&self.inner),
+            task_id: task_id.clone(),
+            start,
+        }
+    }
+
+    pub(crate) fn clear_reviewer_wait(&self, task_id: &TaskId) {
+        self.inner
+            .reviewer_wait_intervals
+            .lock()
+            .expect("reviewer_wait_intervals mutex poisoned")
+            .remove(task_id);
+    }
+
+    pub(crate) fn guardrail_pause_intervals(
+        &self,
+        run_id: Option<&RunId>,
+        task_id: &TaskId,
+    ) -> Vec<PauseInterval> {
+        let mut intervals = self.run_pause_intervals(run_id);
+        if let Some(wait) = self
+            .inner
+            .reviewer_wait_intervals
+            .lock()
+            .expect("reviewer_wait_intervals mutex poisoned")
+            .get(task_id)
+        {
+            intervals.extend_from_slice(wait);
+        }
+        merge_pause_intervals(intervals)
     }
 
     /// Define um `Adapter` customizado para o revisor oneshot (usado em testes).
@@ -673,6 +763,15 @@ impl SessionService {
             .attention_notice_override
             .write()
             .expect("attention notice lock poisoned") = Some((attention, file_tool));
+    }
+
+    #[doc(hidden)]
+    pub fn set_reviewer_retry_override(&self, interval: Duration, timeout: Duration) {
+        *self
+            .inner
+            .reviewer_retry_override
+            .write()
+            .expect("reviewer_retry_override rwlock poisoned") = Some((interval, timeout));
     }
 
     /// Sobe uma nova sessão conforme `SessionSpawnParams`, materializa arquivos do adapter
@@ -2767,7 +2866,7 @@ impl SessionService {
         {
             let task_events = core.list_task_events(&task_id).await?;
             let now = self.inner.clock.now();
-            let pause_intervals = self.run_pause_intervals(entry.run_id.as_ref());
+            let pause_intervals = self.guardrail_pause_intervals(entry.run_id.as_ref(), &task_id);
             let history = TaskEpochHistory::from_task_events(&task_events, task_state.created_at)
                 .with_pause_intervals(&pause_intervals, now);
             let last_act = *entry
@@ -2978,7 +3077,8 @@ impl SessionService {
                 };
                 let events = core.list_task_events(&tid).await.unwrap_or_default();
                 let now = sessions.inner.clock.now();
-                let pause_intervals = sessions.run_pause_intervals(entry.run_id.as_ref());
+                let pause_intervals =
+                    sessions.guardrail_pause_intervals(entry.run_id.as_ref(), &tid);
                 let history = TaskEpochHistory::from_task_events(&events, state.created_at)
                     .with_pause_intervals(&pause_intervals, now);
                 let last_act = *entry
@@ -3254,6 +3354,7 @@ impl SessionService {
                 .await;
                 let _ = self.kill(&entry.id, Some(200)).await;
                 core.escalate_task(task_id.clone(), &payload, None).await?;
+                self.clear_reviewer_wait(task_id);
                 dispatch_notification(
                     &config.notify,
                     "escalated",
@@ -5464,6 +5565,48 @@ mod tests {
     use octryx_bus::{SqliteBus, SystemClock};
     use octryx_core::SessionRole;
     use tempfile::TempDir;
+
+    #[test]
+    fn intervalos_de_pausa_sao_fundidos() {
+        let t = Utc::now();
+        let h = ChronoDuration::hours(1);
+        let merged = merge_pause_intervals(vec![
+            (t + h * 4, None),
+            (t, Some(t + h * 2)),
+            (t + h, Some(t + h * 3)),
+            (t + h * 5, Some(t + h * 6)),
+            (t + h * 3, Some(t + h * 4)),
+        ]);
+        assert_eq!(merged, vec![(t, None)]);
+        assert_eq!(
+            merge_pause_intervals(vec![(t, Some(t + h)), (t + h * 2, Some(t + h * 3))]).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn espera_de_cinco_horas_nao_consume_epoca() {
+        let start = Utc::now();
+        let h = ChronoDuration::hours(1);
+        let dir = TempDir::new().unwrap();
+        let bus = Arc::new(SqliteBus::open(dir.path().join("octryx.db")).unwrap());
+        let service = SessionService::new(bus, Arc::new(SystemClock), dir.path().to_path_buf());
+        let task_id = TaskId::new("TASK-1").unwrap();
+        service
+            .inner
+            .reviewer_wait_intervals
+            .lock()
+            .unwrap()
+            .insert(task_id.clone(), vec![(start + h, Some(start + h * 6))]);
+        let intervals = service.guardrail_pause_intervals(None, &task_id);
+        let history = TaskEpochHistory::from_task_events(&[], start)
+            .with_pause_intervals(&intervals, start + h * 7);
+        assert_eq!(history.paused_in_epoch, h * 5);
+        assert_eq!(
+            start + h * 7 - history.epoch_started_at - history.paused_in_epoch,
+            h * 2
+        );
+    }
 
     #[test]
     fn worker_git_write_set_prefers_worktree_head_during_reassignment() {

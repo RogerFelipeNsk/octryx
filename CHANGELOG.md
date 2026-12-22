@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-22
+
+### Added
+
+- When a session waits for an answer in its own terminal for 10 seconds, usually a permission prompt of the harness itself, you get a notification and the lead gets a message with the `octryx attach` command. Nothing is sent if you already typed in that terminal. If a session goes silent for 2 minutes after an allowed file tool call, the notice says it may be waiting.
+- Antigravity prompts for file, URL and tool access are recognized as waiting for permission.
+- `[notify] on` accepts `needs_attention` and `reviewer_unavailable`, both on by default. If you set `on` yourself, add them to get these notifications.
+- `octryx task cancel` works while a task is in review. A verdict that arrives later is discarded.
+
+### Changed
+
+- `octryx task resume` repeats only the review when the task was escalated by the reviewer (`invalid_verdict` or `reviewer_unavailable`), the delivery already passed its checks and the worktree has not changed. Otherwise it reopens the work as before.
+- Antigravity workers inside the Octryx OS sandbox are told to run commands with `BypassSandbox: true`, because agy 1.6.1 ignores `enableTerminalSandbox: false`. They stay inside the Octryx profile.
+- When an agent is denied access to its harness's own output through the shell, the message points to the file-reading tool. What is allowed has not changed.
+
+### Fixed
+
+- A reviewer that hits a usage limit or is temporarily unavailable no longer counts as an invalid verdict and no longer ends the worker. Octryx retries every 5 minutes for up to 6 hours, and that time does not count toward the task limits. After that the task is escalated as `reviewer_unavailable`.
+- When the reviewer process fails, the escalation reason includes its exit code and the message it printed.
+
 ## [0.1.5] - 2026-12-22
 
 ### Changed

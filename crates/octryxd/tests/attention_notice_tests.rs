@@ -132,7 +132,16 @@ async fn scenario(case: u8) {
     let script = repo.join("fake.py");
     fs::write(&script, "#!/usr/bin/env python3\nimport os,time\nopen(os.environ['TOKEN_PATH'], 'w').write(os.environ['OCTRYX_SESSION_TOKEN'])\ntime.sleep(30)\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(repo.join("octryx.toml"), format!("[notify]\ncommand = []\n[agents.claude]\ncommand = \"{}\"\nadapter = \"claude-code\"\nenv_allow = [\"PATH\", \"TOKEN_PATH\"]\n", script.display())).unwrap();
+    // Sem `on`: o aviso precisa sair com a lista padrão de eventos.
+    let notified = tmp.path().join("notified");
+    let notifier = tmp.path().join("notify.sh");
+    fs::write(
+        &notifier,
+        format!("#!/bin/sh\necho \"$1\" >> '{}'\n", notified.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&notifier, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(repo.join("octryx.toml"), format!("[notify]\ncommand = [\"{}\", \"{{title}}\"]\n[agents.claude]\ncommand = \"{}\"\nadapter = \"claude-code\"\nenv_allow = [\"PATH\", \"TOKEN_PATH\"]\n", notifier.display(), script.display())).unwrap();
     let daemon = start_daemon(DaemonConfig {
         data_dir: data,
         rebuild_projections: false,
@@ -224,6 +233,8 @@ async fn scenario(case: u8) {
         .collect();
     let expected = usize::from(case == 0 || case == 2);
     assert_eq!(notices.len(), expected);
+    let shown = fs::read_to_string(&notified).unwrap_or_default();
+    assert_eq!(shown.lines().count(), expected, "{shown}");
     if case == 2 {
         assert!(
             notices[0].event.payload["body"]

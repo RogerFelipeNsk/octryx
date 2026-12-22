@@ -184,6 +184,63 @@ fn every_valid_transition_in_table_updates_state_round_and_revision() {
 }
 
 #[test]
+fn human_resumes_review_without_changing_round() {
+    let state = state_in(TaskStatus::Escalated, 2, 4);
+    let next = transition(
+        &state,
+        TaskStatus::Reviewing,
+        &Participant::Human,
+        ts_offset(5),
+    )
+    .unwrap();
+    assert_eq!((next.round, next.rounds_total), (2, 4));
+    assert!(matches!(
+        transition(
+            &state,
+            TaskStatus::Reviewing,
+            &Participant::Core,
+            ts_offset(5)
+        ),
+        Err(TransitionError::UnauthorizedActor { .. })
+    ));
+    let event = EventBuilder::new(
+        Subject::task(&state.task_id, "review_resumed").unwrap(),
+        "review_resumed",
+    )
+    .task_id(state.task_id.clone())
+    .build_with_source(Participant::Human, EventId::new(), ts_offset(5));
+    assert_eq!(TaskState::apply(Some(&state), &event).unwrap(), next);
+}
+
+#[test]
+fn reviewing_can_be_cancelled_by_core_or_human() {
+    let state = state_in(TaskStatus::Reviewing, 2, 4);
+    for actor in [Participant::Core, Participant::Human] {
+        let event = EventBuilder::new(
+            Subject::task(&state.task_id, "cancelled").unwrap(),
+            "cancelled",
+        )
+        .task_id(state.task_id.clone())
+        .build_with_source(actor.clone(), EventId::new(), ts_offset(5));
+        let result = transition(&state, TaskStatus::Cancelled, &actor, ts_offset(5)).unwrap();
+        assert_eq!(result.status, TaskStatus::Cancelled);
+        assert_eq!(result.round, 2);
+        assert_eq!(result.rounds_total, 4);
+        assert_eq!(result.revision, state.revision + 1);
+        assert_eq!(TaskState::apply(Some(&state), &event).unwrap(), result);
+    }
+    assert!(matches!(
+        transition(
+            &state,
+            TaskStatus::Cancelled,
+            &Participant::agent("worker-1").unwrap(),
+            ts_offset(5)
+        ),
+        Err(TransitionError::UnauthorizedActor { .. })
+    ));
+}
+
+#[test]
 fn in_progress_reassignment_requires_a_different_responsible_and_keeps_the_epoch() {
     let current = state_in(TaskStatus::InProgress, 2, 4);
     let from = Participant::agent("codex-1").unwrap();
@@ -247,10 +304,12 @@ fn exhaustive_invalid_transitions_are_rejected() {
         (TaskStatus::Reviewing, TaskStatus::Approved),
         (TaskStatus::Reviewing, TaskStatus::ChangesRequested),
         (TaskStatus::Reviewing, TaskStatus::Escalated),
+        (TaskStatus::Reviewing, TaskStatus::Cancelled),
         (TaskStatus::ChangesRequested, TaskStatus::InProgress),
         (TaskStatus::ChangesRequested, TaskStatus::Escalated),
         (TaskStatus::ChangesRequested, TaskStatus::Cancelled),
         (TaskStatus::Escalated, TaskStatus::InProgress),
+        (TaskStatus::Escalated, TaskStatus::Reviewing),
         (TaskStatus::Escalated, TaskStatus::Cancelled),
         (TaskStatus::Blocked, TaskStatus::InProgress),
         (TaskStatus::Blocked, TaskStatus::Cancelled),

@@ -663,7 +663,8 @@ pub struct NotifyConfig {
     /// Comando (argv) executado para notificar; `{title}` e `{message}` são substituídos.
     /// Vazio desliga as notificações.
     pub command: Vec<String>,
-    /// Tipos de evento de task que notificam (`escalated`, `blocked`, `approved`).
+    /// Eventos que notificam (`escalated`, `blocked`, `approved`, `hook_failure`,
+    /// `needs_attention`, `reviewer_unavailable`).
     pub on: Vec<String>,
 }
 
@@ -680,6 +681,8 @@ impl Default for NotifyConfig {
                 "blocked".to_string(),
                 "approved".to_string(),
                 "hook_failure".to_string(),
+                "needs_attention".to_string(),
+                "reviewer_unavailable".to_string(),
             ],
         }
     }

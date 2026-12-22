@@ -1976,66 +1976,83 @@ impl SessionService {
                     else {
                         continue;
                     };
-                    let reviewer_adapter_override = self
-                        .inner
-                        .reviewer_adapter_override
-                        .read()
-                        .expect("reviewer_adapter_override rwlock poisoned")
-                        .clone();
-                    let pgids = Arc::new(Mutex::new(Vec::new()));
-                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let done_notify = Arc::new(Notify::new());
-                    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let cycle_params = CycleRunParams {
-                        bus: Arc::clone(&self.inner.bus),
-                        clock: Arc::clone(&self.inner.clock),
-                        data_dir: self.inner.data_dir.clone(),
-                        octryx_bin: self.inner.octryx_bin.clone(),
-                        run_id: Some(run_id.clone()),
-                        task_id: ts.task_id.clone(),
-                        worker_session_id: worker_sid.clone(),
-                        workdir: worker_wd.clone(),
-                        commit,
-                        summary,
-                        config: cfg,
-                        inherited_env: inherited_env.clone(),
-                        reviewer_adapter_override,
-                        active_cycle_pgids: Arc::clone(&pgids),
-                        cancel: Arc::clone(&cancel),
-                        sessions: self.clone(),
-                        submitted_event_id,
-                        done_notify: Arc::clone(&done_notify),
-                        finished: Arc::clone(&finished),
-                    };
-                    let handle = match ts.status {
-                        TaskStatus::Submitted => tokio::spawn(run_submitted_pipeline(cycle_params)),
-                        TaskStatus::Checking => {
-                            tokio::spawn(resume_checking_pipeline(cycle_params))
-                        }
-                        TaskStatus::Reviewing => {
-                            tokio::spawn(resume_reviewing_pipeline(cycle_params))
-                        }
-                        _ => unreachable!(),
-                    };
-                    let mut jobs = self
-                        .inner
-                        .cycle_jobs
-                        .lock()
-                        .expect("cycle_jobs mutex poisoned");
-                    jobs.retain(|j| !j.finished.load(Ordering::Acquire));
-                    jobs.push(ActiveCycleJob {
-                        task_id: ts.task_id.clone(),
-                        run_id: Some(run_id.clone()),
-                        pgids,
-                        cancel,
-                        handle,
-                        done_notify,
-                        finished,
-                    });
+                    self.spawn_pending_cycle(
+                        ts,
+                        run_id,
+                        (worker_sid, worker_wd),
+                        cfg,
+                        inherited_env,
+                        (commit, summary, submitted_event_id),
+                    );
                 }
                 _ => {}
             }
         }
+    }
+
+    pub(crate) fn spawn_pending_cycle(
+        &self,
+        ts: &octryx_core::TaskState,
+        run_id: &RunId,
+        worker: (&SessionId, &Path),
+        cfg: octryx_core::config::OctryxConfig,
+        inherited_env: &BTreeMap<String, String>,
+        details: (String, Option<String>, EventId),
+    ) {
+        let (worker_sid, worker_wd) = worker;
+        let (commit, summary, submitted_event_id) = details;
+        let reviewer_adapter_override = self
+            .inner
+            .reviewer_adapter_override
+            .read()
+            .expect("reviewer_adapter_override rwlock poisoned")
+            .clone();
+        let pgids = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_notify = Arc::new(Notify::new());
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cycle_params = CycleRunParams {
+            bus: Arc::clone(&self.inner.bus),
+            clock: Arc::clone(&self.inner.clock),
+            data_dir: self.inner.data_dir.clone(),
+            octryx_bin: self.inner.octryx_bin.clone(),
+            run_id: Some(run_id.clone()),
+            task_id: ts.task_id.clone(),
+            worker_session_id: worker_sid.clone(),
+            workdir: worker_wd.to_path_buf(),
+            commit,
+            summary,
+            config: cfg,
+            inherited_env: inherited_env.clone(),
+            reviewer_adapter_override,
+            active_cycle_pgids: Arc::clone(&pgids),
+            cancel: Arc::clone(&cancel),
+            sessions: self.clone(),
+            submitted_event_id,
+            done_notify: Arc::clone(&done_notify),
+            finished: Arc::clone(&finished),
+        };
+        let handle = match ts.status {
+            TaskStatus::Submitted => tokio::spawn(run_submitted_pipeline(cycle_params)),
+            TaskStatus::Checking => tokio::spawn(resume_checking_pipeline(cycle_params)),
+            TaskStatus::Reviewing => tokio::spawn(resume_reviewing_pipeline(cycle_params)),
+            _ => unreachable!(),
+        };
+        let mut jobs = self
+            .inner
+            .cycle_jobs
+            .lock()
+            .expect("cycle_jobs mutex poisoned");
+        jobs.retain(|j| !j.finished.load(Ordering::Acquire));
+        jobs.push(ActiveCycleJob {
+            task_id: ts.task_id.clone(),
+            run_id: Some(run_id.clone()),
+            pgids,
+            cancel,
+            handle,
+            done_notify,
+            finished,
+        });
     }
 
     /// `run.end` a partir de [`RunEndParams`]: humano informa `run_id`; tool `end_run` informa `token` do lead.

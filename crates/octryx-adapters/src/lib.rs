@@ -37,6 +37,7 @@ pub use hook::{HookEvent, parse_hook};
 pub use kiro::{KIRO_TESTED_VERSION, KiroAdapter};
 pub use marker::{comment_marker_line, contents_have_marker, json_marker_field};
 pub use model::{EffortOption, ModelOptions, profile_model_args};
+pub use oneshot::{reviewer_error_message, reviewer_temporarily_unavailable};
 pub use plan::{FileLocation, PlannedFile, SpawnPlan, cleanup, explicit_shell, materialize};
 pub use sandbox::{
     GitWriteSet, LandlockRules, SandboxKind, SandboxPath, SandboxSpec, claude_json_state_regex,

@@ -152,6 +152,13 @@ const TRANSITIONS: &[TransitionRule] = &[
     },
     TransitionRule {
         from: TaskStatus::Escalated,
+        to: TaskStatus::Reviewing,
+        event_type: "review_resumed",
+        actor: ActorRule::Human,
+        round_effect: RoundEffect::Keep,
+    },
+    TransitionRule {
+        from: TaskStatus::Escalated,
         to: TaskStatus::InProgress,
         event_type: "resumed",
         actor: ActorRule::Human,
@@ -180,6 +187,13 @@ const TRANSITIONS: &[TransitionRule] = &[
     },
     TransitionRule {
         from: TaskStatus::InProgress,
+        to: TaskStatus::Cancelled,
+        event_type: "cancelled",
+        actor: ActorRule::CoreOrHuman,
+        round_effect: RoundEffect::Keep,
+    },
+    TransitionRule {
+        from: TaskStatus::Reviewing,
         to: TaskStatus::Cancelled,
         event_type: "cancelled",
         actor: ActorRule::CoreOrHuman,

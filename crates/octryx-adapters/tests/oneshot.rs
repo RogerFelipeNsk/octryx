@@ -15,6 +15,50 @@ use octryx_core::domain::{Verdict, VerdictKind};
 use octryx_core::{SessionId, SessionRole};
 use serde_json::Value;
 
+#[test]
+fn reviewer_error_output_extracts_provider_messages_and_classifies_unavailability() {
+    use octryx_adapters::{reviewer_error_message, reviewer_temporarily_unavailable};
+    let cases = [
+        (
+            r#"{"is_error":true,"result":"You've hit your 5-hour limit"}"#,
+            "",
+            "5-hour limit",
+            true,
+        ),
+        (
+            r#"{"type":"error","error":{"message":"rate limit 429"}}"#,
+            "",
+            "rate limit 429",
+            true,
+        ),
+        ("", "stderr reason", "stderr reason", false),
+        ("ordinary failure", "", "ordinary failure", false),
+    ];
+    for (stdout, stderr, expected, unavailable) in cases {
+        let msg = reviewer_error_message(stdout, stderr).unwrap();
+        assert!(msg.contains(expected));
+        assert_eq!(reviewer_temporarily_unavailable(&msg), unavailable);
+    }
+    assert!(!reviewer_temporarily_unavailable(
+        "erro na validação do diff"
+    ));
+    assert_eq!(
+        reviewer_error_message(r#"{"type":"turn.failed","error":"falhou"}"#, "").as_deref(),
+        Some("falhou")
+    );
+    assert_eq!(
+        reviewer_error_message(r#"{"type":"agent_message","message":"rate limit"}"#, "").as_deref(),
+        None
+    );
+    assert!(reviewer_temporarily_unavailable("cota esgotada"));
+    assert!(reviewer_temporarily_unavailable("HTTP 529 overload"));
+    assert!(!reviewer_temporarily_unavailable(
+        "prompt exceeds context limit"
+    ));
+    assert!(!reviewer_temporarily_unavailable("file has 4290 lines"));
+    assert!(!reviewer_temporarily_unavailable("line limit reached"));
+}
+
 const VERDICT_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
