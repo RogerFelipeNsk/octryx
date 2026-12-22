@@ -83,6 +83,25 @@ impl CommandPolicy {
                 rule: None,
             },
         };
+        let decision = if is_command_tool(&tool.to_ascii_lowercase())
+            && decision.action == HookAction::Deny
+            && command_reads_harness_output(&raw_summary)
+        {
+            let advice = if raw_summary.contains(".gemini/antigravity-cli/brain/") {
+                "read_file no agy"
+            } else {
+                "Read, Grep ou Glob no Claude Code"
+            };
+            HookDecision {
+                reason: format!(
+                    "{}; o terminal não lê essas pastas; use a ferramenta de leitura de arquivos do harness ({advice})",
+                    decision.reason
+                ),
+                ..decision
+            }
+        } else {
+            decision
+        };
         let sanitized = sanitize_summary(&raw_summary, session_token);
         let summary = truncate_chars(&sanitized, MAX_SUMMARY_CHARS);
         AgentCommandDecisionPayload {
@@ -91,6 +110,12 @@ impl CommandPolicy {
             decision,
         }
     }
+}
+
+fn command_reads_harness_output(command: &str) -> bool {
+    (command.contains("/.claude/projects/")
+        && (command.contains("/tool-results") || command.contains("/memory")))
+        || command.contains("/.gemini/antigravity-cli/brain/")
 }
 
 /// Comandos que só leem os arquivos dos argumentos.
@@ -253,6 +278,23 @@ fn is_command_tool(lower: &str) -> bool {
     )
 }
 
+pub(crate) fn is_file_tool(tool: &str) -> bool {
+    let lower = tool.to_ascii_lowercase();
+    is_write_tool(&lower)
+        || matches!(
+            lower.as_str(),
+            "fs_write"
+                | "str_replace"
+                | "read"
+                | "read_file"
+                | "fs_read"
+                | "view_file"
+                | "grep"
+                | "glob"
+                | "list_dir"
+        )
+}
+
 fn is_write_tool(lower: &str) -> bool {
     matches!(
         lower,
@@ -346,6 +388,16 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifica_ferramentas_de_arquivo() {
+        for tool in ["Edit", "read_file", "GREP", "list_dir"] {
+            assert!(is_file_tool(tool), "{tool}");
+        }
+        for tool in ["Bash", "mcp__octryx__task_show"] {
+            assert!(!is_file_tool(tool), "{tool}");
+        }
+    }
 
     #[test]
     fn default_policy_regression_table() {
@@ -502,5 +554,49 @@ mod tests {
             let result = policy.evaluate_pre_tool_use(&serde_json::json!({"tool_name":claude_tool,"tool_input":{"file_path":"/tmp/secret.txt"}}), None);
             assert_eq!(result.decision.action, HookAction::Deny, "{claude_tool}");
         }
+    }
+
+    #[test]
+    fn denied_harness_output_reads_explain_the_file_reader_path() {
+        let policy = CommandPolicy::compile(&PolicyConfig::default()).unwrap();
+        for (command, advice) in [
+            (
+                "cat ~/.claude/projects/x/tool-results/out.txt",
+                "Read, Grep ou Glob",
+            ),
+            (
+                "tail ~/.gemini/antigravity-cli/brain/x/out.txt",
+                "read_file",
+            ),
+        ] {
+            let result = policy.evaluate_pre_tool_use(
+                &serde_json::json!({"tool_name":"Bash","tool_input":{"command":command}}),
+                None,
+            );
+            assert_eq!(result.decision.action, HookAction::Deny, "{command}");
+            let baseline = policy.evaluate_text(command);
+            assert_eq!(result.decision.rule, baseline.rule);
+            assert!(result.decision.reason.contains("terminal"));
+            assert!(result.decision.reason.contains(advice));
+        }
+    }
+
+    #[test]
+    fn unrelated_denials_and_allowed_commands_keep_their_reason() {
+        let policy = CommandPolicy::compile(&PolicyConfig::default()).unwrap();
+        for command in ["cat ~/.claude/settings.json", "git push"] {
+            let result = policy.evaluate_pre_tool_use(
+                &serde_json::json!({"tool_name":"Bash","tool_input":{"command":command}}),
+                None,
+            );
+            assert_eq!(result.decision.action, HookAction::Deny);
+            assert!(!result.decision.reason.contains("ferramenta de leitura"));
+        }
+        let allowed = policy.evaluate_pre_tool_use(
+            &serde_json::json!({"tool_name":"Bash","tool_input":{"command":"pwd"}}),
+            None,
+        );
+        assert_eq!(allowed.decision.action, HookAction::Allow);
+        assert_eq!(allowed.decision.reason, "permitido pela política");
     }
 }

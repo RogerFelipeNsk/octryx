@@ -50,6 +50,10 @@ const AGY_DENY_RULES: &[&str] = &[
     "command(sudo)",
 ];
 
+/// O agy 1.6.1 ignora `enableTerminalSandbox: false`: sem `BypassSandbox`, todo comando falha
+/// dentro do sandbox do Octryx.
+const AGY_SANDBOX_NOTE: &str = "\n\nNesta sessão, use `BypassSandbox: true` em todo `run_command`; isso desliga só o sandbox interno do agy, que não funciona aqui. O sandbox do Octryx continua valendo. Não altere `~/.gemini`.\n";
+
 /// O `agy -p` nega comandos de terminal e, quando o modelo tenta um, sai com resposta vazia.
 const AGY_REVIEW_NOTE: &str = "\n\nVocê está em modo só leitura e sem terminal: não execute \
 comandos (nem git). Use apenas o diff acima e as ferramentas de leitura de arquivos.";
@@ -98,6 +102,13 @@ impl Adapter for AntigravityAdapter {
         };
         settings.insert("enableTerminalSandbox".to_string(), Value::Bool(false));
         plan.args[pos + 1] = Value::Object(settings).to_string();
+        if let Some(role) = plan
+            .files
+            .iter_mut()
+            .find(|file| file.path.ends_with("skills/role/SKILL.md"))
+        {
+            role.contents.push_str(AGY_SANDBOX_NOTE);
+        }
     }
 
     fn sandbox_state_dirs(&self, home: &std::path::Path) -> Vec<crate::sandbox::SandboxPath> {
@@ -409,11 +420,14 @@ fn agy_hook_output(event: &str, decision: Option<&HookDecision>) -> HookOutput {
 
 struct AgyDetector {
     permission: Regex,
+    harness_permission: Regex,
+    permission_options: Regex,
     idle_chrome: Regex,
     folder_trust: Regex,
     announcement: Regex,
     screen_mode: bool,
     state: Option<SessionState>,
+    permission_was_busy: bool,
 }
 
 impl AgyDetector {
@@ -421,12 +435,19 @@ impl AgyDetector {
         Self {
             permission: Regex::new(r"Requesting permission for:|Run this command\?")
                 .expect("regex de permissão"),
+            harness_permission: Regex::new(
+                r"Allow access to this file\?|Allow access to this URL\?|Allow calling this tool\?",
+            )
+            .expect("regex de permissão do harness"),
+            permission_options: Regex::new(r"Yes, allow|Yes, and always|No, deny")
+                .expect("regex de resposta de permissão"),
             idle_chrome: Regex::new(r"for shortcuts").expect("regex de prompt"),
             folder_trust: Regex::new(r"Do you trust the contents of this project\?")
                 .expect("regex de confiança"),
             announcement: Regex::new(r"(?i)esc to dismiss").expect("regex de anúncio"),
             screen_mode,
             state: None,
+            permission_was_busy: false,
         }
     }
 
@@ -463,7 +484,13 @@ impl StateDetector for AgyDetector {
             return None;
         }
         let text = screen.text();
-        if self.permission.is_match(&text) {
+        if self.permission.is_match(&text)
+            || (self.harness_permission.is_match(&text) && self.permission_options.is_match(&text))
+        {
+            // A tela é relida enquanto o pedido está aberto: só a primeira leitura vê o estado anterior.
+            if self.state != Some(SessionState::NeedsAttention) {
+                self.permission_was_busy = self.state == Some(SessionState::Busy);
+            }
             return self.emit(
                 SessionState::NeedsAttention,
                 StateSource::Screen,
@@ -480,6 +507,13 @@ impl StateDetector for AgyDetector {
                 SessionState::Idle,
                 StateSource::Screen,
                 "tela com prompt livre".to_string(),
+            );
+        }
+        if self.state == Some(SessionState::NeedsAttention) && self.permission_was_busy {
+            return self.emit(
+                SessionState::Busy,
+                StateSource::Screen,
+                "pedido de permissão respondido".to_string(),
             );
         }
         if !self.screen_mode {

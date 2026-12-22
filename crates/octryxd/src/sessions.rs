@@ -73,6 +73,8 @@ use crate::service::CoreService;
 
 const SCREEN_DEBOUNCE: Duration = Duration::from_millis(150);
 const GENERIC_SILENCE_AFTER: Duration = Duration::from_millis(800);
+const ATTENTION_NOTICE_AFTER: Duration = Duration::from_secs(10);
+const FILE_TOOL_NOTICE_AFTER: Duration = Duration::from_secs(120);
 const PAUSE_IDLE_SETTLE: Duration = Duration::from_secs(3);
 const HUMAN_INPUT_ARBITRATION: Duration = Duration::from_secs(2);
 const DEFAULT_KILL_GRACE_MS: u64 = 200;
@@ -212,7 +214,8 @@ impl SessionError {
 enum SessionSignal {
     Output(Vec<u8>),
     Osc(OscSequence),
-    Hook(HookEvent, oneshot::Sender<Option<StateChange>>),
+    Hook(HookEvent, oneshot::Sender<(Option<StateChange>, u64)>),
+    FileToolAllowed(String, u64),
     MessagesConsumed(Vec<EventId>),
     Exit(Option<i32>),
 }
@@ -511,6 +514,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) reviewer_adapter_override: RwLock<Option<Arc<dyn Adapter + Send + Sync>>>,
     pub(crate) profile_adapter_overrides: RwLock<HashMap<String, AdapterFactory>>,
     pub(crate) round_timeout_override: RwLock<Option<Duration>>,
+    pub(crate) attention_notice_override: RwLock<Option<(Duration, Duration)>>,
     pub(crate) approval_timeout_override: RwLock<Option<Duration>>,
     pub(crate) sandbox_exec_override: RwLock<Option<PathBuf>>,
     pub(crate) approvals: ApprovalQueue,
@@ -582,6 +586,7 @@ impl SessionService {
                 reviewer_adapter_override: RwLock::new(None),
                 profile_adapter_overrides: RwLock::new(HashMap::new()),
                 round_timeout_override: RwLock::new(None),
+                attention_notice_override: RwLock::new(None),
                 approval_timeout_override: RwLock::new(None),
                 sandbox_exec_override: RwLock::new(None),
                 approvals: ApprovalQueue::default(),
@@ -659,6 +664,15 @@ impl SessionService {
             .round_timeout_override
             .write()
             .expect("round_timeout_override rwlock poisoned") = Some(timeout);
+    }
+
+    #[doc(hidden)]
+    pub fn set_attention_notice_override(&self, attention: Duration, file_tool: Duration) {
+        *self
+            .inner
+            .attention_notice_override
+            .write()
+            .expect("attention notice lock poisoned") = Some((attention, file_tool));
     }
 
     /// Sobe uma nova sessão conforme `SessionSpawnParams`, materializa arquivos do adapter
@@ -2254,10 +2268,11 @@ impl SessionService {
             return Err(SessionError::Exited(session_id));
         }
 
-        let state_change = reply_rx
+        let (state_change, hook_generation) = reply_rx
             .await
             .map_err(|_| SessionError::Exited(session_id.clone()))?;
 
+        let mut allowed_file_tool = None;
         let decision = if is_pre_tool_use {
             let decision_payload = entry
                 .policy
@@ -2275,23 +2290,32 @@ impl SessionService {
                 &decision_payload,
             )
             .await?;
-            if decision_payload.decision.action == HookAction::Ask {
-                let final_decision = self
-                    .request_hook_approval(
-                        &entry,
-                        task_id,
-                        decision_payload.tool,
-                        decision_payload.summary,
-                        decision_payload.decision.rule,
-                    )
-                    .await?;
-                Some(final_decision)
+            let tool = decision_payload.tool.clone();
+            let final_decision = if decision_payload.decision.action == HookAction::Ask {
+                self.request_hook_approval(
+                    &entry,
+                    task_id,
+                    decision_payload.tool,
+                    decision_payload.summary,
+                    decision_payload.decision.rule,
+                )
+                .await?
             } else {
-                Some(decision_payload.decision)
+                decision_payload.decision
+            };
+            if final_decision.action == HookAction::Allow && crate::policy::is_file_tool(&tool) {
+                allowed_file_tool = Some(tool);
             }
+            Some(final_decision)
         } else {
             None
         };
+
+        if let Some(tool) = allowed_file_tool {
+            let _ = entry
+                .cmd_tx
+                .send(SessionSignal::FileToolAllowed(tool, hook_generation));
+        }
 
         Ok(HookReportResult {
             session_id,
@@ -2340,7 +2364,7 @@ impl SessionService {
             return Err(SessionError::Exited(session_id));
         }
 
-        let change = reply_rx
+        let (change, _) = reply_rx
             .await
             .map_err(|_| SessionError::Exited(session_id.clone()))?;
         Ok((session_id, change))
@@ -3116,7 +3140,7 @@ impl SessionService {
         let detail: String = detail.chars().take(600).collect();
         self.publish_runtime_message(
             &lead,
-            task_id,
+            Some(task_id),
             format!("task {task_id} {outcome} (worker {worker}). {detail} Detalhes: tool status ou `octryx task show {task_id}`."),
         ).await;
     }
@@ -3138,17 +3162,23 @@ impl SessionService {
         let worker_body = format!(
             "faltam {minutes} min para o limite da rodada (guardrail {guardrail}): commite o progresso agora; se precisar de mais tempo, avise o lead"
         );
-        self.publish_runtime_message(worker, task_id, worker_body)
+        self.publish_runtime_message(worker, Some(task_id), worker_body)
             .await;
         if let Some(lead) = lead {
             let body = format!(
                 "task {task_id}: worker {worker} perto do limite ({guardrail}, faltam {minutes} min); o humano pode aumentar `[guardrails] max_minutes`."
             );
-            self.publish_runtime_message(&lead, task_id, body).await;
+            self.publish_runtime_message(&lead, Some(task_id), body)
+                .await;
         }
     }
 
-    async fn publish_runtime_message(&self, recipient: &SessionId, task_id: &TaskId, body: String) {
+    async fn publish_runtime_message(
+        &self,
+        recipient: &SessionId,
+        task_id: Option<&TaskId>,
+        body: String,
+    ) {
         let dest = Participant::Agent(recipient.as_str().to_string());
         let Ok(subject) = Subject::msg(&dest) else {
             return;
@@ -3157,8 +3187,8 @@ impl SessionService {
             kind: MessageKind::Info,
             to: dest,
             body,
-            refs: Some(MessageRefs {
-                task_id: Some(task_id.clone()),
+            refs: task_id.map(|id| MessageRefs {
+                task_id: Some(id.clone()),
                 files: Vec::new(),
             }),
             expects_reply: false,
@@ -3166,12 +3196,19 @@ impl SessionService {
         let Ok(payload) = serde_json::to_value(&msg) else {
             return;
         };
-        let event = EventBuilder::new(subject, "message")
-            .task_id(task_id.clone())
-            .payload(payload)
-            .build_with_source(Participant::Core, EventId::new(), self.inner.clock.now());
+        let builder = EventBuilder::new(subject, "message");
+        let builder = if let Some(id) = task_id {
+            builder.task_id(id.clone())
+        } else {
+            builder
+        };
+        let event = builder.payload(payload).build_with_source(
+            Participant::Core,
+            EventId::new(),
+            self.inner.clock.now(),
+        );
         if let Err(err) = self.inner.bus.publish(event).await {
-            warn!(task = %task_id, recipient = %recipient, error = %err, "falha ao publicar aviso de limite");
+            warn!(recipient = %recipient, error = %err, "falha ao publicar aviso");
         }
     }
 
@@ -3897,10 +3934,33 @@ async fn run_session_supervisor(
     let mut screen_deadline: Option<Instant> = None;
     let mut silence_deadline: Option<Instant> = None;
     let mut notify_deadline: Option<Instant> = None;
+    let mut attention_deadline: Option<Instant> = None;
+    let mut attention_since = Instant::now();
+    let mut attention_notified = false;
+    let mut file_tool_deadline: Option<(Instant, String)> = None;
+    let mut hook_generation = 0u64;
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut msg_stream_open = true;
 
     let exit_code: Option<i32> = loop {
+        if current_state != SessionState::Busy {
+            file_tool_deadline = None;
+        }
+        if current_state == SessionState::NeedsAttention && has_reached_idle {
+            if attention_deadline.is_none() {
+                let timeout = weak_inner
+                    .upgrade()
+                    .and_then(|inner| *inner.attention_notice_override.read().ok()?)
+                    .map(|v| v.0)
+                    .unwrap_or(ATTENTION_NOTICE_AFTER);
+                attention_since = Instant::now();
+                attention_deadline = Some(attention_since + timeout);
+                attention_notified = false;
+            }
+        } else {
+            attention_deadline = None;
+            attention_notified = false;
+        }
         let pause_settle_deadline = *entry
             .pause_idle_settle_deadline
             .lock()
@@ -3966,6 +4026,8 @@ async fn run_session_supervisor(
                         infer_handoff_if_idle(&entry, current_state);
                     }
                     Some(SessionSignal::Hook(hook_event, reply_tx)) => {
+                        hook_generation = hook_generation.wrapping_add(1);
+                        file_tool_deadline = None;
                         entry.note_activity(clock.now());
                         let mut newly_captured_native: Option<String> = None;
                         if let Some(native) = hook_event.native_session_id.as_ref() {
@@ -4021,8 +4083,13 @@ async fn run_session_supervisor(
                                 &*clock,
                             ).await;
                         }
-                        let _ = reply_tx.send(published_change);
+                        let _ = reply_tx.send((published_change, hook_generation));
                     }
+                    Some(SessionSignal::FileToolAllowed(tool, generation)) if generation == hook_generation => {
+                        let delay = weak_inner.upgrade().and_then(|i| *i.attention_notice_override.read().ok()?).map_or(FILE_TOOL_NOTICE_AFTER, |v| v.1);
+                        file_tool_deadline = Some((Instant::now() + delay, tool));
+                    }
+                    Some(SessionSignal::FileToolAllowed(_, _)) => {}
                     Some(SessionSignal::MessagesConsumed(ids)) => {
                         pending_notifications.retain(|n| !ids.contains(&n.message_id));
                         if pending_notifications.is_empty() && pending_initial_prompt.is_none() {
@@ -4240,6 +4307,26 @@ async fn run_session_supervisor(
                 }
                 infer_handoff_if_idle(&entry, current_state);
             }
+            () = sleep_until_opt(attention_deadline), if attention_deadline.is_some() && !attention_notified => {
+                attention_notified = true;
+                // Quem já digitou no terminal viu o pedido: alguns harnesses só mudam de estado
+                // no próximo hook, bem depois da resposta.
+                let answered = entry
+                    .human_input_remaining(attention_since.elapsed())
+                    .is_some();
+                if current_state == SessionState::NeedsAttention && !answered {
+                    let session = entry.id.to_string();
+                    let body = format!("sessão {session} parada à espera de resposta no terminal, em geral um pedido de permissão do próprio harness; só o humano responde: `octryx attach {session}`");
+                    send_attention_notice(&entry, &weak_inner, &body).await;
+                }
+            }
+            () = sleep_until_opt(file_tool_deadline.as_ref().map(|x| x.0)), if file_tool_deadline.is_some() => {
+                if let Some((_, tool)) = file_tool_deadline.take() && current_state == SessionState::Busy {
+                    let session = entry.id.to_string();
+                    let body = format!("sessão {session} sem atividade desde um pedido da ferramenta {tool}; pode estar esperando permissão no terminal: o humano confere com `octryx attach {session}`");
+                    send_attention_notice(&entry, &weak_inner, &body).await;
+                }
+            }
         }
     };
 
@@ -4420,6 +4507,29 @@ fn handoff_file_written_during_pause(entry: &SessionEntry) -> bool {
     };
     let mod_dt: DateTime<Utc> = modified.into();
     mod_dt + ChronoDuration::seconds(1) >= paused_at
+}
+
+async fn send_attention_notice(
+    entry: &SessionEntry,
+    weak_inner: &Weak<SessionServiceInner>,
+    body: &str,
+) {
+    if entry.role == SessionRole::Worker
+        && let (Some(lead), Some(inner)) = (&entry.lead_session_id, weak_inner.upgrade())
+    {
+        let service = SessionService { inner };
+        let task_id = entry.snapshot_info().task_id;
+        service
+            .publish_runtime_message(lead, task_id.as_ref(), body.to_string())
+            .await;
+    }
+    let session = entry.id.to_string();
+    dispatch_notification(
+        &entry.notify,
+        "needs_attention",
+        format!("Octryx: atenção necessária ({session})"),
+        body,
+    );
 }
 
 async fn sleep_until_opt(deadline: Option<Instant>) {
