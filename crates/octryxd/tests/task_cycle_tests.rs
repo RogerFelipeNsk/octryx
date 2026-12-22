@@ -1072,3 +1072,127 @@ async fn checks_and_review_use_the_commit_the_worktree_started_from() {
     .await
     .unwrap();
 }
+
+/// O commit de origem pode existir só numa ref remota (merge feito no GitHub): ele não é entrega
+/// do worker. Um commit feito depois é.
+#[tokio::test]
+async fn idle_worker_does_not_deliver_the_commit_it_started_from() {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let data_dir = TempDir::new().unwrap();
+        let out_tmp = TempDir::new().unwrap();
+        let repo_tmp = TempDir::new().unwrap();
+        let repo = repo_tmp.path();
+        init_git_repo(repo);
+        let script = repo.join("agent_fake.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf %s \"$OCTRYX_SESSION_TOKEN\" > \"${TOK_OUT:-.octryx/token}\"\necho pronto\nwhile [ ! -e .octryx/go ]; do sleep 0.1; done\necho fim\nsleep 60\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            repo.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[agents.fake]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\"]\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "--quiet", "-m", "config"]);
+        let base = git_in(
+            repo,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "merge no remoto"],
+        );
+        git_in(repo, &["update-ref", "refs/remotes/origin/main", &base]);
+
+        let daemon = start_daemon(DaemonConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            rebuild_projections: false,
+        })
+        .await
+        .unwrap();
+        let reviewer_script = out_tmp.path().join("reviewer.sh");
+        write_stub_approver_script(&reviewer_script);
+        daemon
+            .sessions()
+            .set_reviewer_adapter_override(Arc::new(StubApproveReviewerAdapter(reviewer_script)));
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let lead_token_path = out_tmp.path().join("lead.tok");
+        let lead = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "fake", "role": "lead", "workdir": repo,
+                    "session_id": "lead-remote-base",
+                    "env": {"PATH": std::env::var("PATH").unwrap_or_default(),
+                            "TOK_OUT": lead_token_path},
+                    "cols": 80, "rows": 24,
+                }),
+            )
+            .await;
+        assert!(lead.get("error").is_none(), "{lead:?}");
+        let lead_token = wait_for_file(&lead_token_path).await;
+        let created = rpc
+            .call(
+                METHOD_AGENT_TASK_CREATE,
+                serde_json::json!({"token": lead_token, "task": {
+                    "id": "T-REMOTE", "goal": "g", "acceptance": ["a"],
+                    "allowed_paths": ["src/**"], "base_ref": "origin/main",
+                }}),
+            )
+            .await;
+        assert!(created.get("error").is_none(), "{created:?}");
+        let spawned = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({"token": lead_token, "profile": "fake", "task_id": "T-REMOTE"}),
+            )
+            .await;
+        assert!(spawned.get("error").is_none(), "{spawned:?}");
+        let spawned: AgentSpawnResult = serde_json::from_value(spawned["result"].clone()).unwrap();
+        assert_eq!(git_in(&spawned.worktree, &["rev-parse", "HEAD"]), base);
+
+        let submitted = async || -> Vec<String> {
+            daemon
+                .bus()
+                .list(
+                    &SubjectFilter::parse("tasks.T-REMOTE.submitted").unwrap(),
+                    Some(1),
+                    10,
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.event.payload["commit"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let idle = SubjectFilter::parse(&format!("agents.{}.state_changed", spawned.session_id))
+            .unwrap();
+        while !daemon
+            .bus()
+            .list(&idle, Some(1), 20)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.event.payload["change"]["state"]["state"] == "idle")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // A checagem automática roda 3 s depois de o worker ficar ocioso.
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        assert_eq!(submitted().await, Vec::<String>::new());
+
+        fs::write(spawned.worktree.join("src/lib.rs"), "// entrega\n").unwrap();
+        git_in(&spawned.worktree, &["commit", "--quiet", "-am", "entrega"]);
+        let head = git_in(&spawned.worktree, &["rev-parse", "HEAD"]);
+        fs::write(spawned.worktree.join(".octryx/go"), "").unwrap();
+        while submitted().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(submitted().await, [head]);
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

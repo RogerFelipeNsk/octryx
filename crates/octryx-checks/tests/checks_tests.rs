@@ -132,6 +132,19 @@ fn sensitive_scan_flags_personal_email_and_allows_example_and_binary() {
     assert_eq!(findings, vec!["src/leak.rs:2 [email]"]);
 }
 
+/// Os hashes ficam gravados no log e são comparados entre rodadas: o formato não pode mudar.
+#[test]
+fn diff_hash_matches_known_sha256_vectors() {
+    assert_eq!(
+        hash_normalized_diff(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hash_normalized_diff("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
 #[test]
 fn diff_hash_and_failure_signature_are_stable_across_irrelevant_changes() {
     let diff_a = "\

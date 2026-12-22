@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A reviewer that hits a usage limit or is temporarily unavailable no longer counts as an invalid verdict and no longer ends the worker. Octryx retries every 5 minutes for up to 6 hours, and that time does not count toward the task limits. After that the task is escalated as `reviewer_unavailable`.
+- A worker that goes idle before committing no longer has its starting commit delivered as its own work. This happened when that commit existed only in a remote branch, such as a merge made on GitHub, and it used up a review round.
 - When the reviewer process fails, the escalation reason includes its exit code and the message it printed.
 
 ### Security

@@ -4729,16 +4729,18 @@ async fn auto_submit_commit(
     };
     let head = git(vec!["rev-parse".into(), "HEAD".into()]).await?;
     let branch = git(vec!["symbolic-ref".into(), "--short".into(), "HEAD".into()]).await?;
-    // Commits do worker: alcançáveis pelo HEAD e por nenhuma outra branch.
-    let own = git(vec![
+    // Commits do worker: alcançáveis pelo HEAD, mas não por outra branch nem pelo commit de
+    // origem do worktree, que pode existir só numa ref remota.
+    let mut args = vec![
         "rev-list".into(),
         "--max-count=1".into(),
         "HEAD".into(),
         "--not".into(),
         format!("--exclude={branch}"),
         "--branches".into(),
-    ])
-    .await?;
+    ];
+    args.extend(state.base_commit);
+    let own = git(args).await?;
     if own.is_empty() {
         return Ok(None);
     }
