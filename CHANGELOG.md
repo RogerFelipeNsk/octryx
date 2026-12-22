@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Updated dependencies, including `rusqlite` 0.44, `toml` 1.2, `nix` 0.32 and `ulid` 3.
 
+### Fixed
+
+- `octryx stop --all` now also stops the daemon process (including daemons from earlier versions) instead of only ending its sessions, so upgrades take effect.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

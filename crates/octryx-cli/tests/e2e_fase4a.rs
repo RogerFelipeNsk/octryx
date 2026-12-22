@@ -901,7 +901,6 @@ fn deterministic_max_rounds_escalates_and_stop_all_blocks_with_notification() {
     let cwd = linked_worktree_configured(base.path(), &[], &cfg);
 
     let mut daemon = spawn_daemon(data_dir);
-    let daemon_pid = daemon.pid();
 
     let (lead_id, lead_token) = spawn_fake_lead(data_dir, &cwd, &token_dir);
     let mut lead_mcp = McpProc::spawn(data_dir, &cwd, &lead_token);
@@ -1002,6 +1001,16 @@ fn deterministic_max_rounds_escalates_and_stop_all_blocks_with_notification() {
         "octryx stop --all falhou: {}",
         String::from_utf8_lossy(&stop_out.stderr)
     );
+
+    // O comando só volta depois que o daemon terminou; o próximo sobe com o estado preservado.
+    assert!(!run_octryx(data_dir, &cwd, &["status"]).status.success());
+    assert!(
+        daemon
+            .terminate_gracefully(Duration::from_secs(5))
+            .success()
+    );
+    let mut daemon = spawn_daemon(data_dir);
+    let daemon_pid = daemon.pid();
 
     let blocked = wait_for_task_status(
         data_dir,
