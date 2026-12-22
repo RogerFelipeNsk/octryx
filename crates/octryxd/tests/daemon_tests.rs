@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -10,8 +11,8 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use octryx_bus::{
-    BusError, Delivery, EventBus, ExpiredReport, Published, SequencedEvent, StateUpdate,
-    SystemClock, TransactionResult,
+    BusError, Clock, Delivery, EventBus, ExpiredReport, ManualClock, Published, SequencedEvent,
+    SqliteBus, StateUpdate, SystemClock, TransactionResult,
 };
 use octryx_core::{
     Event, EventBuilder, EventId, Limits, Participant, RunId, Subject, SubjectFilter, Task, TaskId,
@@ -891,4 +892,211 @@ async fn d22_request_events_and_causation_id_for_accepted_and_rejected_commands(
     assert_eq!(events[9].payload["error_kind"], "invalid_transition");
 
     daemon.shutdown().await.unwrap();
+}
+
+struct CountingBus {
+    inner: SqliteBus,
+    next_deadline_calls: AtomicUsize,
+    process_expired_calls: AtomicUsize,
+}
+
+impl CountingBus {
+    fn new(inner: SqliteBus) -> Self {
+        Self {
+            inner,
+            next_deadline_calls: AtomicUsize::new(0),
+            process_expired_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl EventBus for CountingBus {
+    fn publish(&self, event: Event) -> BoxFuture<'_, Result<Published, BusError>> {
+        self.inner.publish(event)
+    }
+    fn subscribe(
+        &self,
+        filter: SubjectFilter,
+        from_seq: Option<u64>,
+    ) -> BoxFuture<'_, Result<BoxStream<'static, Result<SequencedEvent, BusError>>, BusError>> {
+        self.inner.subscribe(filter, from_seq)
+    }
+    fn list(
+        &self,
+        filter: &SubjectFilter,
+        from_seq: Option<u64>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<SequencedEvent>, BusError>> {
+        self.inner.list(filter, from_seq, limit)
+    }
+    fn transaction(
+        &self,
+        state_updates: Vec<StateUpdate>,
+        events: Vec<Event>,
+    ) -> BoxFuture<'_, Result<TransactionResult, BusError>> {
+        self.inner.transaction(state_updates, events)
+    }
+    fn get_task_state(&self, id: &TaskId) -> BoxFuture<'_, Result<Option<TaskState>, BusError>> {
+        self.inner.get_task_state(id)
+    }
+    fn ensure_consumer(
+        &self,
+        name: &str,
+        filter: SubjectFilter,
+        ack_wait: Duration,
+        max_deliver: u32,
+    ) -> BoxFuture<'_, Result<(), BusError>> {
+        self.inner
+            .ensure_consumer(name, filter, ack_wait, max_deliver)
+    }
+    fn fetch(
+        &self,
+        consumer: &str,
+        max: usize,
+        wait: Duration,
+    ) -> BoxFuture<'_, Result<Vec<Delivery>, BusError>> {
+        self.inner.fetch(consumer, max, wait)
+    }
+    fn ack(&self, consumer: &str, seq: u64) -> BoxFuture<'_, Result<(), BusError>> {
+        self.inner.ack(consumer, seq)
+    }
+    fn nak(
+        &self,
+        consumer: &str,
+        seq: u64,
+        delay: Duration,
+    ) -> BoxFuture<'_, Result<(), BusError>> {
+        self.inner.nak(consumer, seq, delay)
+    }
+    fn next_pending_deadline(&self) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, BusError>> {
+        self.next_deadline_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.next_pending_deadline()
+    }
+    fn process_expired(&self) -> BoxFuture<'_, Result<ExpiredReport, BusError>> {
+        self.process_expired_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.process_expired()
+    }
+    fn recover_task_projections(&self, rebuild: bool) -> BoxFuture<'_, Result<usize, BusError>> {
+        self.inner.recover_task_projections(rebuild)
+    }
+    fn recover_session_projections(&self, rebuild: bool) -> BoxFuture<'_, Result<usize, BusError>> {
+        self.inner.recover_session_projections(rebuild)
+    }
+    fn get_session(
+        &self,
+        id: &octryx_core::SessionId,
+    ) -> BoxFuture<'_, Result<Option<octryx_core::api::SessionInfo>, BusError>> {
+        self.inner.get_session(id)
+    }
+    fn list_sessions(
+        &self,
+        include_exited: bool,
+    ) -> BoxFuture<'_, Result<Vec<octryx_core::api::SessionInfo>, BusError>> {
+        self.inner.list_sessions(include_exited)
+    }
+    fn subscribe_pending_changes(&self) -> watch::Receiver<u64> {
+        self.inner.subscribe_pending_changes()
+    }
+    fn get_event_by_id(
+        &self,
+        id: &EventId,
+    ) -> BoxFuture<'_, Result<Option<SequencedEvent>, BusError>> {
+        self.inner.get_event_by_id(id)
+    }
+    fn fetch_correlated(
+        &self,
+        consumer: &str,
+        correlation_id: Option<EventId>,
+        max: usize,
+        wait: Duration,
+    ) -> BoxFuture<'_, Result<Vec<Delivery>, BusError>> {
+        self.inner
+            .fetch_correlated(consumer, correlation_id, max, wait)
+    }
+    fn count_unread(&self, consumer: &str) -> BoxFuture<'_, Result<u32, BusError>> {
+        self.inner.count_unread(consumer)
+    }
+    fn unread_event_ids(&self, consumer: &str) -> BoxFuture<'_, Result<Vec<EventId>, BusError>> {
+        self.inner.unread_event_ids(consumer)
+    }
+    fn pending_inbox_events(
+        &self,
+        consumer: &str,
+    ) -> BoxFuture<'_, Result<Vec<SequencedEvent>, BusError>> {
+        self.inner.pending_inbox_events(consumer)
+    }
+    fn dismiss_inbox_event(&self, consumer: &str, seq: u64) -> BoxFuture<'_, Result<(), BusError>> {
+        self.inner.dismiss_inbox_event(consumer, seq)
+    }
+}
+
+#[tokio::test]
+async fn scheduler_does_not_spin_on_expired_delivery_without_consumer() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let inner = SqliteBus::open_with_clock(dir.path().join("octryx.db"), clock.clone()).unwrap();
+
+    inner
+        .ensure_consumer(
+            "idle-consumer",
+            SubjectFilter::parse("msgs.idle").unwrap(),
+            Duration::from_millis(50),
+            100,
+        )
+        .await
+        .unwrap();
+    let ev = EventBuilder::new(Subject::parse("msgs.idle").unwrap(), "msg").build_with_source(
+        Participant::Core,
+        EventId::new(),
+        clock.now(),
+    );
+    inner.publish(ev).await.unwrap();
+    let got = inner
+        .fetch("idle-consumer", 1, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 1);
+
+    // Avança o relógio além do ack_wait para que a entrega já esteja vencida sem consumidor.
+    clock.advance_ms(100);
+
+    let counting = Arc::new(CountingBus::new(inner));
+    let bus: Arc<dyn EventBus> = counting.clone();
+    let daemon = start_daemon_with_bus(
+        DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            rebuild_projections: false,
+        },
+        bus,
+        clock,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let next_1 = counting.next_deadline_calls.load(Ordering::SeqCst);
+    let proc_1 = counting.process_expired_calls.load(Ordering::SeqCst);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let next_2 = counting.next_deadline_calls.load(Ordering::SeqCst);
+    let proc_2 = counting.process_expired_calls.load(Ordering::SeqCst);
+
+    daemon.shutdown().await.unwrap();
+
+    assert!(
+        next_1 <= 10,
+        "next_pending_deadline chamado demais em 1s: {next_1}"
+    );
+    assert!(
+        proc_1 <= 5,
+        "process_expired chamado demais em 1s: {proc_1}"
+    );
+    assert_eq!(
+        next_2, next_1,
+        "next_pending_deadline cresceu na segunda janela de 1s: {next_1} -> {next_2}"
+    );
+    assert_eq!(
+        proc_2, proc_1,
+        "process_expired cresceu na segunda janela de 1s: {proc_1} -> {proc_2}"
+    );
 }

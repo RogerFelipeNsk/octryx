@@ -9,9 +9,9 @@ execution:
     lead: {harness: claude-code}
     worker-a: {harness: antigravity, model: gemini-helium-high, worktree: "../octryx-wt-017", branch: exec/017-a}
 tasks:
-  - {id: TASK-T1, title: "Loop do agendador", status: IN_PROGRESS}
-  - {id: TASK-T2, title: "Entregas de sessões encerradas", status: PENDING}
-  - {id: TASK-T3, title: "Dependências", status: PENDING}
+  - {id: TASK-T1, title: "Loop do agendador", status: DONE}
+  - {id: TASK-T2, title: "Entregas de sessões encerradas", status: IN_PROGRESS}
+  - {id: TASK-T3, title: "Dependências", status: DONE}
   - {id: TASK-T5, title: "Auditoria no CI", status: PENDING}
   - {id: TASK-T6, title: "Cadeia de release", status: PENDING}
   - {id: TASK-T7, title: "Configurações do GitHub", status: DONE}

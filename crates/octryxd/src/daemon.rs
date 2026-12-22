@@ -300,35 +300,17 @@ async fn run_accept_and_scheduler_loop(
                 Ok(Some(deadline)) => {
                     let now = sched_clock.now();
                     if deadline <= now {
-                        match sched_bus.process_expired().await {
-                            Ok(report) => {
-                                if report.redeliverable > 0
-                                    && report.max_deliver_exceeded == 0
-                                    && *pending_rx.borrow() == seen_ver
-                                {
-                                    tokio::select! {
-                                        _ = sched_shutdown.changed() => return Ok(()),
-                                        res = pending_rx.changed() => {
-                                            if res.is_err() {
-                                                return Ok(());
-                                            }
-                                        }
-                                        () = tokio::time::sleep(Duration::from_millis(250)) => {}
-                                    }
-                                }
+                        if let Err(err) = sched_bus.process_expired().await {
+                            if *sched_shutdown.borrow() || matches!(err, BusError::BusClosed) {
+                                return Ok(());
                             }
-                            Err(err) => {
-                                if *sched_shutdown.borrow() || matches!(err, BusError::BusClosed) {
-                                    return Ok(());
-                                }
-                                tracing::error!(
-                                    error = %err,
-                                    "erro fatal ao processar pendências vencidas; encerrando daemon"
-                                );
-                                return Err(err).context(
-                                    "erro fatal no agendador ao processar pendências vencidas",
-                                );
-                            }
+                            tracing::error!(
+                                error = %err,
+                                "erro fatal ao processar pendências vencidas; encerrando daemon"
+                            );
+                            return Err(err).context(
+                                "erro fatal no agendador ao processar pendências vencidas",
+                            );
                         }
                         continue;
                     }

@@ -441,3 +441,396 @@ async fn fetch_correlated_skips_unrelated_and_preserves_them_in_order() {
     assert_eq!(looked_up.seq, p_reply.seq);
     assert_eq!(looked_up.event.correlation_id, Some(q_id));
 }
+
+#[tokio::test]
+async fn expired_delivery_signals_once_per_deadline() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(base_time()));
+    let bus = SqliteBus::open_with_clock(dir.path().join("octryx.db"), clock.clone()).unwrap();
+    let pending_rx = bus.subscribe_pending_changes();
+
+    bus.ensure_consumer(
+        "c1",
+        SubjectFilter::parse("msgs.c1").unwrap(),
+        Duration::from_secs(10),
+        5,
+    )
+    .await
+    .unwrap();
+    bus.publish(make_event("msgs.c1", "msg", 1)).await.unwrap();
+    let d1 = bus.fetch("c1", 1, Duration::ZERO).await.unwrap();
+    assert_eq!(d1.len(), 1);
+
+    clock.advance_ms(10_000);
+    let before = *pending_rx.borrow();
+    assert!(bus.next_pending_deadline().await.unwrap().is_some());
+
+    let report1 = bus.process_expired().await.unwrap();
+    assert_eq!(report1.redeliverable, 1);
+    assert_eq!(report1.max_deliver_exceeded, 0);
+    let after_first = *pending_rx.borrow();
+    assert!(
+        after_first > before,
+        "primeiro vencimento deveria sinalizar mudança de pendências"
+    );
+
+    // Após processar, não há prazo posterior à marca e repetir process_expired não sinaliza.
+    assert_eq!(bus.next_pending_deadline().await.unwrap(), None);
+    let report2 = bus.process_expired().await.unwrap();
+    assert_eq!(report2.redeliverable, 1);
+    assert_eq!(report2.max_deliver_exceeded, 0);
+    assert_eq!(
+        *pending_rx.borrow(),
+        after_first,
+        "vencimento já processado não deveria sinalizar de novo"
+    );
+
+    // Mesmo avançando o relógio sem novo prazo, continua silencioso.
+    clock.advance_ms(5_000);
+    assert_eq!(bus.next_pending_deadline().await.unwrap(), None);
+    let report3 = bus.process_expired().await.unwrap();
+    assert_eq!(report3.redeliverable, 1);
+    assert_eq!(*pending_rx.borrow(), after_first);
+}
+
+#[tokio::test]
+async fn deadline_expiring_between_queries_is_not_lost() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(base_time()));
+    let bus = SqliteBus::open_with_clock(dir.path().join("octryx.db"), clock.clone()).unwrap();
+    let pending_rx = bus.subscribe_pending_changes();
+
+    bus.ensure_consumer(
+        "c-fast",
+        SubjectFilter::parse("msgs.fast").unwrap(),
+        Duration::from_secs(10),
+        5,
+    )
+    .await
+    .unwrap();
+    bus.ensure_consumer(
+        "c-later",
+        SubjectFilter::parse("msgs.later").unwrap(),
+        Duration::from_secs(20),
+        5,
+    )
+    .await
+    .unwrap();
+
+    bus.publish(make_event("msgs.fast", "msg", 1))
+        .await
+        .unwrap();
+    bus.publish(make_event("msgs.later", "msg", 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.fetch("c-fast", 1, Duration::ZERO).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        bus.fetch("c-later", 1, Duration::ZERO).await.unwrap().len(),
+        1
+    );
+
+    // Processa o primeiro prazo em t + 10s; a marca avança para t + 10s.
+    clock.advance_ms(10_000);
+    let r1 = bus.process_expired().await.unwrap();
+    assert_eq!(r1.redeliverable, 1);
+    let v_after_first = *pending_rx.borrow();
+
+    // O segundo prazo (t + 20s) vence entre duas consultas antes do process_expired.
+    let dl = bus.next_pending_deadline().await.unwrap();
+    assert_eq!(dl, Some(base_time() + chrono::Duration::seconds(20)));
+    clock.advance_ms(15_000);
+    assert_eq!(
+        bus.next_pending_deadline().await.unwrap(),
+        Some(base_time() + chrono::Duration::seconds(20))
+    );
+
+    let r2 = bus.process_expired().await.unwrap();
+    assert_eq!(r2.redeliverable, 2);
+    assert!(
+        *pending_rx.borrow() > v_after_first,
+        "prazo que venceu entre duas consultas deveria sinalizar"
+    );
+    assert_eq!(bus.next_pending_deadline().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn nak_zero_delay_after_watermark_signals_and_emits_advisory_at_max_deliver() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(base_time()));
+    let bus = SqliteBus::open_with_clock(dir.path().join("octryx.db"), clock.clone()).unwrap();
+    let pending_rx = bus.subscribe_pending_changes();
+
+    bus.ensure_consumer(
+        "c-retry",
+        SubjectFilter::parse("msgs.retry").unwrap(),
+        Duration::from_secs(10),
+        3,
+    )
+    .await
+    .unwrap();
+    bus.ensure_consumer(
+        "c-max",
+        SubjectFilter::parse("msgs.max").unwrap(),
+        Duration::from_secs(10),
+        1,
+    )
+    .await
+    .unwrap();
+
+    let p_retry = bus
+        .publish(make_event("msgs.retry", "msg", 1))
+        .await
+        .unwrap();
+    let p_max = bus.publish(make_event("msgs.max", "msg", 2)).await.unwrap();
+    assert_eq!(
+        bus.fetch("c-retry", 1, Duration::ZERO).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        bus.fetch("c-max", 1, Duration::ZERO).await.unwrap().len(),
+        1
+    );
+
+    // Avança a marca para o instante atual (com sub-microssegundos não nulos para testar truncamento).
+    clock.set(base_time() + chrono::Duration::nanoseconds(750));
+    let _ = bus.process_expired().await.unwrap();
+    assert!(bus.next_pending_deadline().await.unwrap().is_some());
+
+    // 1) nak com delay 0 em item reentregável recua a marca e gera novo sinal no process_expired.
+    let v_before_nak = *pending_rx.borrow();
+    bus.nak("c-retry", p_retry.seq, Duration::ZERO)
+        .await
+        .unwrap();
+    let v_after_nak = *pending_rx.borrow();
+    assert!(v_after_nak > v_before_nak);
+    assert_eq!(
+        bus.next_pending_deadline().await.unwrap(),
+        Some(base_time())
+    );
+
+    let r_retry = bus.process_expired().await.unwrap();
+    assert_eq!(r_retry.redeliverable, 1);
+    assert_eq!(r_retry.max_deliver_exceeded, 0);
+    assert!(
+        *pending_rx.borrow() > v_after_nak,
+        "process_expired após nak(0) deveria gerar novo sinal"
+    );
+    assert_eq!(
+        bus.next_pending_deadline().await.unwrap(),
+        Some(base_time() + chrono::Duration::seconds(10))
+    );
+
+    // 2) nak com delay 0 em item no limite max_deliver expõe prazo e emite advisory.
+    let v_before_max_nak = *pending_rx.borrow();
+    bus.nak("c-max", p_max.seq, Duration::ZERO).await.unwrap();
+    let v_after_max_nak = *pending_rx.borrow();
+    assert!(v_after_max_nak > v_before_max_nak);
+    assert_eq!(
+        bus.next_pending_deadline().await.unwrap(),
+        Some(base_time())
+    );
+
+    let r_max = bus.process_expired().await.unwrap();
+    assert_eq!(r_max.max_deliver_exceeded, 1);
+    assert!(*pending_rx.borrow() > v_after_max_nak);
+
+    let advisories = bus
+        .list(
+            &SubjectFilter::parse("advisories.consumer.max_deliveries").unwrap(),
+            Some(1),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(advisories.len(), 1);
+    assert_eq!(advisories[0].event.payload["consumer"], "c-max");
+    assert_eq!(advisories[0].event.payload["seq"], p_max.seq);
+    assert_eq!(advisories[0].event.payload["attempts"], 1);
+}
+
+#[tokio::test]
+async fn clock_moving_backwards_does_not_lose_deadline() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(
+        base_time() + chrono::Duration::seconds(30),
+    ));
+    let bus = SqliteBus::open_with_clock(dir.path().join("octryx.db"), clock.clone()).unwrap();
+    let pending_rx = bus.subscribe_pending_changes();
+
+    bus.ensure_consumer(
+        "c-back",
+        SubjectFilter::parse("msgs.back").unwrap(),
+        Duration::from_secs(5),
+        5,
+    )
+    .await
+    .unwrap();
+
+    // Avança a marca até t + 30s.
+    let _ = bus.process_expired().await.unwrap();
+
+    // Relógio recua para t; fetch grava prazo em t + 5s (<= marca t + 30s).
+    clock.set(base_time());
+    bus.publish(make_event("msgs.back", "msg", 1))
+        .await
+        .unwrap();
+    let got = bus.fetch("c-back", 1, Duration::ZERO).await.unwrap();
+    assert_eq!(got.len(), 1);
+
+    let expected_dl = base_time() + chrono::Duration::seconds(5);
+    assert_eq!(
+        bus.next_pending_deadline().await.unwrap(),
+        Some(expected_dl)
+    );
+
+    let v_before = *pending_rx.borrow();
+    clock.set(expected_dl);
+    let report = bus.process_expired().await.unwrap();
+    assert_eq!(report.redeliverable, 1);
+    assert!(
+        *pending_rx.borrow() > v_before,
+        "prazo gravado após recuo do relógio deveria sinalizar ao vencer"
+    );
+    assert_eq!(bus.next_pending_deadline().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn expired_delivery_remains_fetchable_after_watermark() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(ManualClock::new(base_time()));
+    let bus = SqliteBus::open_with_clock(dir.path().join("octryx.db"), clock.clone()).unwrap();
+
+    bus.ensure_consumer(
+        "c-fetch",
+        SubjectFilter::parse("msgs.fetch").unwrap(),
+        Duration::from_secs(10),
+        3,
+    )
+    .await
+    .unwrap();
+
+    let p = bus
+        .publish(make_event("msgs.fetch", "msg", 1))
+        .await
+        .unwrap();
+    let first = bus.fetch("c-fetch", 1, Duration::ZERO).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].attempt, 1);
+
+    clock.advance_ms(10_000);
+    let report = bus.process_expired().await.unwrap();
+    assert_eq!(report.redeliverable, 1);
+    assert_eq!(bus.next_pending_deadline().await.unwrap(), None);
+
+    // Mesmo escondido da próxima consulta de prazo, o item segue disponível para fetch.
+    let second = bus.fetch("c-fetch", 1, Duration::ZERO).await.unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].seq, p.seq);
+    assert_eq!(second[0].attempt, 2);
+}
+
+#[tokio::test]
+async fn reopening_db_signals_expired_delivery_once_again() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("octryx.db");
+    let clock = Arc::new(ManualClock::new(base_time()));
+
+    {
+        let bus = SqliteBus::open_with_clock(&db_path, clock.clone()).unwrap();
+        let pending_rx = bus.subscribe_pending_changes();
+        bus.ensure_consumer(
+            "c-reopen",
+            SubjectFilter::parse("msgs.reopen").unwrap(),
+            Duration::from_secs(10),
+            5,
+        )
+        .await
+        .unwrap();
+        bus.publish(make_event("msgs.reopen", "msg", 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            bus.fetch("c-reopen", 1, Duration::ZERO)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        clock.advance_ms(10_000);
+        let v0 = *pending_rx.borrow();
+        let _ = bus.process_expired().await.unwrap();
+        let v1 = *pending_rx.borrow();
+        assert!(v1 > v0);
+        assert_eq!(bus.next_pending_deadline().await.unwrap(), None);
+        let _ = bus.process_expired().await.unwrap();
+        assert_eq!(*pending_rx.borrow(), v1);
+    }
+
+    // Reabre o banco: marca começa vazia, então entrega antiga sinaliza mais uma vez.
+    let bus2 = SqliteBus::open_with_clock(&db_path, clock).unwrap();
+    let pending_rx2 = bus2.subscribe_pending_changes();
+    assert_eq!(
+        bus2.next_pending_deadline().await.unwrap(),
+        Some(base_time() + chrono::Duration::seconds(10))
+    );
+
+    let w0 = *pending_rx2.borrow();
+    let report1 = bus2.process_expired().await.unwrap();
+    assert_eq!(report1.redeliverable, 1);
+    let w1 = *pending_rx2.borrow();
+    assert!(w1 > w0);
+
+    assert_eq!(bus2.next_pending_deadline().await.unwrap(), None);
+    let report2 = bus2.process_expired().await.unwrap();
+    assert_eq!(report2.redeliverable, 1);
+    assert_eq!(*pending_rx2.borrow(), w1);
+}
+
+#[tokio::test]
+async fn submicrosecond_deadline_does_not_cause_duplicate_signal() {
+    let dir = TempDir::new().unwrap();
+    let start = base_time() + chrono::Duration::nanoseconds(700);
+    let clock = Arc::new(ManualClock::new(start));
+    let bus = SqliteBus::open_with_clock(dir.path().join("octryx.db"), clock.clone()).unwrap();
+    let pending_rx = bus.subscribe_pending_changes();
+
+    bus.ensure_consumer(
+        "c-subus",
+        SubjectFilter::parse("msgs.subus").unwrap(),
+        Duration::from_secs(10),
+        5,
+    )
+    .await
+    .unwrap();
+    bus.publish(make_event("msgs.subus", "msg", 1))
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.fetch("c-subus", 1, Duration::ZERO).await.unwrap().len(),
+        1
+    );
+
+    // O prazo gravado foi truncado para base_time() + 10s (sem os 700 ns).
+    let expected_dl = base_time() + chrono::Duration::seconds(10);
+    assert_eq!(
+        bus.next_pending_deadline().await.unwrap(),
+        Some(expected_dl)
+    );
+
+    // Processa exatamente no prazo truncado; depois avança 900 ns (ainda no mesmo microssegundo).
+    clock.set(expected_dl);
+    let v0 = *pending_rx.borrow();
+    let r1 = bus.process_expired().await.unwrap();
+    assert_eq!(r1.redeliverable, 1);
+    let v1 = *pending_rx.borrow();
+    assert!(v1 > v0);
+
+    clock.set(expected_dl + chrono::Duration::nanoseconds(900));
+    assert_eq!(bus.next_pending_deadline().await.unwrap(), None);
+    let _ = bus.process_expired().await.unwrap();
+    assert_eq!(*pending_rx.borrow(), v1);
+}
