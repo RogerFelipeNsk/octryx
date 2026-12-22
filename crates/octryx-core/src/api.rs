@@ -373,6 +373,18 @@ pub struct AgentCommandDecisionPayload {
     pub decision: HookDecision,
 }
 
+/// Payload de `agents.<id>.undo_checkpoint`: ponto de retorno criado antes de comando que apaga.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUndoCheckpointPayload {
+    /// Ref criada (`refs/octryx/undo/<sessão>/<n>`).
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    /// Comando mascarado e truncado.
+    pub command: String,
+    /// Horário da criação.
+    pub at: DateTime<Utc>,
+}
+
 // ---------------------------------------------------------------------------
 // Fase 3 — comunicação entre agentes (EXEC-006). Todos os métodos abaixo são
 // chamados pelo servidor MCP (`octryx mcp`) em nome de uma sessão, autenticada

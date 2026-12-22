@@ -18,7 +18,15 @@ pub fn changed_files(
     validate_git_ref("commit", commit)?;
     let range = format!("{base_ref}..{commit}");
     let out = Command::new("git")
-        .args(["-c", "core.quotepath=false", "diff", "--name-only", &range])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            &range,
+        ])
         .current_dir(workdir)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
