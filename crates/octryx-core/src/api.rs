@@ -340,6 +340,8 @@ pub const METHOD_INBOX_ACK: &str = "inbox.ack";
 pub const METHOD_EVENTS_WAIT: &str = "events.wait";
 /// `agent.task_create`: o lead pede ao Core a criação de uma task.
 pub const METHOD_AGENT_TASK_CREATE: &str = "agent.task_create";
+/// `agent.task_update_base`: o lead atualiza a base dos diffs de uma task após merge ou rebase.
+pub const METHOD_AGENT_TASK_UPDATE_BASE: &str = "agent.task_update_base";
 /// `agent.spawn`: o lead pede ao Core um worker num worktree gerenciado.
 pub const METHOD_AGENT_SPAWN: &str = "agent.spawn";
 /// `agent.status`: sessões e tasks visíveis para a sessão.
@@ -366,6 +368,8 @@ pub mod tools {
     pub const WAIT_FOR_EVENTS: &str = "wait_for_events";
     /// Cria task (lead).
     pub const CREATE_TASK: &str = "create_task";
+    /// Atualiza a base dos diffs de uma task (lead).
+    pub const UPDATE_TASK_BASE: &str = "update_task_base";
     /// Sobe worker (lead).
     pub const SPAWN_AGENT: &str = "spawn_agent";
     /// Situação de sessões e tasks.
@@ -396,6 +400,7 @@ pub fn tools_for_role(role: SessionRole) -> &'static [&'static str] {
             ACK,
             WAIT_FOR_EVENTS,
             CREATE_TASK,
+            UPDATE_TASK_BASE,
             SPAWN_AGENT,
             STATUS,
             PAUSE_RUN,
@@ -566,6 +571,35 @@ pub struct AgentTaskCreateParams {
     /// Contrato da task.
     #[serde(deserialize_with = "Task::deserialize_request")]
     pub task: Task,
+}
+
+/// Parâmetros de `agent.task_update_base`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTaskUpdateBaseParams {
+    /// Token do lead.
+    pub token: String,
+    /// Task cuja base dos diffs será atualizada.
+    pub task_id: TaskId,
+    /// Commit, branch ou tag já existente no repositório do lead (sem `git fetch`).
+    pub base_ref: String,
+}
+
+/// Resultado de `agent.task_update_base`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTaskUpdateBaseResult {
+    /// Task atualizada.
+    pub task_id: TaskId,
+    /// Base anterior, quando registrada.
+    pub previous_base_commit: Option<String>,
+    /// Nova base resolvida (SHA completo).
+    pub base_commit: String,
+    /// Revisão da task após o evento `base_updated`.
+    pub revision: u64,
+    /// Posição do evento no log.
+    pub seq: u64,
+    /// Mensagens não lidas no inbox do lead (carona).
+    pub unread: u32,
 }
 
 /// Parâmetros de `agent.spawn`.
@@ -1111,7 +1145,9 @@ mod tests {
         let lead = tools_for_role(SessionRole::Lead);
         let worker = tools_for_role(SessionRole::Worker);
         assert!(lead.contains(&tools::SPAWN_AGENT) && lead.contains(&tools::CREATE_TASK));
+        assert!(lead.contains(&tools::UPDATE_TASK_BASE));
         assert!(!worker.contains(&tools::SPAWN_AGENT) && !worker.contains(&tools::CREATE_TASK));
+        assert!(!worker.contains(&tools::UPDATE_TASK_BASE));
         assert!(worker.contains(&tools::ASK) && worker.contains(&tools::WAIT_FOR_EVENTS));
         assert!(worker.contains(&tools::SUBMIT) && !lead.contains(&tools::SUBMIT));
         assert!(lead.contains(&tools::PAUSE_RUN) && !worker.contains(&tools::PAUSE_RUN));

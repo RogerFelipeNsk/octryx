@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use octryx_core::api::{
-    AgentSpawnParams, AgentTaskCreateParams, ApprovalDecideParams, AttachFrame, ERR_FORBIDDEN,
-    EventsWaitParams, HandoffDoneParams, HookReportParams, InboxAckParams, InboxReadParams,
-    METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
+    AgentSpawnParams, AgentTaskCreateParams, AgentTaskUpdateBaseParams, ApprovalDecideParams,
+    AttachFrame, ERR_FORBIDDEN, EventsWaitParams, HandoffDoneParams, HookReportParams,
+    InboxAckParams, InboxReadParams, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_SPAWN,
+    METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_TASK_UPDATE_BASE,
     METHOD_AGENT_WHOAMI, METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_EVENTS_WAIT,
     METHOD_HOOK_REPORT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND,
     METHOD_RUN_END, METHOD_RUN_GET, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME,
@@ -755,6 +756,19 @@ async fn dispatch_session_unary(
                 }
             }
         }
+        METHOD_AGENT_TASK_UPDATE_BASE => {
+            let params: AgentTaskUpdateBaseParams = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx.sessions.agent_task_update_base(params).await {
+                Ok(res) => serialize_ok(id, &res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
         METHOD_AGENT_SPAWN => {
             let params: AgentSpawnParams = match parse_params(raw_params) {
                 Ok(p) => p,
@@ -1200,6 +1214,7 @@ mod tests {
             (METHOD_INBOX_ACK, MethodClass::Agent),
             (METHOD_EVENTS_WAIT, MethodClass::Agent),
             (METHOD_AGENT_TASK_CREATE, MethodClass::Agent),
+            (METHOD_AGENT_TASK_UPDATE_BASE, MethodClass::Agent),
             (METHOD_AGENT_SPAWN, MethodClass::Agent),
             (METHOD_AGENT_STATUS, MethodClass::Agent),
             (METHOD_TASK_SIGNAL, MethodClass::Agent),
@@ -1264,6 +1279,7 @@ mod tests {
                 "METHOD_INBOX_ACK" => Some(METHOD_INBOX_ACK),
                 "METHOD_EVENTS_WAIT" => Some(METHOD_EVENTS_WAIT),
                 "METHOD_AGENT_TASK_CREATE" => Some(METHOD_AGENT_TASK_CREATE),
+                "METHOD_AGENT_TASK_UPDATE_BASE" => Some(METHOD_AGENT_TASK_UPDATE_BASE),
                 "METHOD_AGENT_SPAWN" => Some(METHOD_AGENT_SPAWN),
                 "METHOD_AGENT_STATUS" => Some(METHOD_AGENT_STATUS),
                 "METHOD_TASK_SIGNAL" => Some(METHOD_TASK_SIGNAL),

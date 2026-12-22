@@ -425,6 +425,53 @@ impl CoreService {
         .await;
     }
 
+    /// Atualiza `base_commit` de uma task sem alterar status nem rodada, publicando
+    /// `tasks.<id>.base_updated` com a base anterior, a nova e quem pediu.
+    pub async fn update_task_base(
+        &self,
+        task_id: TaskId,
+        base_commit: String,
+        base_ref: String,
+        requester: Participant,
+    ) -> Result<(TaskState, Option<String>, u64), CoreServiceError> {
+        let now = self.clock.now();
+        let current = self.get_task(&task_id).await?;
+        let previous_base = current.base_commit.clone();
+        let next = current.update_base(base_commit.clone(), &Participant::Core, now)?;
+
+        let subject = Subject::task(&task_id, "base_updated").map_err(|err| {
+            CoreServiceError::Bus(octryx_bus::BusError::InvalidEvent(err.to_string()))
+        })?;
+        let payload = serde_json::json!({
+            "previous_base_commit": previous_base,
+            "base_commit": base_commit,
+            "base_ref": base_ref,
+            "requested_by": requester,
+        });
+        let mut builder = EventBuilder::new(subject, "base_updated")
+            .task_id(task_id.clone())
+            .round(next.round)
+            .payload(payload);
+        if let Some(ref run_id) = next.run_id {
+            builder = builder.run_id(run_id.clone());
+        }
+        let event = builder.build_with_source(Participant::Core, EventId::new(), now);
+
+        let tx_res = self
+            .bus
+            .transaction(
+                vec![StateUpdate {
+                    task_id,
+                    expected_revision: current.revision,
+                    new_state: next.clone(),
+                }],
+                vec![event],
+            )
+            .await?;
+        let seq = tx_res.published.last().map_or(0, |published| published.seq);
+        Ok((next, previous_base, seq))
+    }
+
     /// Cancela uma task usando o ator `human` (decisão E12/D22), registrando `requests.task.cancel`.
     pub async fn cancel_task(
         &self,
@@ -442,6 +489,16 @@ impl CoreService {
         reason: Option<String>,
     ) -> Result<(u64, u64), CoreServiceError> {
         self.resume_task_to(task_id, reason, TaskStatus::InProgress)
+            .await
+    }
+
+    /// Retoma apenas os checks e a revisão após decisão humana.
+    pub async fn resume_task_checks(
+        &self,
+        task_id: TaskId,
+        reason: Option<String>,
+    ) -> Result<(u64, u64), CoreServiceError> {
+        self.resume_task_to(task_id, reason, TaskStatus::Checking)
             .await
     }
 
@@ -509,21 +566,27 @@ impl CoreService {
             next.run_id.clone(),
             serde_json::json!({"accepted": true, "task_id": task_id, "reason": reason}),
         )?;
-        let (event_type, payload) = if target == TaskStatus::Reviewing {
-            let events = self.list_task_events(&task_id).await?;
-            let commit = events
-                .iter()
-                .rev()
-                .find(|event| event.event_type == "submitted")
-                .and_then(|event| event.payload.get("commit"))
-                .cloned();
-            (
-                "review_resumed",
-                serde_json::json!({"reason": reason, "commit": commit}),
-            )
-        } else {
-            ("resumed", serde_json::json!({"reason": reason}))
-        };
+        let (event_type, payload) =
+            if matches!(target, TaskStatus::Reviewing | TaskStatus::Checking) {
+                let events = self.list_task_events(&task_id).await?;
+                let commit = events
+                    .iter()
+                    .rev()
+                    .find(|event| event.event_type == "submitted")
+                    .and_then(|event| event.payload.get("commit"))
+                    .cloned();
+                let event_type = if target == TaskStatus::Checking {
+                    "checks_resumed"
+                } else {
+                    "review_resumed"
+                };
+                (
+                    event_type,
+                    serde_json::json!({"reason": reason, "commit": commit}),
+                )
+            } else {
+                ("resumed", serde_json::json!({"reason": reason}))
+            };
         let subject = Subject::task(&task_id, event_type).map_err(|e| {
             CoreServiceError::Bus(octryx_bus::BusError::InvalidEvent(e.to_string()))
         })?;

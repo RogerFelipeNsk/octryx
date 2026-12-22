@@ -301,6 +301,7 @@ fn exhaustive_invalid_transitions_are_rejected() {
         (TaskStatus::Submitted, TaskStatus::Checking),
         (TaskStatus::Checking, TaskStatus::ChangesRequested),
         (TaskStatus::Checking, TaskStatus::Reviewing),
+        (TaskStatus::Checking, TaskStatus::Escalated),
         (TaskStatus::Reviewing, TaskStatus::Approved),
         (TaskStatus::Reviewing, TaskStatus::ChangesRequested),
         (TaskStatus::Reviewing, TaskStatus::Escalated),
@@ -309,6 +310,7 @@ fn exhaustive_invalid_transitions_are_rejected() {
         (TaskStatus::ChangesRequested, TaskStatus::Escalated),
         (TaskStatus::ChangesRequested, TaskStatus::Cancelled),
         (TaskStatus::Escalated, TaskStatus::InProgress),
+        (TaskStatus::Escalated, TaskStatus::Checking),
         (TaskStatus::Escalated, TaskStatus::Reviewing),
         (TaskStatus::Escalated, TaskStatus::Cancelled),
         (TaskStatus::Blocked, TaskStatus::InProgress),
@@ -591,6 +593,154 @@ fn assignment_records_the_commit_the_worktree_started_from() {
     );
     assert!(matches!(
         TaskState::apply(Some(&created), &invalid),
+        Err(ApplyError::InvalidPayload { .. })
+    ));
+}
+
+#[test]
+fn base_updated_updates_base_commit_without_changing_status_or_round() {
+    let task = sample_task();
+    let task_id = task.id.clone();
+    let event = |event_type: &str, payload: serde_json::Value, source: Participant, at: i64| {
+        let subject = Subject::task(&task_id, event_type).unwrap();
+        EventBuilder::new(subject, event_type)
+            .task_id(task_id.clone())
+            .payload(payload)
+            .build_with_source(source, EventId::new(), ts_offset(at))
+    };
+    let core = Participant::Core;
+    let lead = Participant::agent("lead-1").unwrap();
+    let worker = Participant::agent("w-1").unwrap();
+
+    let ev_created = event(
+        "created",
+        serde_json::to_value(&task).unwrap(),
+        core.clone(),
+        1,
+    );
+    let ev_assigned = event(
+        "assigned",
+        serde_json::json!({ "assignee": worker, "base_commit": "aaa111" }),
+        core.clone(),
+        2,
+    );
+    let ev_upd_assigned = event(
+        "base_updated",
+        serde_json::json!({
+            "previous_base_commit": "aaa111",
+            "base_commit": "bbb222",
+            "base_ref": "main",
+            "requested_by": lead,
+        }),
+        core.clone(),
+        3,
+    );
+    let ev_started = event("started", serde_json::json!({}), core.clone(), 4);
+    let ev_upd_in_prog = event(
+        "base_updated",
+        serde_json::json!({
+            "previous_base_commit": "bbb222",
+            "base_commit": "ccc333",
+            "base_ref": "main",
+            "requested_by": lead,
+        }),
+        core.clone(),
+        5,
+    );
+    let ev_submitted = event("submitted", serde_json::json!({}), core.clone(), 6);
+    let ev_checking = event("checking", serde_json::json!({}), core.clone(), 7);
+    let ev_failed = event("checks.failed", serde_json::json!({}), core.clone(), 8);
+    let ev_upd_cr = event(
+        "base_updated",
+        serde_json::json!({
+            "previous_base_commit": "ccc333",
+            "base_commit": "ddd444",
+            "base_ref": "trunk",
+            "requested_by": lead,
+        }),
+        core.clone(),
+        9,
+    );
+
+    let created = TaskState::apply(None, &ev_created).unwrap();
+    let assigned = TaskState::apply(Some(&created), &ev_assigned).unwrap();
+    let upd_assigned = TaskState::apply(Some(&assigned), &ev_upd_assigned).unwrap();
+    assert_eq!(upd_assigned.status, TaskStatus::Assigned);
+    assert_eq!(upd_assigned.round, assigned.round);
+    assert_eq!(upd_assigned.rounds_total, assigned.rounds_total);
+    assert_eq!(upd_assigned.revision, assigned.revision + 1);
+    assert_eq!(upd_assigned.base_commit.as_deref(), Some("bbb222"));
+
+    let started = TaskState::apply(Some(&upd_assigned), &ev_started).unwrap();
+    let upd_in_prog = TaskState::apply(Some(&started), &ev_upd_in_prog).unwrap();
+    assert_eq!(upd_in_prog.status, TaskStatus::InProgress);
+    assert_eq!(upd_in_prog.round, 1);
+    assert_eq!(upd_in_prog.rounds_total, 1);
+    assert_eq!(upd_in_prog.base_commit.as_deref(), Some("ccc333"));
+
+    let submitted = TaskState::apply(Some(&upd_in_prog), &ev_submitted).unwrap();
+    let checking = TaskState::apply(Some(&submitted), &ev_checking).unwrap();
+    let cr = TaskState::apply(Some(&checking), &ev_failed).unwrap();
+    let upd_cr = TaskState::apply(Some(&cr), &ev_upd_cr).unwrap();
+    assert_eq!(upd_cr.status, TaskStatus::ChangesRequested);
+    assert_eq!(upd_cr.round, cr.round);
+    assert_eq!(upd_cr.rounds_total, cr.rounds_total);
+    assert_eq!(upd_cr.base_commit.as_deref(), Some("ddd444"));
+    assert_eq!(upd_cr.contract_on_base().unwrap().base_ref, "ddd444");
+
+    // Rebuild do log dá exatamente o mesmo estado.
+    let log = [
+        ev_created,
+        ev_assigned,
+        ev_upd_assigned,
+        ev_started,
+        ev_upd_in_prog,
+        ev_submitted,
+        ev_checking,
+        ev_failed,
+        ev_upd_cr,
+    ];
+    let mut rebuilt: Option<TaskState> = None;
+    for ev in &log {
+        rebuilt = Some(TaskState::apply(rebuilt.as_ref(), ev).unwrap());
+    }
+    assert_eq!(rebuilt.unwrap(), upd_cr);
+
+    // Recusa em status inválido e ator não-Core e payload inválido.
+    for bad_state in [&created, &submitted, &checking] {
+        let ev = event(
+            "base_updated",
+            serde_json::json!({ "base_commit": "eee555", "requested_by": lead }),
+            core.clone(),
+            10,
+        );
+        assert!(matches!(
+            TaskState::apply(Some(bad_state), &ev),
+            Err(ApplyError::Transition(
+                TransitionError::InvalidTransition { .. }
+            ))
+        ));
+    }
+    let bad_actor = event(
+        "base_updated",
+        serde_json::json!({ "base_commit": "eee555", "requested_by": lead }),
+        lead.clone(),
+        10,
+    );
+    assert!(matches!(
+        TaskState::apply(Some(&started), &bad_actor),
+        Err(ApplyError::Transition(
+            TransitionError::UnauthorizedActor { .. }
+        ))
+    ));
+    let bad_payload = event(
+        "base_updated",
+        serde_json::json!({ "base_commit": "  ", "requested_by": lead }),
+        core,
+        10,
+    );
+    assert!(matches!(
+        TaskState::apply(Some(&started), &bad_payload),
         Err(ApplyError::InvalidPayload { .. })
     ));
 }

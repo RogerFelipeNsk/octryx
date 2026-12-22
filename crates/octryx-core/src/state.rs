@@ -137,6 +137,13 @@ const TRANSITIONS: &[TransitionRule] = &[
         round_effect: RoundEffect::Keep,
     },
     TransitionRule {
+        from: TaskStatus::Checking,
+        to: TaskStatus::Escalated,
+        event_type: "escalated",
+        actor: ActorRule::Core,
+        round_effect: RoundEffect::Keep,
+    },
+    TransitionRule {
         from: TaskStatus::ChangesRequested,
         to: TaskStatus::Escalated,
         event_type: "escalated",
@@ -148,6 +155,13 @@ const TRANSITIONS: &[TransitionRule] = &[
         to: TaskStatus::Escalated,
         event_type: "escalated",
         actor: ActorRule::Core,
+        round_effect: RoundEffect::Keep,
+    },
+    TransitionRule {
+        from: TaskStatus::Escalated,
+        to: TaskStatus::Checking,
+        event_type: "checks_resumed",
+        actor: ActorRule::Human,
         round_effect: RoundEffect::Keep,
     },
     TransitionRule {
@@ -388,6 +402,37 @@ impl TaskState {
             .into());
         }
 
+        if event.event_type == "base_updated" {
+            let base_commit = event
+                .payload
+                .get("base_commit")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ApplyError::InvalidPayload {
+                    event_type: event.event_type.clone(),
+                    reason: "campo 'base_commit' ausente ou inválido".to_string(),
+                })?;
+            if let Some(prev) = event.payload.get("previous_base_commit")
+                && !prev.is_null()
+                && !prev.is_string()
+            {
+                return Err(ApplyError::InvalidPayload {
+                    event_type: event.event_type.clone(),
+                    reason: "campo 'previous_base_commit' inválido: esperado texto ou null"
+                        .to_string(),
+                });
+            }
+            if let Some(raw_req) = event.payload.get("requested_by") {
+                serde_json::from_value::<Participant>(raw_req.clone()).map_err(|err| {
+                    ApplyError::InvalidPayload {
+                        event_type: event.event_type.clone(),
+                        reason: format!("campo 'requested_by' inválido: {err}"),
+                    }
+                })?;
+            }
+            return Ok(state.update_base(base_commit.to_string(), &event.source, event.ts)?);
+        }
+
         let rule = TRANSITIONS
             .iter()
             .find(|r| r.from == state.status && r.event_type == event.event_type)
@@ -491,6 +536,45 @@ impl TaskState {
 
         let mut next = transition(self, TaskStatus::InProgress, actor, now)?;
         next.assignee = Some(to);
+        Ok(next)
+    }
+
+    /// Atualiza `base_commit` sem alterar status nem rodada (somente `Core`, em
+    /// `ASSIGNED`, `IN_PROGRESS` ou `CHANGES_REQUESTED`).
+    pub fn update_base(
+        &self,
+        base_commit: String,
+        actor: &Participant,
+        now: DateTime<Utc>,
+    ) -> Result<Self, TransitionError> {
+        if self.status.is_terminal() {
+            return Err(TransitionError::TerminalState {
+                status: self.status,
+                attempted: self.status,
+            });
+        }
+        if !matches!(
+            self.status,
+            TaskStatus::Assigned | TaskStatus::InProgress | TaskStatus::ChangesRequested
+        ) {
+            return Err(TransitionError::InvalidTransition {
+                from: self.status,
+                to: self.status,
+            });
+        }
+        if !ActorRule::Core.allows(actor) {
+            return Err(TransitionError::UnauthorizedActor {
+                from: self.status,
+                to: self.status,
+                actor: actor.clone(),
+                required: ActorRule::Core.label(),
+            });
+        }
+
+        let mut next = self.clone();
+        next.base_commit = Some(base_commit);
+        next.revision = self.revision + 1;
+        next.updated_at = now;
         Ok(next)
     }
 }

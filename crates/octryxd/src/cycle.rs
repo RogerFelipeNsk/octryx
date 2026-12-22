@@ -14,11 +14,9 @@ use std::time::Duration;
 use octryx_adapters::{Adapter, SandboxKind, cleanup, materialize};
 use octryx_bus::{Clock, EventBus};
 use octryx_checks::runner::kill_process_group;
-use octryx_checks::{
-    ChecksRequest, CommandWrapper, failure_signature, run_checks_cancellable_with_wrapper,
-};
+use octryx_checks::{ChecksRequest, CommandWrapper, run_checks_cancellable_with_wrapper};
 use octryx_core::api::{
-    CheckResult, ENV_ALLOWED_REF, SESSION_TOKEN_ENV, SessionSandboxKind, TaskChecksPayload,
+    ENV_ALLOWED_REF, SESSION_TOKEN_ENV, SessionSandboxKind, TaskChecksPayload,
     TaskGuardrailPayload, TaskVerdictPayload,
 };
 use octryx_core::config::OctryxConfig;
@@ -56,6 +54,7 @@ const MAX_DIFF_PROMPT_BYTES: usize = 64 * 1024;
 const DATA_DIR_ENV: &str = "OCTRYX_DATA_DIR";
 const REVIEWER_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 const REVIEWER_UNAVAILABLE_TIMEOUT: Duration = Duration::from_secs(21_600);
+const CHECKS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 fn reviewer_retry_matches(status: octryx_core::TaskStatus, current: u32, expected: u32) -> bool {
     status == octryx_core::TaskStatus::Reviewing && current == expected
@@ -765,22 +764,10 @@ pub(crate) async fn resume_reviewing_pipeline(params: CycleRunParams) {
     run_oneshot_review(&params, &core, &contract, round).await;
 }
 
-async fn execute_checks_and_review(
+async fn run_checks_once(
     params: &CycleRunParams,
-    core: &CoreService,
-    contract: &Task,
-    round: u32,
-) {
-    let req = ChecksRequest {
-        workdir: params.workdir.clone(),
-        base_ref: contract.base_ref.clone(),
-        commit: params.commit.clone(),
-        round,
-        allowed_paths: contract.allowed_paths.clone(),
-        commands: contract.checks.clone(),
-        config: params.config.checks.clone(),
-    };
-
+    req: &ChecksRequest,
+) -> Result<octryx_checks::ChecksOutcome, String> {
     let sandbox = prepare_cycle_sandbox(
         params,
         SandboxKind::Checks,
@@ -789,9 +776,10 @@ async fn execute_checks_and_review(
         &[],
         true,
     );
-    let checks_res = match sandbox {
+    match sandbox {
         Err(err) => Err(format!("falha ao preparar sandbox dos checks: {err}")),
         Ok(sandbox) => {
+            let req = req.clone();
             let wrapper = sandbox.as_ref().map(|s| s.wrapper.clone());
             let profile_path = sandbox.map(|s| s.profile_path);
             let pgids = Arc::clone(&params.active_cycle_pgids);
@@ -813,33 +801,92 @@ async fn execute_checks_and_review(
                 Err(err) => Err(format!("erro interno executando checks: {err}")),
             }
         }
-    };
-    if params.cancel.load(Ordering::Acquire) {
-        return;
     }
+}
+
+async fn run_checks_with_retry_core<F, Fut>(
+    retry_interval: Duration,
+    is_cancelled: impl Fn() -> bool,
+    mut run_once: F,
+) -> Option<Result<octryx_checks::ChecksOutcome, String>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<octryx_checks::ChecksOutcome, String>>,
+{
+    for attempt in 0..2 {
+        let res = run_once().await;
+        if is_cancelled() {
+            return None;
+        }
+        match res {
+            Ok(outcome) => return Some(Ok(outcome)),
+            Err(err) if attempt == 0 => {
+                warn!(
+                    error = %err,
+                    delay_ms = retry_interval.as_millis(),
+                    "erro no executor de checks; tentando novamente"
+                );
+                let wait_until = tokio::time::Instant::now() + retry_interval;
+                while tokio::time::Instant::now() < wait_until {
+                    if is_cancelled() {
+                        return None;
+                    }
+                    let remaining =
+                        wait_until.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
+                }
+                if is_cancelled() {
+                    return None;
+                }
+            }
+            Err(err) => return Some(Err(err)),
+        }
+    }
+    unreachable!()
+}
+
+async fn execute_checks_and_review(
+    params: &CycleRunParams,
+    core: &CoreService,
+    contract: &Task,
+    round: u32,
+) {
+    let req = ChecksRequest {
+        workdir: params.workdir.clone(),
+        base_ref: contract.base_ref.clone(),
+        commit: params.commit.clone(),
+        round,
+        allowed_paths: contract.allowed_paths.clone(),
+        commands: contract.checks.clone(),
+        config: params.config.checks.clone(),
+    };
+
+    let retry_interval = params
+        .sessions
+        .inner
+        .checks_retry_override
+        .read()
+        .expect("checks_retry_override rwlock poisoned")
+        .unwrap_or(CHECKS_RETRY_INTERVAL);
+    let Some(checks_res) = run_checks_with_retry_core(
+        retry_interval,
+        || {
+            params.cancel.load(Ordering::Acquire)
+                || params
+                    .sessions
+                    .is_run_pausing_or_paused(params.run_id.as_ref())
+        },
+        || run_checks_once(params, &req),
+    )
+    .await
+    else {
+        return;
+    };
     let outcome = match checks_res {
         Ok(outcome) => outcome,
         Err(msg) => {
-            let sig = failure_signature("checks_runner", &msg);
-            octryx_checks::ChecksOutcome {
-                passed: false,
-                payload: TaskChecksPayload {
-                    round,
-                    commit: params.commit.clone(),
-                    results: vec![CheckResult {
-                        command: "checks_runner".to_string(),
-                        ok: false,
-                        exit_code: None,
-                        duration_ms: 0,
-                        output_tail: msg,
-                        timed_out: false,
-                    }],
-                    scope_violations: Vec::new(),
-                    sensitive_findings: Vec::new(),
-                    diff_hash: String::new(),
-                    failure_signature: Some(sig),
-                },
-            }
+            escalate_checks_unavailable(core, params, round, msg).await;
+            return;
         }
     };
 
@@ -980,6 +1027,15 @@ async fn escalate_and_notify(
     params: &CycleRunParams,
     payload: &TaskGuardrailPayload,
 ) {
+    escalate_and_notify_inner(core, params, payload, true).await;
+}
+
+async fn escalate_and_notify_inner(
+    core: &CoreService,
+    params: &CycleRunParams,
+    payload: &TaskGuardrailPayload,
+    kill_worker: bool,
+) {
     if let Err(err) = core
         .escalate_task(
             params.task_id.clone(),
@@ -1001,10 +1057,12 @@ async fn escalate_and_notify(
             &format!("{}: {}", payload.guardrail, payload.reason),
         )
         .await;
-    let _ = params
-        .sessions
-        .kill(&params.worker_session_id, Some(200))
-        .await;
+    if kill_worker {
+        let _ = params
+            .sessions
+            .kill(&params.worker_session_id, Some(200))
+            .await;
+    }
     dispatch_notification(
         &params.config.notify,
         "escalated",
@@ -1350,6 +1408,20 @@ async fn contract_created_at(
     task_id: &TaskId,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
     core.get_task(task_id).await.ok().map(|s| s.created_at)
+}
+
+async fn escalate_checks_unavailable(
+    core: &CoreService,
+    params: &CycleRunParams,
+    round: u32,
+    reason: String,
+) {
+    let payload = TaskGuardrailPayload {
+        guardrail: "checks_unavailable".to_string(),
+        reason,
+        round,
+    };
+    escalate_and_notify_inner(core, params, &payload, false).await;
 }
 
 async fn escalate_invalid_verdict(
@@ -2226,6 +2298,7 @@ echo '{"verdict":"approved","summary":"ok","items":[]}'
 #[cfg(test)]
 mod check_prompt_tests {
     use super::*;
+    use octryx_core::api::CheckResult;
     use octryx_core::{Limits, TaskId};
 
     fn task(commands: Vec<String>) -> Task {
@@ -2313,5 +2386,83 @@ mod check_prompt_tests {
         assert!(
             prompt(&task(vec!["x".into()]), None).contains("Resultado dos checks indisponível")
         );
+    }
+}
+
+#[cfg(test)]
+mod checks_retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    fn ok_outcome() -> octryx_checks::ChecksOutcome {
+        octryx_checks::ChecksOutcome {
+            passed: true,
+            payload: TaskChecksPayload {
+                round: 1,
+                commit: "abc".into(),
+                results: vec![],
+                scope_violations: vec![],
+                sensitive_findings: vec![],
+                diff_hash: String::new(),
+                failure_signature: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn retenta_uma_vez_e_retorna_sucesso() {
+        let attempts = AtomicUsize::new(0);
+        let res = run_checks_with_retry_core(
+            Duration::from_millis(10),
+            || false,
+            || async {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("falha temporária".into())
+                } else {
+                    Ok(ok_outcome())
+                }
+            },
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(res.unwrap().unwrap().passed);
+    }
+
+    #[tokio::test]
+    async fn erro_persistente_para_na_segunda_tentativa() {
+        let attempts = AtomicUsize::new(0);
+        let res = run_checks_with_retry_core(
+            Duration::from_millis(10),
+            || false,
+            || async {
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                Err(format!("falha {n}"))
+            },
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(res.unwrap().unwrap_err(), "falha 2");
+    }
+
+    #[tokio::test]
+    async fn cancelamento_interrompe_espera_de_retry() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let attempts = AtomicUsize::new(0);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let res = run_checks_with_retry_core(
+            Duration::from_secs(5),
+            || cancel.load(Ordering::Acquire),
+            || async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err("falha temporária".into())
+            },
+        )
+        .await;
+        assert!(res.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

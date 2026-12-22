@@ -360,6 +360,7 @@ fn handshake_list_call_and_errors_by_role() {
     let lead_tools = tool_names(&listed);
     assert!(lead_tools.contains(&tools::SPAWN_AGENT.to_string()));
     assert!(lead_tools.contains(&tools::CREATE_TASK.to_string()));
+    assert!(lead_tools.contains(&tools::UPDATE_TASK_BASE.to_string()));
     assert!(lead_tools.contains(&tools::ASK.to_string()));
     for name in tools_for_role(SessionRole::Lead) {
         assert!(
@@ -421,6 +422,7 @@ fn handshake_list_call_and_errors_by_role() {
     let worker_tools = tool_names(&worker.request("tools/list", json!({})));
     assert!(!worker_tools.contains(&tools::SPAWN_AGENT.to_string()));
     assert!(!worker_tools.contains(&tools::CREATE_TASK.to_string()));
+    assert!(!worker_tools.contains(&tools::UPDATE_TASK_BASE.to_string()));
     assert!(worker_tools.contains(&tools::ASK.to_string()));
     assert!(worker_tools.contains(&tools::STATUS.to_string()));
     assert!(worker_tools.contains(&tools::SUBMIT.to_string()));
