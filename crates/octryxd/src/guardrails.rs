@@ -1,5 +1,6 @@
 //! Guardrails determinísticos (§14, J6) e notificação sem shell (J7).
 
+use std::path::Path;
 use std::process::Stdio;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -497,13 +498,7 @@ pub fn dispatch_notification(
     let title = title.into();
     let message = message.into();
     let program = notify.command[0].clone();
-    let args: Vec<String> = notify.command[1..]
-        .iter()
-        .map(|arg| {
-            arg.replace("{title}", &title)
-                .replace("{message}", &message)
-        })
-        .collect();
+    let args = notify_args(&notify.command, &title, &message);
     let event_label = event_name.to_string();
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -511,6 +506,31 @@ pub fn dispatch_notification(
             run_notify_command(&program, &args, &event_label).await;
         });
     }
+}
+
+/// Troca `{title}` e `{message}` nos argumentos do comando de notificação.
+///
+/// O texto pode vir de agentes. No `osascript` ele entra dentro de uma string do script, então
+/// aspas e barras são escapadas para não virarem código. Vale também para configs já gravadas.
+fn notify_args(command: &[String], title: &str, message: &str) -> Vec<String> {
+    let is_osascript = Path::new(&command[0])
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("osascript"));
+    let text = |raw: &str| {
+        if is_osascript {
+            raw.replace('\\', "\\\\").replace('"', "\\\"")
+        } else {
+            raw.to_string()
+        }
+    };
+    let (title, message) = (text(title), text(message));
+    command[1..]
+        .iter()
+        .map(|arg| {
+            arg.replace("{title}", &title)
+                .replace("{message}", &message)
+        })
+        .collect()
 }
 
 async fn run_notify_command(program: &str, args: &[String], event_label: &str) {
@@ -539,5 +559,44 @@ async fn run_notify_command(program: &str, args: &[String], event_label: &str) {
                 "falha ao executar comando de notificação"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod notify_tests {
+    use super::*;
+
+    const HOSTILE: &str = r#"x" & (do shell script "echo executou") & "\"#;
+
+    #[test]
+    fn osascript_text_cannot_close_the_string() {
+        let command = NotifyConfig::default().command;
+        let args = notify_args(&command, "t", HOSTILE);
+        assert_eq!(
+            args[1],
+            r#"display notification "x\" & (do shell script \"echo executou\") & \"\\" with title "t""#
+        );
+    }
+
+    #[test]
+    fn other_commands_receive_the_text_unchanged() {
+        let command = ["notify-send".into(), "{title}".into(), "{message}".into()];
+        assert_eq!(notify_args(&command, "t", HOSTILE), ["t", HOSTILE]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn osascript_treats_hostile_text_as_text() {
+        let command = [
+            "/usr/bin/osascript".to_string(),
+            "-e".to_string(),
+            "return \"{message}\"".to_string(),
+        ];
+        let out = std::process::Command::new(&command[0])
+            .args(notify_args(&command, "t", HOSTILE))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), HOSTILE);
     }
 }

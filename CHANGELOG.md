@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - When a session waits for an answer in its own terminal for 10 seconds, usually a permission prompt of the harness itself, you get a notification and the lead gets a message with the `octryx attach` command. Nothing is sent if you already typed in that terminal. If a session goes silent for 2 minutes after an allowed file tool call, the notice says it may be waiting.
 - Antigravity prompts for file, URL and tool access are recognized as waiting for permission.
-- `[notify] on` accepts `needs_attention` and `reviewer_unavailable`, both on by default. If you set `on` yourself, add them to get these notifications.
+- `[notify] on` accepts `needs_attention` and `reviewer_unavailable`, both on by default. An `octryx.toml` created by an earlier version already lists its events: add these two to `on` to get the new notifications.
 - `octryx task cancel` works while a task is in review. A verdict that arrives later is discarded.
 
 ### Changed
@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A reviewer that hits a usage limit or is temporarily unavailable no longer counts as an invalid verdict and no longer ends the worker. Octryx retries every 5 minutes for up to 6 hours, and that time does not count toward the task limits. After that the task is escalated as `reviewer_unavailable`.
 - When the reviewer process fails, the escalation reason includes its exit code and the message it printed.
+
+### Security
+
+- On macOS, text from agents shown in a notification can no longer run as AppleScript through the default `[notify]` command. Existing `octryx.toml` files are covered without changes. In a custom command, pass `{title}` and `{message}` as separate arguments, never inside a shell script.
 
 ## [0.1.5] - 2026-12-22
 
