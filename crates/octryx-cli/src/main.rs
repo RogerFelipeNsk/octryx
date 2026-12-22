@@ -1,6 +1,7 @@
 //! CLI `octryx` para inspecionar e operar o daemon `octryxd`.
 
 mod attach;
+mod clean;
 mod client;
 mod doctor;
 mod launcher;
@@ -77,6 +78,15 @@ enum Commands {
         /// Inclui verificações `ok` de hooks e binários duplicados na tabela.
         #[arg(long)]
         verbose: bool,
+    },
+    /// Lista ou remove worktrees gerenciados antigos com segurança.
+    Clean {
+        /// Remove apenas os worktrees liberados após confirmação.
+        #[arg(long)]
+        apply: bool,
+        /// Dispensa a confirmação no terminal ao usar `--apply`.
+        #[arg(long)]
+        yes: bool,
     },
     /// Consulta ou aplica a política da run.
     Policy {
@@ -424,6 +434,9 @@ async fn main() -> Result<()> {
                     "Política aplicada. Vale para sessões abertas daqui em diante; as abertas seguem com a anterior."
                 );
             }
+        }
+        Commands::Clean { apply, yes } => {
+            crate::clean::run(&mut client, apply, yes, cli.json).await?;
         }
         Commands::Status => {
             let res = client.call("system.ping", Value::Null).await?;

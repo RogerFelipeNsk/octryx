@@ -327,7 +327,37 @@ octryx runs [--all]
 
 ## Diagnosing the environment
 
-Run `octryx doctor` before a run to check harness versions and duplicate binaries in `PATH`, global Claude Code and Codex hooks, the local `[notify]` command, the daemon socket and data directory, and pending folder-trust entries. It works with the daemon running or stopped. The table hides successful hook and duplicate checks by default; use `--verbose` to show them. `--json` always returns every check with `check`, `status` (`ok`, `aviso`, `erro`) and `detail`. Exit code `0` means no errors; `1` means at least one error. Warnings do not change the exit code.
+Run `octryx doctor` before a run to check harness versions and duplicate binaries in `PATH`, global Claude Code and Codex hooks, the local `[notify]` command, the daemon socket and data directory, pending folder-trust entries, and operational issues:
+
+- **Stale daemon binary (`daemon.binary`)**: warns when the running `octryxd` has a different version or executable identity than the installed binary, or when an older daemon does not report it, and suggests `octryx stop --all` followed by reopening.
+- **High daemon CPU (`daemon.cpu`)**: samples only the daemon process over a short window (about 500 ms, under 1 s) and warns above 50%.
+- **Managed worktrees disk usage (`worktrees.size`)**: reports the total allocated block size and the 3 largest directories in `<data_dir>/worktrees` without following symlinks; warns above 10 GiB (suggesting `octryx clean`). Stops after 5 s and reports a partial result when the limit is hit.
+- **Stale paused runs (`runs.paused`)**: warns about runs paused for more than 7 days with their IDs and the commands to resume (`octryx <profile> --resume <run_id>`) or end (`octryx end <run_id>`).
+
+`octryx doctor` is strictly read-only and never starts the daemon. It works with the daemon running or stopped; when the daemon is stopped, daemon-dependent checks report as unverified without returning an error. The table hides successful hook and duplicate checks by default; use `--verbose` to show them. `--json` always returns every check with `check`, `status` (`ok`, `aviso`, `erro`) and `detail`. Exit code `0` means no errors; `1` means at least one error. Warnings do not change the exit code.
+
+## Cleaning old worktrees
+
+Run `octryx clean` to inspect every entry under `<data_dir>/worktrees` with its size, repository, branch, session, run state and whether it can be removed safely (or why it is kept). Without `--apply`, nothing is changed. Add `--json` for structured output.
+
+```bash
+octryx clean [--json]
+octryx clean --apply [--yes] [--json]
+```
+
+`octryx clean --apply` shows the list, asks for confirmation in the terminal (`--yes` skips the prompt), and removes only eligible worktrees. There is no `--force` option, and `clean.apply` is refused by the server from inside any agent session (same `HumanAction` guard as `octryx policy apply`).
+
+A worktree is eligible only when all of the following hold (any verification error keeps it):
+
+- it belongs to the repository of a project where a lead has run, and it is not a new worktree (under 1 hour) without a registered session;
+- its session has exited and its run is ended (not active, pausing, paused, resuming or ending);
+- its task is terminal or does not exist;
+- `git status --porcelain` is empty (including untracked files);
+- there are no ignored files outside known build directories (`target`, `node_modules`, `dist`, `build`, `.gradle`, `.next`, `.venv`, `__pycache__`) and `.octryx`;
+- there is no stash created on its branch;
+- its `HEAD` is an ancestor of the repository's main branch (local or `origin/<main>`, without running `git fetch`). Squash merges cannot be detected safely, so those worktrees are kept with that reason.
+
+Everything is revalidated immediately before each removal. Worktrees are removed with `git worktree remove` without `--force`; if only known ignored directories get in the way, those directories are deleted first without following symlinks and only inside the worktree. Symlinks at the worktree root and folders not registered as git worktrees are only listed. Branches are never deleted. Each removal publishes `runs.<run>.worktree_removed` (or `worktrees.<name>.worktree_removed` when there is no run) and prints the freed disk space at the end.
 
 ## Security model
 
