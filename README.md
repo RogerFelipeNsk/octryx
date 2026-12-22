@@ -176,7 +176,7 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
 | `[ui]` | `prefix_key`, `open_workers`, `status_line` |
-| `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`, `needs_attention`, `reviewer_unavailable`); `command = []` turns notifications off |
+| `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`, `needs_attention`, `reviewer_unavailable`); `command = []` turns notifications off. The text can come from agents: pass the placeholders as separate arguments, never inside a shell script |
 | `[daemon]` | `idle_shutdown_minutes` |
 
 ### Model and effort per profile
