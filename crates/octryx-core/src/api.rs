@@ -169,6 +169,29 @@ pub struct AgentHookFailurePayload {
     pub harness: String,
 }
 
+/// Payload de `agents.<id>.turn_failed` (turno encerrado por erro de API).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTurnFailedPayload {
+    /// Tipo do erro (`rate_limit`, `authentication_failed`, `billing_error`, ...).
+    pub error: String,
+    /// Resumo curto da falha / mensagem do harness (dado não confiável, até 300 caracteres).
+    pub detail: String,
+    /// Harness que reportou a falha.
+    pub harness: String,
+}
+
+impl AgentTurnFailedPayload {
+    /// Texto curto exibido em `SessionInfo.warning`.
+    #[must_use]
+    pub fn warning_text(&self) -> String {
+        if self.detail.is_empty() {
+            format!("erro de API ({})", self.error)
+        } else {
+            format!("erro de API ({}): {}", self.error, self.detail)
+        }
+    }
+}
+
 /// Parâmetros de `session.get`, `session.kill` e `session.attach` identificam a sessão assim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

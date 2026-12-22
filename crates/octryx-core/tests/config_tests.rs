@@ -83,8 +83,19 @@ wait_for_events_timeout_seconds = 45
 server_timeout_seconds = 300
 "#;
     let cfg = OctryxConfig::from_toml_str(sec17).unwrap();
+    assert_eq!(cfg.run.close_approved_after_minutes, 15);
     assert_eq!(cfg.agents["custom"].command, "minha-cli");
     assert_eq!(cfg.agents["custom"].env_allow, Vec::<String>::new());
+
+    let empty = OctryxConfig::from_toml_str("").unwrap();
+    assert_eq!(empty.run.close_approved_after_minutes, 15);
+
+    let disabled =
+        OctryxConfig::from_toml_str("[run]\nclose_approved_after_minutes = 0\n").unwrap();
+    assert_eq!(disabled.run.close_approved_after_minutes, 0);
+
+    let custom = OctryxConfig::from_toml_str("[run]\nclose_approved_after_minutes = 30\n").unwrap();
+    assert_eq!(custom.run.close_approved_after_minutes, 30);
 
     let bad = r#"
 [run]

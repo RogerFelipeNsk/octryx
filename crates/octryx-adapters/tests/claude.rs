@@ -108,6 +108,7 @@ fn spawn_plan_writes_only_session_dir() {
         "PermissionRequest",
         "Notification",
         "Stop",
+        "StopFailure",
         "SessionEnd",
     ] {
         let command = settings["hooks"][event][0]["hooks"][0]["command"]
@@ -142,6 +143,12 @@ fn spawn_plan_writes_only_session_dir() {
             .is_none()
     );
     assert!(settings["hooks"]["Stop"][0].get("matcher").is_none());
+    assert!(
+        settings["hooks"]["StopFailure"][0]["hooks"][0]
+            .get("timeout")
+            .is_none()
+    );
+    assert!(settings["hooks"]["StopFailure"][0].get("matcher").is_none());
     let deny = settings["permissions"]["deny"].as_array().unwrap();
     assert!(
         deny.iter()
@@ -511,6 +518,44 @@ fn hook_output_blocks_pretool_deny_and_ask() {
     assert_eq!(ask.stderr, "requer aprovação humana");
     let other = adapter.hook_output("Stop", Some(&decision(HookAction::Deny, "x")));
     assert_eq!(other.exit_code, 0);
+    let stop_failure = adapter.hook_output("StopFailure", Some(&decision(HookAction::Deny, "x")));
+    assert_eq!(stop_failure.exit_code, 0);
+    assert!(stop_failure.stdout.is_empty());
+    assert!(stop_failure.stderr.is_empty());
+}
+
+#[test]
+fn stop_failure_moves_session_to_idle() {
+    let spec = spec(std::path::Path::new("/tmp"), std::path::Path::new("/tmp"));
+    let mut detector = ClaudeAdapter::new().detector(&spec);
+    assert_eq!(hook(&mut *detector, "SessionStart"), SessionState::Idle);
+    assert_eq!(hook(&mut *detector, "UserPromptSubmit"), SessionState::Busy);
+
+    let mut failed = event("StopFailure");
+    failed.payload["error"] = Value::String("rate_limit".into());
+    failed.payload["last_assistant_message"] = Value::String("limite atingido".into());
+    let change = detector
+        .on_hook(&failed)
+        .expect("StopFailure leva para Idle");
+    assert_eq!(change.state, SessionState::Idle);
+    assert_eq!(change.source, StateSource::Hook);
+    assert!(change.detail.contains("StopFailure"), "{}", change.detail);
+    assert!(change.detail.contains("rate_limit"), "{}", change.detail);
+
+    // Já em Idle: deduplicado.
+    assert!(detector.on_hook(&failed).is_none());
+
+    // Payload sem campos opcionais nem `error`: ainda volta para Idle com `unknown`.
+    assert_eq!(hook(&mut *detector, "UserPromptSubmit"), SessionState::Busy);
+    let bare = detector
+        .on_hook(&event("StopFailure"))
+        .expect("StopFailure sem campos opcionais leva para Idle");
+    assert_eq!(bare.state, SessionState::Idle);
+    assert!(bare.detail.contains("unknown"), "{}", bare.detail);
+
+    // Após saída do processo, não muda mais estado.
+    let _ = detector.on_exit(Some(1));
+    assert!(detector.on_hook(&failed).is_none());
 }
 
 #[test]
