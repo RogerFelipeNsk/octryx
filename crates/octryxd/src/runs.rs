@@ -1118,6 +1118,8 @@ impl SessionService {
             )));
         }
         run.status = RunStatus::Pausing;
+        drop(runs);
+        self.notify_run_close_approved_reevaluate(run_id);
         Ok(())
     }
 
@@ -1643,6 +1645,9 @@ impl SessionService {
         if target_runs.is_empty() {
             return Ok(0);
         }
+        for run in &target_runs {
+            self.notify_run_close_approved_reevaluate(&run.run_id);
+        }
 
         let now = self.inner.clock.now();
         let core =
@@ -2070,6 +2075,7 @@ impl SessionService {
                 }
             }
         }
+        self.notify_run_close_approved_reevaluate(&params.run_id);
 
         let resumed_payload = RunResumedPayload {
             run_id: params.run_id.clone(),

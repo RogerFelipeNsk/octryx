@@ -5,7 +5,7 @@
 //! inicia o PTY com ambiente filtrado (`env_allow` + `SHELL`), dispara `on_screen` / `on_silence`
 //! por temporizadores sem polling (G5) e publica `agents.<id>.*` com deduplicação por estado (G6).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -27,13 +27,13 @@ use octryx_core::api::{
     ADDR_HUMAN, ADDR_LEAD, AgentExitedPayload, AgentHookFailurePayload,
     AgentMessageDeliveredPayload, AgentSpawnParams, AgentSpawnResult, AgentSpawnedPayload,
     AgentStartupDialogPayload, AgentStateChangedPayload, AgentStatusResult, AgentTaskCreateParams,
-    ENV_ALLOWED_REF, ERR_FORBIDDEN, ERR_GUARDRAIL, ERR_INVALID_TOKEN, ERR_SESSION_EXITED,
-    ERR_SESSION_NOT_FOUND, ERR_SPAWN_FAILED, EventsWaitParams, HookAction, HookReportParams,
-    HookReportResult, InboxAckParams, InboxItem, InboxReadParams, InboxReadResult, MsgReplyParams,
-    MsgSendParams, MsgSendResult, RunStatus, SESSION_TOKEN_ENV, SessionInfo, SessionSandbox,
-    SessionSandboxKind, SessionSpawnParams, SessionSpawnResult, TaskChecksPayload,
-    TaskGuardrailPayload, TaskSignal, TaskSignalParams, TaskSignalResult, TaskVerdictPayload,
-    TokenParams, WhoAmIResult, tools, tools_for_role,
+    AgentTurnFailedPayload, ENV_ALLOWED_REF, ERR_FORBIDDEN, ERR_GUARDRAIL, ERR_INVALID_TOKEN,
+    ERR_SESSION_EXITED, ERR_SESSION_NOT_FOUND, ERR_SPAWN_FAILED, EventsWaitParams, HookAction,
+    HookReportParams, HookReportResult, InboxAckParams, InboxItem, InboxReadParams,
+    InboxReadResult, MsgReplyParams, MsgSendParams, MsgSendResult, RunStatus, SESSION_TOKEN_ENV,
+    SessionInfo, SessionSandbox, SessionSandboxKind, SessionSpawnParams, SessionSpawnResult,
+    TaskChecksPayload, TaskGuardrailPayload, TaskSignal, TaskSignalParams, TaskSignalResult,
+    TaskVerdictPayload, TokenParams, WhoAmIResult, tools, tools_for_role,
 };
 use octryx_core::config::{
     AgentProfile, GuardrailsConfig, NotifyConfig, OctryxConfig, PolicyConfig,
@@ -217,6 +217,9 @@ enum SessionSignal {
     Hook(HookEvent, oneshot::Sender<(Option<StateChange>, u64)>),
     FileToolAllowed(String, u64),
     MessagesConsumed(Vec<EventId>),
+    ClientsChanged,
+    HumanInput,
+    ReevaluateCloseApproved,
     Exit(Option<i32>),
 }
 
@@ -251,6 +254,7 @@ pub(crate) struct SessionEntry {
     pub(crate) policy: CommandPolicy,
     pub(crate) notify: NotifyConfig,
     pub(crate) approval_timeout: Duration,
+    pub(crate) close_approved_after: Option<Duration>,
     pub(crate) guardrails: GuardrailsConfig,
     pub(crate) wait_for_events_timeout: Duration,
     pub(crate) recent_message_ts: Mutex<VecDeque<DateTime<Utc>>>,
@@ -393,6 +397,7 @@ impl SessionEntry {
             .last_human_input
             .lock()
             .expect("last_human_input mutex poisoned") = Some(Instant::now());
+        let _ = self.cmd_tx.send(SessionSignal::HumanInput);
     }
 
     fn human_input_remaining(&self, window: Duration) -> Option<Duration> {
@@ -491,6 +496,18 @@ impl SessionObserver for DaemonSessionObserver {
             let _ = entry.cmd_tx.send(SessionSignal::Exit(code));
         }
     }
+
+    fn on_clients_changed(&self, session_id: &SessionId, _count: usize) {
+        let entry = self
+            .entries
+            .read()
+            .expect("entries rwlock poisoned")
+            .get(session_id)
+            .cloned();
+        if let Some(entry) = entry {
+            let _ = entry.cmd_tx.send(SessionSignal::ClientsChanged);
+        }
+    }
 }
 
 pub(crate) struct SessionServiceInner {
@@ -520,6 +537,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) round_timeout_override: RwLock<Option<Duration>>,
     pub(crate) attention_notice_override: RwLock<Option<(Duration, Duration)>>,
     pub(crate) idle_worker_notice_override: RwLock<Option<Duration>>,
+    pub(crate) close_approved_after_override: RwLock<Option<Duration>>,
     pub(crate) reviewer_retry_override: RwLock<Option<(Duration, Duration)>>,
     reviewer_wait_intervals: Mutex<HashMap<TaskId, Vec<PauseInterval>>>,
     pub(crate) approval_timeout_override: RwLock<Option<Duration>>,
@@ -640,6 +658,7 @@ impl SessionService {
                 round_timeout_override: RwLock::new(None),
                 attention_notice_override: RwLock::new(None),
                 idle_worker_notice_override: RwLock::new(None),
+                close_approved_after_override: RwLock::new(None),
                 reviewer_retry_override: RwLock::new(None),
                 reviewer_wait_intervals: Mutex::new(HashMap::new()),
                 approval_timeout_override: RwLock::new(None),
@@ -779,6 +798,33 @@ impl SessionService {
             .idle_worker_notice_override
             .write()
             .expect("idle notice lock poisoned") = Some(timeout);
+    }
+
+    #[doc(hidden)]
+    pub fn set_close_approved_after_override(&self, timeout: Duration) {
+        *self
+            .inner
+            .close_approved_after_override
+            .write()
+            .expect("close_approved_after_override rwlock poisoned") = Some(timeout);
+    }
+
+    pub(crate) fn notify_run_close_approved_reevaluate(&self, run_id: &RunId) {
+        let workers: Vec<Arc<SessionEntry>> = {
+            let entries = self.inner.entries.read().expect("entries rwlock poisoned");
+            entries
+                .values()
+                .filter(|e| {
+                    e.role == SessionRole::Worker
+                        && e.run_id.as_ref() == Some(run_id)
+                        && !e.is_exited()
+                })
+                .cloned()
+                .collect()
+        };
+        for entry in workers {
+            let _ = entry.cmd_tx.send(SessionSignal::ReevaluateCloseApproved);
+        }
     }
 
     #[doc(hidden)]
@@ -1247,6 +1293,8 @@ impl SessionService {
 
         let wait_for_events_timeout =
             Duration::from_secs(u64::from(config.mcp.wait_for_events_timeout_seconds.max(1)));
+        let close_approved_after = (config.run.close_approved_after_minutes > 0)
+            .then(|| Duration::from_secs(u64::from(config.run.close_approved_after_minutes) * 60));
         let accepts_input_while_busy = adapter.accepts_input_while_busy();
         let entry = Arc::new(SessionEntry {
             id: session_id.clone(),
@@ -1269,6 +1317,7 @@ impl SessionService {
             policy: command_policy,
             notify: config.notify.clone(),
             approval_timeout: Duration::from_secs(config.policy.approval_timeout_seconds.max(1)),
+            close_approved_after,
             guardrails: config.guardrails.clone(),
             wait_for_events_timeout,
             recent_message_ts: Mutex::new(VecDeque::new()),
@@ -1337,12 +1386,47 @@ impl SessionService {
             }
         };
 
+        let approved_stream = if params.role == SessionRole::Worker
+            && close_approved_after.is_some()
+            && let Some(ref tid) = params.task_id
+        {
+            let approved_filter = SubjectFilter::parse(&format!("tasks.{tid}.approved"))
+                .map_err(|err| SessionError::SpawnFailed(err.to_string()))?;
+            match self.inner.bus.subscribe(approved_filter, None).await {
+                Ok(stream) => Some(stream),
+                Err(err) => {
+                    self.inner
+                        .entries
+                        .write()
+                        .expect("entries rwlock poisoned")
+                        .remove(&session_id);
+                    self.inner
+                        .token_index
+                        .write()
+                        .expect("token_index rwlock poisoned")
+                        .remove(&token);
+                    let _ = cleanup(&plan, &spec);
+                    if let Some(ref hooks_dir) = managed_hooks_dir {
+                        self.cleanup_reference_transaction_hook_if_unused(hooks_dir, &session_id);
+                    }
+                    if spec.session_dir.exists() {
+                        let _ = fs::remove_dir_all(&spec.session_dir);
+                    }
+                    remove_profile(sandbox_profile_path.as_deref());
+                    return Err(err.into());
+                }
+            }
+        } else {
+            None
+        };
+
         let supervisor_handle = tokio::spawn(run_session_supervisor(
             Arc::clone(&entry),
             detector,
             startup_policy,
             initial_prompt,
             msg_stream,
+            approved_stream,
             ready_rx,
             cmd_rx,
             Arc::clone(&self.inner.bus),
@@ -1605,9 +1689,7 @@ impl SessionService {
                 if live.native_session_id.is_some() {
                     item.native_session_id = live.native_session_id.clone();
                 }
-                if live.warning.is_some() {
-                    item.warning = live.warning.clone();
-                }
+                item.warning = live.warning.clone();
             }
         }
         Ok(items)
@@ -4222,6 +4304,137 @@ async fn handle_screen_signals(
     }
 }
 
+const MAX_TURN_FAILURE_CHARS: usize = 300;
+const MAX_TURN_FAILURE_ERROR_CHARS: usize = 64;
+
+fn clean_untrusted_text(raw: &str, session_token: Option<&str>) -> String {
+    let redacted = crate::policy::sanitize_summary(raw, session_token);
+    let no_ctrl: String = redacted
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    no_ctrl.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_turn_failure(payload: &Value, session_token: Option<&str>) -> (String, String) {
+    let raw_error = payload.get("error").and_then(Value::as_str).unwrap_or("");
+    let cleaned_error = clean_untrusted_text(raw_error, session_token);
+    let error = if cleaned_error.is_empty() {
+        "unknown".to_string()
+    } else {
+        crate::policy::truncate_chars(&cleaned_error, MAX_TURN_FAILURE_ERROR_CHARS)
+    };
+
+    let msg = payload
+        .get("last_assistant_message")
+        .and_then(Value::as_str)
+        .map(|s| clean_untrusted_text(s, session_token))
+        .filter(|s| !s.is_empty());
+    let details = payload
+        .get("error_details")
+        .and_then(Value::as_str)
+        .map(|s| clean_untrusted_text(s, session_token))
+        .filter(|s| !s.is_empty());
+
+    let combined = match (msg, details) {
+        (Some(m), Some(d)) if !m.contains(&d) => format!("{m} ({d})"),
+        (Some(m), _) => m,
+        (None, Some(d)) => d,
+        (None, None) => String::new(),
+    };
+    let detail = crate::policy::truncate_chars(&combined, MAX_TURN_FAILURE_CHARS);
+    (error, detail)
+}
+
+async fn handle_turn_failed(
+    entry: &SessionEntry,
+    payload: &Value,
+    token: &str,
+    reported_turn_failures: &mut HashSet<String>,
+    weak_inner: &Weak<SessionServiceInner>,
+    bus: &dyn EventBus,
+    clock: &dyn Clock,
+) {
+    let (error, detail) = parse_turn_failure(payload, Some(token));
+    if !reported_turn_failures.insert(error.clone()) {
+        return;
+    }
+
+    let event_payload = AgentTurnFailedPayload {
+        error: error.clone(),
+        detail: detail.clone(),
+        harness: entry.adapter.id().to_string(),
+    };
+    let warning = event_payload.warning_text();
+    let task_id = {
+        let mut info = entry.info.lock().expect("session info mutex poisoned");
+        info.warning = Some(warning);
+        info.task_id.clone()
+    };
+
+    if let Err(err) = publish_agent_event_with_run(
+        bus,
+        &entry.id,
+        "turn_failed",
+        task_id.as_ref(),
+        entry.run_id.as_ref(),
+        clock.now(),
+        &event_payload,
+    )
+    .await
+    {
+        warn!(session = %entry.id, error = %err, "falha ao publicar agents.<id>.turn_failed");
+    }
+
+    let role_label = match entry.role {
+        SessionRole::Lead => "lead",
+        SessionRole::Worker => "worker",
+        SessionRole::Reviewer => "revisor",
+    };
+    let body = if detail.is_empty() {
+        format!(
+            "o {role_label} {} parou por erro de API ({error})",
+            entry.id
+        )
+    } else {
+        format!(
+            "o {role_label} {} parou por erro de API ({error}): {detail}",
+            entry.id
+        )
+    };
+    send_attention_notice(entry, weak_inner, &body).await;
+}
+
+async fn clear_turn_failed(
+    entry: &SessionEntry,
+    reported_turn_failures: &mut HashSet<String>,
+    bus: &dyn EventBus,
+    clock: &dyn Clock,
+) {
+    if reported_turn_failures.is_empty() {
+        return;
+    }
+    reported_turn_failures.clear();
+    let (cleared, task_id) = {
+        let mut info = entry.info.lock().expect("session info mutex poisoned");
+        (info.warning.take().is_some(), info.task_id.clone())
+    };
+    if cleared
+        && let Err(err) = publish_agent_event_with_run(
+            bus,
+            &entry.id,
+            "warning_cleared",
+            task_id.as_ref(),
+            entry.run_id.as_ref(),
+            clock.now(),
+            &serde_json::json!({ "reason": "Stop" }),
+        )
+        .await
+    {
+        warn!(session = %entry.id, error = %err, "falha ao publicar agents.<id>.warning_cleared");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_supervisor(
     entry: Arc<SessionEntry>,
@@ -4229,6 +4442,7 @@ async fn run_session_supervisor(
     startup_policy: StartupPolicy,
     mut pending_initial_prompt: Option<String>,
     mut msg_stream: BoxStream<'static, Result<SequencedEvent, BusError>>,
+    approved_stream: Option<BoxStream<'static, Result<SequencedEvent, BusError>>>,
     ready_rx: oneshot::Receiver<()>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionSignal>,
     bus: Arc<dyn EventBus>,
@@ -4257,9 +4471,35 @@ async fn run_session_supervisor(
     let mut attention_since = Instant::now();
     let mut attention_notified = false;
     let mut file_tool_deadline: Option<(Instant, String)> = None;
+    let mut reported_turn_failures: HashSet<String> = HashSet::new();
     let mut hook_generation = 0u64;
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut msg_stream_open = true;
+    let mut approved_stream_open = approved_stream.is_some();
+    let mut approved_stream =
+        approved_stream.unwrap_or_else(|| Box::pin(futures::stream::pending()));
+    let worker_task_id = entry
+        .info
+        .lock()
+        .expect("session info mutex poisoned")
+        .task_id
+        .clone();
+    let mut task_approved_at: Option<DateTime<Utc>> = if entry.role == SessionRole::Worker
+        && entry.close_approved_after.is_some()
+        && let Some(ref tid) = worker_task_id
+    {
+        bus.get_task_state(tid)
+            .await
+            .ok()
+            .flatten()
+            .filter(|state| state.status == TaskStatus::Approved)
+            .map(|state| state.updated_at)
+    } else {
+        None
+    };
+    let mut close_approved_deadline: Option<Instant> = None;
+    let mut close_in_progress = false;
+    let mut delivered_after_approval: HashSet<EventId> = HashSet::new();
 
     let exit_code: Option<i32> = loop {
         if current_state != SessionState::Busy {
@@ -4283,6 +4523,7 @@ async fn run_session_supervisor(
         if current_state == SessionState::Idle
             && entry.role == SessionRole::Worker
             && pending_initial_prompt.is_none()
+            && reported_turn_failures.is_empty()
         {
             if idle_worker_deadline.is_none() && !idle_worker_notified {
                 let timeout = weak_inner
@@ -4295,6 +4536,34 @@ async fn run_session_supervisor(
         } else {
             idle_worker_deadline = None;
             idle_worker_notified = false;
+        }
+        let has_pending_lead_msg = entry.lead_session_id.as_ref().is_some_and(|lead| {
+            pending_notifications
+                .iter()
+                .any(|n| n.sender == lead.as_str())
+        });
+        let run_paused = weak_inner.upgrade().is_some_and(|inner| {
+            SessionService { inner }.is_run_pausing_or_paused(entry.run_id.as_ref())
+        });
+        if !close_in_progress
+            && entry.role == SessionRole::Worker
+            && let Some(configured) = entry.close_approved_after
+            && task_approved_at.is_some()
+            && current_state == SessionState::Idle
+            && entry.snapshot_info().attached_clients == 0
+            && !has_pending_lead_msg
+            && !entry.is_pausing()
+            && !run_paused
+        {
+            if close_approved_deadline.is_none() {
+                let timeout = weak_inner
+                    .upgrade()
+                    .and_then(|inner| *inner.close_approved_after_override.read().ok()?)
+                    .unwrap_or(configured);
+                close_approved_deadline = Some(Instant::now() + timeout);
+            }
+        } else {
+            close_approved_deadline = None;
         }
         let pause_settle_deadline = *entry
             .pause_idle_settle_deadline
@@ -4321,7 +4590,7 @@ async fn run_session_supervisor(
                                 change,
                             ).await
                         {
-                            handle_reactive_on_state_change(
+                            let delivered = handle_reactive_on_state_change(
                                 &entry,
                                 published.state,
                                 &mut pending_initial_prompt,
@@ -4332,6 +4601,10 @@ async fn run_session_supervisor(
                                 &*bus,
                                 &*clock,
                             ).await;
+                            if !delivered.is_empty() && task_approved_at.is_some() {
+                                delivered_after_approval.extend(delivered);
+                                close_approved_deadline = None;
+                            }
                         }
                     }
                     Some(SessionSignal::Osc(seq)) => {
@@ -4346,7 +4619,7 @@ async fn run_session_supervisor(
                                 change,
                             ).await
                         {
-                            handle_reactive_on_state_change(
+                            let delivered = handle_reactive_on_state_change(
                                 &entry,
                                 published.state,
                                 &mut pending_initial_prompt,
@@ -4357,6 +4630,10 @@ async fn run_session_supervisor(
                                 &*bus,
                                 &*clock,
                             ).await;
+                            if !delivered.is_empty() && task_approved_at.is_some() {
+                                delivered_after_approval.extend(delivered);
+                                close_approved_deadline = None;
+                            }
                         }
                         infer_handoff_if_idle(&entry, current_state);
                     }
@@ -4404,9 +4681,29 @@ async fn run_session_supervisor(
                         } else {
                             None
                         };
+                        if hook_event.harness == "claude-code" && hook_event.name == "StopFailure" {
+                            handle_turn_failed(
+                                &entry,
+                                &hook_event.payload,
+                                &token,
+                                &mut reported_turn_failures,
+                                &weak_inner,
+                                &*bus,
+                                &*clock,
+                            )
+                            .await;
+                        } else if hook_event.name == "Stop" {
+                            clear_turn_failed(
+                                &entry,
+                                &mut reported_turn_failures,
+                                &*bus,
+                                &*clock,
+                            )
+                            .await;
+                        }
                         infer_handoff_if_idle(&entry, current_state);
                         if let Some(ref published) = published_change {
-                            handle_reactive_on_state_change(
+                            let delivered = handle_reactive_on_state_change(
                                 &entry,
                                 published.state,
                                 &mut pending_initial_prompt,
@@ -4417,6 +4714,10 @@ async fn run_session_supervisor(
                                 &*bus,
                                 &*clock,
                             ).await;
+                            if !delivered.is_empty() && task_approved_at.is_some() {
+                                delivered_after_approval.extend(delivered);
+                                close_approved_deadline = None;
+                            }
                         }
                         let _ = reply_tx.send((published_change, hook_generation));
                     }
@@ -4429,6 +4730,19 @@ async fn run_session_supervisor(
                         pending_notifications.retain(|n| !ids.contains(&n.message_id));
                         if pending_notifications.is_empty() && pending_initial_prompt.is_none() {
                             notify_deadline = None;
+                        }
+                        if task_approved_at.is_some() {
+                            delivered_after_approval.extend(ids);
+                            close_approved_deadline = None;
+                        }
+                    }
+                    Some(SessionSignal::ClientsChanged)
+                    | Some(SessionSignal::ReevaluateCloseApproved) => {
+                        close_approved_deadline = None;
+                    }
+                    Some(SessionSignal::HumanInput) => {
+                        if task_approved_at.is_some() {
+                            close_approved_deadline = None;
                         }
                     }
                     Some(SessionSignal::Exit(code)) => {
@@ -4447,12 +4761,19 @@ async fn run_session_supervisor(
                         if entry.is_pausing() && !is_handoff {
                             continue;
                         }
+                        let sender = seq_ev.event.source.as_str().to_string();
+                        let from_lead = entry
+                            .lead_session_id
+                            .as_ref()
+                            .is_some_and(|lead| sender == lead.as_str());
+                        if from_lead && task_approved_at.is_some() {
+                            close_approved_deadline = None;
+                        }
                         if !entry.has_matching_waiter(seq_ev.event.correlation_id)
                             && !pending_notifications.iter().any(|n| n.message_id == seq_ev.event.id)
                         {
                             let message = serde_json::from_value::<Message>(seq_ev.event.payload.clone()).ok();
                             let kind = message.as_ref().map_or(MessageKind::Info, |m| m.kind);
-                            let sender = seq_ev.event.source.as_str().to_string();
                             pending_notifications.push(PendingNotification {
                                 message_id: seq_ev.event.id,
                                 kind,
@@ -4528,12 +4849,32 @@ async fn run_session_supervisor(
                         notify_deadline = Some(Instant::now() + BURST_COALESCE_WINDOW);
                     }
                 } else if !pending_notifications.is_empty() {
-                    flush_pending_notifications(
+                    let delivered = flush_pending_notifications(
                         &entry,
                         &mut pending_notifications,
                         &*bus,
                         &*clock,
                     ).await;
+                    if !delivered.is_empty() && task_approved_at.is_some() {
+                        delivered_after_approval.extend(delivered);
+                        close_approved_deadline = None;
+                    }
+                }
+            }
+            approved_item = approved_stream.next(), if approved_stream_open => {
+                match approved_item {
+                    Some(Ok(seq_ev)) => {
+                        task_approved_at = Some(seq_ev.event.ts);
+                        delivered_after_approval.clear();
+                        close_approved_deadline = None;
+                    }
+                    Some(Err(err)) => {
+                        warn!(session = %entry.id, error = %err, "erro no stream de aprovação da task");
+                        approved_stream_open = false;
+                    }
+                    None => {
+                        approved_stream_open = false;
+                    }
                 }
             }
             () = sleep_until_opt(pause_settle_deadline), if pause_settle_deadline.is_some() => {
@@ -4592,7 +4933,7 @@ async fn run_session_supervisor(
                             change,
                         ).await
                     {
-                        handle_reactive_on_state_change(
+                        let delivered = handle_reactive_on_state_change(
                             &entry,
                             published.state,
                             &mut pending_initial_prompt,
@@ -4603,6 +4944,10 @@ async fn run_session_supervisor(
                             &*bus,
                             &*clock,
                         ).await;
+                        if !delivered.is_empty() && task_approved_at.is_some() {
+                            delivered_after_approval.extend(delivered);
+                            close_approved_deadline = None;
+                        }
                     }
                     let signals = detector.on_screen_signals(&screen);
                     if !signals.is_empty() {
@@ -4628,7 +4973,7 @@ async fn run_session_supervisor(
                         change,
                     ).await
                 {
-                    handle_reactive_on_state_change(
+                    let delivered = handle_reactive_on_state_change(
                         &entry,
                         published.state,
                         &mut pending_initial_prompt,
@@ -4639,6 +4984,10 @@ async fn run_session_supervisor(
                         &*bus,
                         &*clock,
                     ).await;
+                    if !delivered.is_empty() && task_approved_at.is_some() {
+                        delivered_after_approval.extend(delivered);
+                        close_approved_deadline = None;
+                    }
                 }
                 infer_handoff_if_idle(&entry, current_state);
             }
@@ -4678,6 +5027,91 @@ async fn run_session_supervisor(
                     let body = format!("sessão {session} sem atividade desde um pedido da ferramenta {tool}; pode estar esperando permissão no terminal: o humano confere com `octryx attach {session}`");
                     send_attention_notice(&entry, &weak_inner, &body).await;
                 }
+            }
+            () = sleep_until_opt(close_approved_deadline), if close_approved_deadline.is_some() => {
+                close_approved_deadline = None;
+                let (Some(configured), Some(approved_at_utc), Some(task_id), Some(inner)) = (
+                    entry.close_approved_after,
+                    task_approved_at,
+                    worker_task_id.clone(),
+                    weak_inner.upgrade(),
+                ) else {
+                    continue;
+                };
+                let timeout = inner
+                    .close_approved_after_override
+                    .read()
+                    .ok()
+                    .and_then(|g| *g)
+                    .unwrap_or(configured);
+                let svc = SessionService { inner };
+                if close_in_progress
+                    || entry.is_exited()
+                    || current_state != SessionState::Idle
+                    || entry.snapshot_info().attached_clients > 0
+                    || has_pending_lead_msg
+                    || entry.is_pausing()
+                    || svc.is_run_pausing_or_paused(entry.run_id.as_ref())
+                {
+                    continue;
+                }
+                if let Some(rem) = entry.human_input_remaining(timeout) {
+                    close_approved_deadline = Some(Instant::now() + rem);
+                    continue;
+                }
+                if !bus
+                    .get_task_state(&task_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|state| state.status == TaskStatus::Approved)
+                {
+                    task_approved_at = None;
+                    continue;
+                }
+                if has_undelivered_lead_message(
+                    &entry,
+                    &*bus,
+                    approved_at_utc,
+                    &delivered_after_approval,
+                )
+                .await
+                {
+                    close_approved_deadline = Some(Instant::now() + timeout);
+                    continue;
+                }
+                close_in_progress = true;
+                let entry_kill = Arc::clone(&entry);
+                let lead = entry.lead_session_id.clone();
+                tokio::spawn(async move {
+                    if entry_kill.is_exited() {
+                        return;
+                    }
+                    entry_kill.set_end_reason_if_unset("task_approved");
+                    match svc.kill(&entry_kill.id, None).await {
+                        Ok(info) if info.end_reason.as_deref() == Some("task_approved") => {
+                            if let Some(ref lead_id) = lead {
+                                svc.publish_runtime_message(
+                                    lead_id,
+                                    Some(&task_id),
+                                    format!(
+                                        "worker {} da task {} encerrado após aprovação; branch e worktree mantidos.",
+                                        entry_kill.id, task_id
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                        Ok(_) | Err(SessionError::Exited(_)) => {}
+                        Err(err) => {
+                            warn!(
+                                session = %entry_kill.id,
+                                error = %err,
+                                "falha ao encerrar worker após aprovação"
+                            );
+                        }
+                    }
+                });
             }
         }
     };
@@ -5017,6 +5451,33 @@ async fn auto_submit_commit(
     Ok(Some(head))
 }
 
+async fn has_undelivered_lead_message(
+    entry: &SessionEntry,
+    bus: &dyn EventBus,
+    approved_at_utc: DateTime<Utc>,
+    delivered_after_approval: &HashSet<EventId>,
+) -> bool {
+    let Some(ref lead) = entry.lead_session_id else {
+        return false;
+    };
+    let consumer = inbox_consumer_name(&entry.id);
+    let Ok(unread_ids) = bus.unread_event_ids(&consumer).await else {
+        return false;
+    };
+    for id in unread_ids {
+        if delivered_after_approval.contains(&id) {
+            continue;
+        }
+        if let Ok(Some(seq_ev)) = bus.get_event_by_id(&id).await
+            && seq_ev.event.source == Participant::Agent(lead.as_str().to_string())
+            && seq_ev.event.ts >= approved_at_utc
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_reactive_on_state_change(
     entry: &SessionEntry,
@@ -5028,36 +5489,36 @@ async fn handle_reactive_on_state_change(
     weak_inner: &Weak<SessionServiceInner>,
     bus: &dyn EventBus,
     clock: &dyn Clock,
-) {
+) -> Vec<EventId> {
     if new_state == SessionState::Idle && entry.role == SessionRole::Worker && !entry.is_pausing() {
         spawn_auto_submit_check(entry, token, weak_inner);
     }
     if new_state != SessionState::Idle {
         *notify_deadline = None;
-        return;
+        return Vec::new();
     }
     if entry.is_pausing() {
         pending_notifications.retain(|n| entry.is_pause_handoff_msg(n.message_id));
         if !pending_notifications.is_empty() {
-            flush_pending_notifications(entry, pending_notifications, bus, clock).await;
+            return flush_pending_notifications(entry, pending_notifications, bus, clock).await;
         }
-        return;
+        return Vec::new();
     }
     if pending_initial_prompt.is_none() && pending_notifications.is_empty() {
-        return;
+        return Vec::new();
     }
     if let Some(rem) = entry.human_input_remaining(HUMAN_INPUT_ARBITRATION) {
         *notify_deadline = Some(Instant::now() + rem);
-        return;
+        return Vec::new();
     }
     if pending_initial_prompt.is_some() {
         deliver_initial_prompt(entry, pending_initial_prompt).await;
         if !pending_notifications.is_empty() {
             *notify_deadline = Some(Instant::now() + BURST_COALESCE_WINDOW);
         }
-        return;
+        return Vec::new();
     }
-    flush_pending_notifications(entry, pending_notifications, bus, clock).await;
+    flush_pending_notifications(entry, pending_notifications, bus, clock).await
 }
 
 async fn deliver_initial_prompt(entry: &SessionEntry, pending_initial_prompt: &mut Option<String>) {
@@ -5077,26 +5538,28 @@ async fn flush_pending_notifications(
     pending_notifications: &mut Vec<PendingNotification>,
     bus: &dyn EventBus,
     clock: &dyn Clock,
-) {
+) -> Vec<EventId> {
     if pending_notifications.is_empty() {
-        return;
+        return Vec::new();
     }
     let Some(pty) = entry.pty.get() else {
-        return;
+        return Vec::new();
     };
     let text = format_notification(pending_notifications);
     if let Err(err) = pty.paste(&text, true) {
         warn!(session = %entry.id, error = %err, "falha ao injetar notificação no PTY");
-        return;
+        return Vec::new();
     }
 
     let delivered = std::mem::take(pending_notifications);
+    let mut delivered_ids = Vec::with_capacity(delivered.len());
     let now = clock.now();
     let task_id = {
         let guard = entry.info.lock().expect("session info mutex poisoned");
         guard.task_id.clone()
     };
     for notif in delivered {
+        delivered_ids.push(notif.message_id);
         if entry.is_pause_handoff_msg(notif.message_id) {
             entry
                 .pause_instruction_delivered
@@ -5137,6 +5600,7 @@ async fn flush_pending_notifications(
             );
         }
     }
+    delivered_ids
 }
 
 fn format_notification(pending: &[PendingNotification]) -> String {
@@ -6408,5 +6872,53 @@ mod tests {
         );
 
         service.shutdown_all().await;
+    }
+
+    #[test]
+    fn parse_turn_failure_handles_missing_fields_sanitizes_and_truncates_utf8() {
+        let (err, detail) = parse_turn_failure(&serde_json::json!({}), None);
+        assert_eq!(err, "unknown");
+        assert!(detail.is_empty());
+
+        let (err, detail) = parse_turn_failure(&serde_json::Value::Null, None);
+        assert_eq!(err, "unknown");
+        assert!(detail.is_empty());
+
+        let (err, detail) =
+            parse_turn_failure(&serde_json::json!({ "error": "billing_error" }), None);
+        assert_eq!(err, "billing_error");
+        assert!(detail.is_empty());
+
+        let long_utf8 = format!("ação🚀{}fim", "é".repeat(320));
+        let (err, detail) = parse_turn_failure(
+            &serde_json::json!({
+                "error": "rate_limit",
+                "last_assistant_message": long_utf8,
+                "error_details": "429",
+            }),
+            None,
+        );
+        assert_eq!(err, "rate_limit");
+        assert_eq!(detail.chars().count(), MAX_TURN_FAILURE_CHARS);
+        assert!(detail.ends_with("..."));
+        assert!(detail.starts_with("ação🚀é"));
+
+        let tok = "tok-secreto-123";
+        // Montada em partes para a varredura de dados sensíveis não acusar o arquivo.
+        let chave = format!("sk-{}-{}", "ant", "1234567890".repeat(3));
+        let (err, detail) = parse_turn_failure(
+            &serde_json::json!({
+                "error": "server_error\n\t",
+                "last_assistant_message": format!("falha\x1b[31m com {tok}\nsegredo {chave}"),
+                "error_details": "HTTP 500",
+            }),
+            Some(tok),
+        );
+        assert_eq!(err, "server_error");
+        assert!(!detail.contains('\n'));
+        assert!(!detail.contains('\x1b'));
+        assert!(!detail.contains(tok));
+        assert!(!detail.contains(&chave));
+        assert!(detail.contains("(HTTP 500)"));
     }
 }

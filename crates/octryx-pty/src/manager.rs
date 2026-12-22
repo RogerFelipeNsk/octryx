@@ -27,6 +27,9 @@ pub trait SessionObserver: Send + Sync {
 
     /// Chamado quando a sessão encerra e o código de saída (se houver) é resolvido.
     fn on_exit(&self, _session_id: &SessionId, _code: Option<i32>) {}
+
+    /// Chamado quando um cliente `attach` conecta ou desconecta, com o total atual.
+    fn on_clients_changed(&self, _session_id: &SessionId, _count: usize) {}
 }
 
 /// Registro concorrente de sessões PTY indexadas por [`SessionId`].
@@ -79,6 +82,8 @@ impl SessionManager {
             let id_osc = id.clone();
             let obs_exit = Arc::clone(obs);
             let id_exit = id.clone();
+            let obs_clients = Arc::clone(obs);
+            let id_clients = id.clone();
 
             SessionCallbacks {
                 on_output: Some(Arc::new(move |bytes| {
@@ -89,6 +94,9 @@ impl SessionManager {
                 })),
                 on_exit: Some(Arc::new(move |code| {
                     obs_exit.on_exit(&id_exit, code);
+                })),
+                on_clients_changed: Some(Arc::new(move |count| {
+                    obs_clients.on_clients_changed(&id_clients, count);
                 })),
                 initial_client_connected: false,
             }

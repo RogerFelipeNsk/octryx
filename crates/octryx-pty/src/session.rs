@@ -54,6 +54,8 @@ pub type OutputCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
 pub type OscCallback = Arc<dyn Fn(OscSequence) + Send + Sync>;
 /// Callback invocado quando a sessão encerra.
 pub type ExitCallback = Arc<dyn Fn(Option<i32>) + Send + Sync>;
+/// Callback invocado quando muda a quantidade de clientes conectados via `attach`.
+pub type ClientsCallback = Arc<dyn Fn(usize) + Send + Sync>;
 
 /// Callbacks opcionais registrados no spawn da sessão para evitar perda de eventos iniciais.
 #[derive(Clone, Default)]
@@ -64,6 +66,8 @@ pub struct SessionCallbacks {
     pub on_osc: Option<OscCallback>,
     /// Chamado uma única vez quando a sessão encerra e o código de saída é conhecido.
     pub on_exit: Option<ExitCallback>,
+    /// Chamado quando um cliente `attach` conecta ou desconecta, com o total atual.
+    pub on_clients_changed: Option<ClientsCallback>,
     /// Estado inicial simulado de cliente conectado (suprime resposta automática a `CSI 6 n`).
     pub initial_client_connected: bool,
 }
@@ -86,6 +90,7 @@ pub(crate) struct SharedState {
     pub(crate) csi6n: Csi6nDetector,
     pub(crate) osc_subscribers: Vec<mpsc::Sender<OscSequence>>,
     pub(crate) subscribers: Vec<AttachSubscriber>,
+    pub(crate) on_clients_changed: Option<ClientsCallback>,
     pub(crate) focused_client: Option<u64>,
     pub(crate) next_client_id: u64,
     pub(crate) simulated_client_connected: bool,
@@ -201,6 +206,7 @@ impl PtySession {
                 csi6n: Csi6nDetector::new(),
                 osc_subscribers: Vec::new(),
                 subscribers: Vec::new(),
+                on_clients_changed: callbacks.on_clients_changed.clone(),
                 focused_client: None,
                 next_client_id: 1,
                 simulated_client_connected: callbacks.initial_client_connected,
@@ -300,7 +306,7 @@ impl PtySession {
         }
 
         let (tx, rx) = mpsc::channel();
-        let (client_id, initial_redraw) = {
+        let (client_id, initial_redraw, clients_cb, client_count) = {
             let (lock, cvar) = &*self.shared;
             let mut guard = lock
                 .lock()
@@ -326,8 +332,17 @@ impl PtySession {
             });
 
             let redraw = guard.emulator.redraw_bytes();
-            (client_id, redraw)
+            (
+                client_id,
+                redraw,
+                guard.on_clients_changed.clone(),
+                guard.subscribers.len(),
+            )
         };
+
+        if let Some(cb) = clients_cb {
+            cb(client_count);
+        }
 
         Ok(AttachHandle::new(
             client_id,

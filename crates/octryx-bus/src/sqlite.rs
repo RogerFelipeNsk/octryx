@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use octryx_core::api::{
     AgentExitedPayload, AgentHookFailurePayload, AgentSpawnedPayload, AgentStateChangedPayload,
-    SessionInfo,
+    AgentTurnFailedPayload, SessionInfo,
 };
 use octryx_core::{
     Event, EventId, SessionId, SessionState, Subject, SubjectFilter, TaskId, TaskState,
@@ -1534,6 +1534,52 @@ fn apply_session_event_in_tx(tx: &Transaction<'_>, event: &Event) -> Result<bool
             };
             let mut info: SessionInfo = serde_json::from_str(&json_str)?;
             info.warning = Some(payload.detail);
+            let info_json = serde_json::to_string(&info)?;
+            tx.execute(
+                "UPDATE sessions SET info = ?1 WHERE session_id = ?2",
+                params![info_json, session_id],
+            )?;
+            Ok(true)
+        }
+        "turn_failed" => {
+            let payload: AgentTurnFailedPayload = serde_json::from_value(event.payload.clone())
+                .map_err(|err| {
+                    BusError::InvalidEvent(format!(
+                        "payload inválido em agents.{session_id}.turn_failed: {err}"
+                    ))
+                })?;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT info FROM sessions WHERE session_id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(json_str) = existing else {
+                return Ok(false);
+            };
+            let mut info: SessionInfo = serde_json::from_str(&json_str)?;
+            info.warning = Some(payload.warning_text());
+            let info_json = serde_json::to_string(&info)?;
+            tx.execute(
+                "UPDATE sessions SET info = ?1 WHERE session_id = ?2",
+                params![info_json, session_id],
+            )?;
+            Ok(true)
+        }
+        "warning_cleared" => {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT info FROM sessions WHERE session_id = ?1",
+                    params![session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(json_str) = existing else {
+                return Ok(false);
+            };
+            let mut info: SessionInfo = serde_json::from_str(&json_str)?;
+            info.warning = None;
             let info_json = serde_json::to_string(&info)?;
             tx.execute(
                 "UPDATE sessions SET info = ?1 WHERE session_id = ?2",

@@ -173,12 +173,19 @@ fn claude_env_allow() -> Vec<String> {
     ]
 }
 
+fn default_close_approved_after_minutes() -> u32 {
+    15
+}
+
 /// Seção `[run]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunConfig {
     pub max_concurrent: u32,
     pub budget_minutes: u32,
+    /// Minutos para encerrar um worker ocioso após a task ser aprovada (`0` desliga).
+    #[serde(default = "default_close_approved_after_minutes")]
+    pub close_approved_after_minutes: u32,
 }
 
 impl Default for RunConfig {
@@ -186,6 +193,7 @@ impl Default for RunConfig {
         Self {
             max_concurrent: 2,
             budget_minutes: 180,
+            close_approved_after_minutes: default_close_approved_after_minutes(),
         }
     }
 }

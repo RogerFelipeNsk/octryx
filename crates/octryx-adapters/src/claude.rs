@@ -38,6 +38,7 @@ const HOOK_EVENTS: &[&str] = &[
     "PermissionRequest",
     "Notification",
     "Stop",
+    "StopFailure",
     "SessionEnd",
 ];
 
@@ -676,6 +677,20 @@ impl StateDetector for ClaudeDetector {
                 StateSource::Hook,
                 "hook Stop".to_string(),
             ),
+            "StopFailure" => {
+                let error = event
+                    .payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown");
+                self.emit(
+                    SessionState::Idle,
+                    StateSource::Hook,
+                    format!("hook StopFailure error={error}"),
+                )
+            }
             // `/resume` e `/clear` disparam `SessionEnd` da conversa antiga com o processo
             // vivo (seguido de `SessionStart`). Quem encerra a sessão é a saída do processo.
             "SessionEnd" => {
