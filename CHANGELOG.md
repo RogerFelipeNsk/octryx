@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-22
+
 ### Changed
 
 - Updated dependencies, including `rusqlite` 0.44, `toml` 1.2, `nix` 0.32 and `ulid` 3.
@@ -53,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.1.0
