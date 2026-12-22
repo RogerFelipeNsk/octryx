@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use octryx_core::SessionRole;
@@ -111,19 +111,15 @@ impl GitProbe for SystemGitProbe {
             });
         }
 
-        // 3. Há arquivos versionados: checa se há alteração não commitada ou não versionada dentro.
-        let status = run_git_with_timeout(
+        // 3. Há arquivos versionados: compara com o HEAD sem executar filtros do repositório.
+        // Arquivo que usa filtro conta como alterado (pede aprovação), nunca como limpo.
+        let changes = crate::git_safe::changes_vs_head(
             repo_root,
-            &["status", "--porcelain=v1", "-uall", "--", &rel_str],
-            GIT_QUERY_TIMEOUT,
+            Some(&rel_str),
+            true,
+            Some(Instant::now() + GIT_QUERY_TIMEOUT),
         )?;
-        if status.status_code != Some(0) {
-            return Err(format!(
-                "git status falhou (código {:?})",
-                status.status_code
-            ));
-        }
-        if status.stdout.trim().is_empty() {
+        if changes.is_empty() {
             Ok(GitFileState::TrackedClean)
         } else {
             Ok(GitFileState::TrackedDirty)
@@ -141,16 +137,8 @@ fn run_git_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<GitOutput, String> {
-    let mut child = Command::new("git")
-        .arg("-c")
-        .arg("core.fsmonitor=false")
-        .arg("-C")
-        .arg(repo_root)
+    let mut child = crate::git_safe::cmd(repo_root)
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -241,6 +229,9 @@ pub struct DestructiveResult {
     pub operation: Option<String>,
     /// Indica que o comando não pôde ser analisado estruturalmente.
     pub unparseable: bool,
+    /// O comando apaga ou descarta algo dentro do projeto da sessão (mesmo quando permitido).
+    /// Alvo só em temporário, fora do projeto ou ignorado pelo git não conta.
+    pub discards_in_project: bool,
 }
 
 impl DestructiveResult {
@@ -250,6 +241,7 @@ impl DestructiveResult {
             targets: Vec::new(),
             operation: None,
             unparseable: false,
+            discards_in_project: false,
         }
     }
 
@@ -319,6 +311,7 @@ pub fn evaluate_command(
         best: DestructiveResult::allow(),
         git_error: std::cell::RefCell::new(None),
         started: Instant::now(),
+        discards: std::cell::Cell::new(false),
     };
     let mut state = ShellState {
         cwd: initial_cwd,
@@ -327,6 +320,7 @@ pub fn evaluate_command(
         vars: HashMap::new(),
     };
     evaluator.eval_script(command, &mut state, 0);
+    evaluator.best.discards_in_project = evaluator.discards.get();
     evaluator.best
 }
 
@@ -353,6 +347,7 @@ pub fn evaluate_write_path(
         best: DestructiveResult::allow(),
         git_error: std::cell::RefCell::new(None),
         started: Instant::now(),
+        discards: std::cell::Cell::new(false),
     };
     let expanded = match (path.strip_prefix("~/"), &norm_home) {
         (Some(rest), Some(home)) => home.join(rest),
@@ -377,6 +372,8 @@ pub fn evaluate_write_path(
     {
         evaluator.record_ask("escrita", "alvo fora do projeto e dos temporários", shown);
     }
+    // Quem chama decide se a ferramenta apaga ou só grava.
+    evaluator.best.discards_in_project = evaluator.is_inside_project(&resolved);
     evaluator.best
 }
 
@@ -397,6 +394,7 @@ fn unparseable_result(
             targets: Vec::new(),
             operation: operation.map(ToString::to_string),
             unparseable: true,
+            discards_in_project: false,
         };
     }
     let op_label = operation.unwrap_or("comando não analisável");
@@ -407,6 +405,7 @@ fn unparseable_result(
         targets: Vec::new(),
         operation: Some(op_label.to_string()),
         unparseable: true,
+        discards_in_project: false,
     }
 }
 
@@ -436,6 +435,8 @@ struct Evaluator<'a> {
     /// Depois de uma falha, o git não é consultado de novo: cada nova espera atrasaria o hook.
     git_error: std::cell::RefCell<Option<String>>,
     started: Instant,
+    /// Algum alvo dentro do projeto seria apagado ou descartado (ver `discards_in_project`).
+    discards: std::cell::Cell<bool>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -465,6 +466,7 @@ impl<'a> Evaluator<'a> {
             targets: shown,
             operation: Some(op.to_string()),
             unparseable: false,
+            discards_in_project: false,
         });
     }
 
@@ -483,6 +485,7 @@ impl<'a> Evaluator<'a> {
             targets: shown,
             operation: Some(op.to_string()),
             unparseable: false,
+            discards_in_project: false,
         });
     }
 
@@ -879,6 +882,8 @@ impl<'a> Evaluator<'a> {
                             fstate.cwd = piped_cwd.to_path_buf();
                             self.check_target_words("rm -r (xargs)", paths, &fstate);
                         } else {
+                            // Alvo vindo da entrada padrão pode estar no projeto.
+                            self.discards.set(true);
                             self.record_ask(
                                 "rm -r (xargs)",
                                 "alvo desconhecido vindo da entrada padrão",
@@ -897,6 +902,7 @@ impl<'a> Evaluator<'a> {
                                 &fstate,
                             );
                         } else {
+                            self.discards.set(true);
                             self.record_ask(
                                 &format!("{inner_name} (xargs)"),
                                 "alvo desconhecido vindo da entrada padrão",
@@ -1299,6 +1305,8 @@ impl<'a> Evaluator<'a> {
                     matches!(self.resolve_target(w, state), ResolvedTarget::Path(p) if p == self.project_root)
                 });
             if (is_delete || is_exec_rm) && !from_root.is_empty() {
+                // Apaga arquivos dentro do projeto, para lead e worker.
+                self.discards.set(true);
                 if self.ctx.role != SessionRole::Worker {
                     let shown = self.resolve_display_list(&from_root, state);
                     self.record_ask(
@@ -1406,6 +1414,8 @@ impl<'a> Evaluator<'a> {
         let dest_resolved = self.resolve_target(&dest, state);
         let dest_path = match dest_resolved {
             ResolvedTarget::Unknown => {
+                // Destino desconhecido pode sobrescrever algo do projeto.
+                self.discards.set(true);
                 self.record_ask(
                     "mv",
                     "destino desconhecido",
@@ -1582,6 +1592,7 @@ impl<'a> Evaluator<'a> {
         match sub.as_str() {
             "reset" => {
                 if rest_texts.iter().any(|t| t == "--hard") {
+                    self.note_git_discard(&git_cwd, cwd_known);
                     self.record_ask(
                         "git reset --hard",
                         "descarta alterações locais no repositório",
@@ -1599,6 +1610,7 @@ impl<'a> Evaluator<'a> {
                         || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
                 });
                 if has_force && !has_dry {
+                    self.note_git_discard(&git_cwd, cwd_known);
                     self.record_ask(
                         "git clean -f",
                         "remove arquivos não versionados no repositório",
@@ -1616,6 +1628,7 @@ impl<'a> Evaluator<'a> {
                     } else {
                         targets
                     };
+                    self.note_git_discard(&git_cwd, cwd_known);
                     self.record_ask(
                         "git restore",
                         "descarta alterações no diretório de trabalho",
@@ -1628,6 +1641,7 @@ impl<'a> Evaluator<'a> {
                     && sep + 1 < rest.len()
                 {
                     let targets = self.resolve_display_list(&rest[sep + 1..], &git_state);
+                    self.note_git_discard(&git_cwd, cwd_known);
                     self.record_ask(
                         "git checkout --",
                         "descarta alterações nos caminhos informados",
@@ -1637,6 +1651,7 @@ impl<'a> Evaluator<'a> {
                     .iter()
                     .any(|t| matches!(t.as_str(), "." | "-f" | "--force"))
                 {
+                    self.note_git_discard(&git_cwd, cwd_known);
                     self.record_ask(
                         "git checkout",
                         "descarta alterações no diretório de trabalho",
@@ -1649,6 +1664,7 @@ impl<'a> Evaluator<'a> {
                     .iter()
                     .any(|t| matches!(t.as_str(), "--discard-changes" | "-f" | "--force"))
                 {
+                    self.note_git_discard(&git_cwd, cwd_known);
                     self.record_ask(
                         "git switch --discard-changes",
                         "descarta alterações no diretório de trabalho",
@@ -2055,6 +2071,8 @@ impl<'a> Evaluator<'a> {
         for w in targets {
             match self.resolve_target(w, state) {
                 ResolvedTarget::Unknown => {
+                    // Pode estar no projeto: na dúvida, vale o checkpoint.
+                    self.discards.set(true);
                     if ask_reason.is_none() {
                         ask_reason = Some("alvo desconhecido".to_string());
                     }
@@ -2123,20 +2141,17 @@ impl<'a> Evaluator<'a> {
         // Dentro do projeto/worktree:
         if self.ctx.role == SessionRole::Worker {
             // Worker: permitido dentro do próprio worktree (raiz e `.git` já barrados em `deny_reason_for_path`).
+            // O git só diz se o alvo é ignorado; falha conta como não ignorado.
+            if !matches!(self.git_state_of(path), Ok(GitFileState::Ignored)) {
+                self.discards.set(true);
+            }
             return TargetClass::Allow;
         }
 
         // Lead (ou Reviewer): consulta o git para diferenciar ignorado/clean de não versionado/dirty.
-        let mut failed = self.git_error.borrow().clone();
-        if failed.is_none() && self.started.elapsed() > GIT_TOTAL_BUDGET {
-            failed = Some("alvos demais para consultar a tempo".to_string());
-        }
-        let git_state = match failed {
-            Some(err) => Err(err),
-            None => self.git.file_state(&self.project_root, path),
-        };
-        if let Err(err) = &git_state {
-            *self.git_error.borrow_mut() = Some(err.clone());
+        let git_state = self.git_state_of(path);
+        if !matches!(git_state, Ok(GitFileState::Ignored)) {
+            self.discards.set(true);
         }
         match git_state {
             Ok(GitFileState::Ignored | GitFileState::TrackedClean) => TargetClass::Allow,
@@ -2150,6 +2165,29 @@ impl<'a> Evaluator<'a> {
                 TargetClass::Ask("não foi possível confirmar o estado no git".to_string())
             }
             Err(err) => TargetClass::Ask(format!("consulta ao git falhou: {err}")),
+        }
+    }
+
+    /// Consulta o git sobre `path`; depois de uma falha ou do orçamento, não consulta de novo.
+    fn git_state_of(&self, path: &Path) -> Result<GitFileState, String> {
+        let mut failed = self.git_error.borrow().clone();
+        if failed.is_none() && self.started.elapsed() > GIT_TOTAL_BUDGET {
+            failed = Some("alvos demais para consultar a tempo".to_string());
+        }
+        let git_state = match failed {
+            Some(err) => Err(err),
+            None => self.git.file_state(&self.project_root, path),
+        };
+        if let Err(err) = &git_state {
+            *self.git_error.borrow_mut() = Some(err.clone());
+        }
+        git_state
+    }
+
+    /// Marca o descarte de um `git` que atua em `git_cwd` quando o repositório é o do projeto.
+    fn note_git_discard(&self, git_cwd: &Path, cwd_known: bool) {
+        if !cwd_known || self.is_inside_project(&normalize_with_symlinks(git_cwd)) {
+            self.discards.set(true);
         }
     }
 
@@ -3544,6 +3582,7 @@ fn split_word_assignment(word: &Word) -> Option<(String, Word)> {
 mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::process::Command;
 
     use tempfile::TempDir;
 
@@ -3645,6 +3684,65 @@ mod tests {
                 sandboxed,
             };
             evaluate_command(cmd, &ctx, &self.git)
+        }
+    }
+
+    #[test]
+    fn marca_descarte_dentro_do_projeto_mesmo_quando_permitido() {
+        let env = Env::new();
+        let t = env.temp.display().to_string();
+        let o = env.other.display().to_string();
+        let lead = SessionRole::Lead;
+        let worker = SessionRole::Worker;
+        let casos: Vec<(String, SessionRole, bool)> = vec![
+            ("rm -rf src".into(), worker, true),
+            ("rm -rf src".into(), lead, true),
+            ("rm -rf tracked_clean.txt".into(), lead, true),
+            ("find src -name '*.rs' -delete".into(), worker, true),
+            ("mv novo.txt existing.txt".into(), worker, true),
+            ("git reset --hard".into(), worker, true),
+            ("git restore src".into(), worker, true),
+            ("git checkout -- src".into(), worker, true),
+            ("git clean -fd".into(), worker, true),
+            ("git switch -f main".into(), worker, true),
+            // Não conta: ignorado pelo git, temporário, fora do projeto, sem remoção.
+            ("rm -rf target".into(), lead, false),
+            ("rm -rf target".into(), worker, false),
+            (format!("rm -rf {t}/algo"), worker, false),
+            (format!("rm -rf {o}/algo"), lead, false),
+            (format!("git -C {o} reset --hard"), lead, false),
+            ("git restore --staged src".into(), worker, false),
+            ("rm arquivo.txt".into(), worker, false),
+            ("ls -la".into(), worker, false),
+            ("cargo build".into(), lead, false),
+        ];
+        for (cmd, role, esperado) in casos {
+            let r = env.eval(&cmd, role, true);
+            assert_eq!(r.discards_in_project, esperado, "{cmd} ({role:?}): {r:?}");
+        }
+    }
+
+    #[test]
+    fn marca_descarte_em_find_filtrado_mv_desconhecido_e_xargs_sem_find() {
+        let env = Env::new();
+        let lead = SessionRole::Lead;
+        let worker = SessionRole::Worker;
+        let casos: Vec<(&str, SessionRole, bool)> = vec![
+            ("find . -name '*.pyc' -delete", lead, true),
+            ("find . -name '*.pyc' -delete", worker, true),
+            ("find . -name '*.pyc' -exec rm {} +", lead, true),
+            ("find . -name '*.pyc' -exec rm {} +", worker, true),
+            ("mv novo.txt $(cat destino)", lead, true),
+            ("mv novo.txt $(cat destino)", worker, true),
+            ("echo src | xargs rm -r", lead, true),
+            ("echo src | xargs rm -r", worker, true),
+            // Sem remoção ou fora do projeto, não conta.
+            ("find . -name '*.pyc'", lead, false),
+            ("find . -name '*.pyc'", worker, false),
+        ];
+        for (cmd, role, esperado) in casos {
+            let r = env.eval(cmd, role, true);
+            assert_eq!(r.discards_in_project, esperado, "{cmd} ({role:?}): {r:?}");
         }
     }
 

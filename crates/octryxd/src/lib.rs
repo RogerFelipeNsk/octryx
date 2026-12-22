@@ -6,6 +6,7 @@ pub mod cycle;
 pub mod daemon;
 pub mod destructive;
 pub mod error;
+mod git_safe;
 pub mod guardrails;
 pub mod landlock;
 pub mod policy;

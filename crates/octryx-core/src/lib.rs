@@ -4,6 +4,7 @@ pub mod api;
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod git_snapshot;
 pub mod ids;
 pub mod schemas;
 pub mod session;

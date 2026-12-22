@@ -421,6 +421,10 @@ pub struct PolicyConfig {
     /// Análise estrutural de comandos destrutivos (aviso antecipado; o limite real é o sandbox do SO).
     #[serde(default = "default_destructive_guard")]
     pub destructive_guard: bool,
+    /// Checkpoint do worktree (`refs/octryx/undo/...`) antes de comando permitido que apaga ou
+    /// descarta algo no projeto. Depende da análise de `destructive_guard`.
+    #[serde(default = "default_undo_checkpoints")]
+    pub undo_checkpoints: bool,
     /// Sandbox do Codex quando ele é o **lead** (o Codex não tem hook de pré-execução, então o
     /// sandbox nativo é a única proteção). O worker Codex sempre usa `workspace-write`.
     #[serde(default)]
@@ -525,6 +529,10 @@ fn default_destructive_guard() -> bool {
     true
 }
 
+fn default_undo_checkpoints() -> bool {
+    true
+}
+
 impl Default for PolicyConfig {
     fn default() -> Self {
         let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
@@ -547,6 +555,7 @@ impl Default for PolicyConfig {
             max_auto_responses: 5,
             approval_timeout_seconds: default_approval_timeout_seconds(),
             destructive_guard: default_destructive_guard(),
+            undo_checkpoints: default_undo_checkpoints(),
             codex_lead_sandbox: CodexSandboxMode::default(),
             lead_sandbox: LeadSandboxMode::default(),
             lead_writable: Vec::new(),
@@ -573,6 +582,9 @@ mod tests {
             CodexSandboxMode::WorkspaceWrite
         );
         assert!(cfg.policy.destructive_guard);
+        assert!(cfg.policy.undo_checkpoints);
+        let cfg = OctryxConfig::from_toml_str("[policy]\nundo_checkpoints = false\n").unwrap();
+        assert!(!cfg.policy.undo_checkpoints);
         let cfg = OctryxConfig::from_toml_str("").unwrap();
         assert_eq!(
             cfg.policy.codex_lead_sandbox,

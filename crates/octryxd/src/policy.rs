@@ -20,6 +20,7 @@ pub struct CommandPolicy {
     deny: Vec<(String, Regex)>,
     ask: Vec<(String, Regex)>,
     destructive_guard: bool,
+    undo_checkpoints: bool,
 }
 
 impl CommandPolicy {
@@ -39,7 +40,14 @@ impl CommandPolicy {
             deny: compile_list(&cfg.deny_patterns)?,
             ask: compile_list(&cfg.ask_patterns)?,
             destructive_guard: cfg.destructive_guard,
+            undo_checkpoints: cfg.undo_checkpoints,
         })
+    }
+
+    /// `[policy] undo_checkpoints`: se há checkpoint antes de comando que apaga.
+    #[must_use]
+    pub fn undo_checkpoints(&self) -> bool {
+        self.undo_checkpoints
     }
 
     /// Avalia um texto (comando de shell ou caminho alvo de escrita/edição) segundo H3.
@@ -79,12 +87,14 @@ impl CommandPolicy {
         payload: &Value,
         session_token: Option<&str>,
     ) -> AgentCommandDecisionPayload {
-        let (event, _targets) = self.evaluate_pre_tool_use_internal(payload, session_token, None);
+        let (event, _targets, _discards) =
+            self.evaluate_pre_tool_use_internal(payload, session_token, None);
         event
     }
 
     /// Avalia um payload `PreToolUse` combinando regex da política com a análise estrutural
     /// de comandos destrutivos (quando `[policy] destructive_guard = true`). Vence o mais restritivo.
+    /// O terceiro item diz se o comando apaga ou descarta algo dentro do projeto.
     #[must_use]
     pub fn evaluate_pre_tool_use_with_destructive(
         &self,
@@ -92,7 +102,7 @@ impl CommandPolicy {
         session_token: Option<&str>,
         ctx: &DestructiveContext<'_>,
         git: &dyn GitProbe,
-    ) -> (AgentCommandDecisionPayload, Vec<String>) {
+    ) -> (AgentCommandDecisionPayload, Vec<String>, bool) {
         self.evaluate_pre_tool_use_internal(payload, session_token, Some((ctx, git)))
     }
 
@@ -101,13 +111,14 @@ impl CommandPolicy {
         payload: &Value,
         session_token: Option<&str>,
         destructive_env: Option<(&DestructiveContext<'_>, &dyn GitProbe)>,
-    ) -> (AgentCommandDecisionPayload, Vec<String>) {
+    ) -> (AgentCommandDecisionPayload, Vec<String>, bool) {
         let (tool, input) = extract_tool_and_input(payload);
         if let Some(call) = parse_mcp_call(&tool, input) {
             return self.evaluate_mcp_call(tool, &call, input, session_token, destructive_env);
         }
         let (evaluable, raw_summary) = extract_evaluable_and_summary(&tool, input);
         let mut targets = Vec::new();
+        let mut discards = false;
         let regex_decision = match &evaluable {
             Some(text) => self.evaluate_text(text),
             None => HookDecision {
@@ -123,6 +134,7 @@ impl CommandPolicy {
         {
             let d = destructive::evaluate_command(cmd, ctx, git);
             let d_hook = d.to_hook_decision();
+            discards = d.discards_in_project;
             let chosen = most_restrictive(regex_decision, d_hook);
             if chosen
                 .rule
@@ -164,6 +176,7 @@ impl CommandPolicy {
                 decision,
             },
             targets,
+            discards,
         )
     }
 }
@@ -178,7 +191,7 @@ impl CommandPolicy {
         input: Option<&Value>,
         session_token: Option<&str>,
         destructive_env: Option<(&DestructiveContext<'_>, &dyn GitProbe)>,
-    ) -> (AgentCommandDecisionPayload, Vec<String>) {
+    ) -> (AgentCommandDecisionPayload, Vec<String>, bool) {
         let found = scan_mcp_input(input);
         let summary = mcp_summary(call, &found);
         let summary = truncate_chars(
@@ -199,10 +212,12 @@ impl CommandPolicy {
                     decision,
                 },
                 Vec::new(),
+                false,
             );
         }
         let mut decision = allow("ferramenta MCP sem comando nem caminho");
         let mut targets = Vec::new();
+        let mut discards = false;
         if found.exceeded {
             decision = HookDecision {
                 action: HookAction::Ask,
@@ -236,6 +251,7 @@ impl CommandPolicy {
             decision = most_restrictive(decision, self.evaluate_text(command));
             if let (Some((_, git)), Some(ctx)) = (guard_env, local_ctx.as_ref()) {
                 let d = destructive::evaluate_command(command, ctx, git);
+                discards |= d.discards_in_project;
                 if !d.targets.is_empty() {
                     targets.extend(d.targets.iter().cloned());
                 }
@@ -243,10 +259,12 @@ impl CommandPolicy {
             }
         }
         let writes = is_mcp_write_tool(&call.tool);
+        let removes = is_mcp_remove_tool(&call.tool);
         for path in &found.paths {
             decision = most_restrictive(decision, self.evaluate_text(path));
             if writes && let (Some((_, git)), Some(ctx)) = (guard_env, local_ctx.as_ref()) {
                 let d = destructive::evaluate_write_path(path, ctx, git);
+                discards |= removes && d.discards_in_project;
                 if !d.targets.is_empty() {
                     targets.extend(d.targets.iter().cloned());
                 }
@@ -260,6 +278,7 @@ impl CommandPolicy {
                 decision,
             },
             targets,
+            discards,
         )
     }
 }
@@ -518,6 +537,26 @@ fn is_mcp_write_tool(name: &str) -> bool {
         "mv",
         "cp",
     ];
+    tool_name_has_word(name, WRITE_WORDS)
+}
+
+/// Nome da ferramenta indica que o alvo some ou perde o conteúdo: pede ponto de retorno.
+fn is_mcp_remove_tool(name: &str) -> bool {
+    const REMOVE_WORDS: &[&str] = &[
+        "delete",
+        "remove",
+        "move",
+        "rename",
+        "overwrite",
+        "truncate",
+        "rm",
+        "mv",
+    ];
+    tool_name_has_word(name, REMOVE_WORDS)
+}
+
+/// Procura uma das palavras no nome (`snake_case`, `kebab-case` ou `camelCase`).
+fn tool_name_has_word(name: &str, words: &[&str]) -> bool {
     let mut spaced = String::with_capacity(name.len() + 4);
     for (i, c) in name.chars().enumerate() {
         if c.is_ascii_uppercase() && i > 0 {
@@ -529,9 +568,7 @@ fn is_mcp_write_tool(name: &str) -> bool {
             ' '
         });
     }
-    spaced
-        .split_whitespace()
-        .any(|word| WRITE_WORDS.contains(&word))
+    spaced.split_whitespace().any(|word| words.contains(&word))
 }
 
 /// Servidor, ferramenta e alvos avaliados, para o resumo e o pedido de aprovação.
@@ -1255,7 +1292,7 @@ mod tests {
             "tool_name": "Bash",
             "tool_input": { "command": "rm -rf ../other" }
         });
-        let (ev, targets) =
+        let (ev, targets, _) =
             policy_on.evaluate_pre_tool_use_with_destructive(&payload, None, &ctx, &CleanGit);
         assert_eq!(ev.decision.action, HookAction::Ask);
         assert!(!targets.is_empty());
@@ -1265,7 +1302,7 @@ mod tests {
             "tool_name": "Bash",
             "tool_input": { "command": "git reset --hard" }
         });
-        let (ev_git, _) =
+        let (ev_git, _, _) =
             policy_on.evaluate_pre_tool_use_with_destructive(&payload_git, None, &ctx, &CleanGit);
         assert_eq!(ev_git.decision.action, HookAction::Deny);
 
@@ -1275,7 +1312,7 @@ mod tests {
             ..PolicyConfig::default()
         };
         let policy_off = CommandPolicy::compile(&cfg_off).unwrap();
-        let (ev_off, targets_off) =
+        let (ev_off, targets_off, _) =
             policy_off.evaluate_pre_tool_use_with_destructive(&payload, None, &ctx, &CleanGit);
         assert_eq!(ev_off.decision.action, HookAction::Allow);
         assert!(targets_off.is_empty());
@@ -1549,6 +1586,29 @@ mod mcp_tests {
             c.acao(&claude("mcp__fs__stat", json!(null))),
             HookAction::Allow
         );
+    }
+
+    #[test]
+    fn ferramenta_mcp_que_apaga_no_projeto_pede_ponto_de_retorno() {
+        let c = Cenario::novo();
+        let policy = CommandPolicy::compile(&PolicyConfig::default()).unwrap();
+        let descarta = |payload: Value| {
+            policy
+                .evaluate_pre_tool_use_with_destructive(&payload, None, &c.ctx(), &SemGit)
+                .2
+        };
+        let dentro = json!({"path": c.proj.join("a.txt").display().to_string()});
+        let fora = json!({"path": c.outro.join("a.txt").display().to_string()});
+        for tool in ["mcp__fs__delete_file", "mcp__fs__moveFile", "@fs/remove"] {
+            assert!(descarta(claude(tool, dentro.clone())), "{tool}");
+            assert!(!descarta(claude(tool, fora.clone())), "{tool}");
+        }
+        assert!(!descarta(claude("mcp__fs__write_file", dentro.clone())));
+        assert!(!descarta(claude("mcp__fs__read_file", dentro)));
+        assert!(descarta(claude(
+            "mcp__x__run",
+            json!({"command": "rm -rf src"})
+        )));
     }
 
     #[test]

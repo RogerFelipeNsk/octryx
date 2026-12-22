@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::future::join_all;
@@ -349,32 +349,97 @@ pub(crate) async fn reconstruct_runs_from_log(
     Ok((runs, redirects))
 }
 
+/// Git do daemon: ambiente limpo, sem fsmonitor nem hooks do repositório (ver `git_safe`).
 pub(crate) fn git_cmd_clean(cwd: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(cwd)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove(octryx_core::api::ENV_ALLOWED_REF);
-    cmd
+    crate::git_safe::cmd(cwd)
+}
+
+/// Roda o git. Com prazo, o processo (e seu grupo) é morto ao estourar; sem prazo, espera.
+pub(crate) fn run_git(
+    cmd: &mut Command,
+    deadline: Option<Instant>,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let Some(deadline) = deadline else {
+        return cmd.output();
+    };
+    let expirou = || std::io::Error::new(std::io::ErrorKind::TimedOut, "prazo do git esgotado");
+    if Instant::now() >= deadline {
+        return Err(expirou());
+    }
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Leitura em paralelo: com o pipe cheio o git não terminaria antes do prazo.
+    fn ler<R: Read + Send + 'static>(mut r: R) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    }
+    let out = child.stdout.take().map(ler);
+    let err = child.stderr.take().map(ler);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: out.and_then(|h| h.join().ok()).unwrap_or_default(),
+                    stderr: err.and_then(|h| h.join().ok()).unwrap_or_default(),
+                });
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                kill_process_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(expirou());
+            }
+            Err(e) => {
+                kill_process_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    }
 }
 
 /// Verifica se `workdir` está dentro de uma working tree Git válida.
 pub(crate) fn is_git_repo(workdir: &Path) -> bool {
-    let Ok(out) = git_cmd_clean(workdir)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-    else {
-        return false;
-    };
-    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+    is_git_repo_until(workdir, None).unwrap_or(false)
 }
 
-fn git_toplevel(workdir: &Path) -> Result<PathBuf, SessionError> {
-    let out = git_cmd_clean(workdir)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
+/// Como [`is_git_repo`], mas o prazo estourado é erro (não "fora de git").
+fn is_git_repo_until(workdir: &Path, deadline: Option<Instant>) -> Result<bool, SessionError> {
+    match run_git(
+        git_cmd_clean(workdir).args(["rev-parse", "--is-inside-work-tree"]),
+        deadline,
+    ) {
+        Ok(out) => {
+            Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Err(SessionError::SpawnFailed(
+            "prazo do git esgotado".to_string(),
+        )),
+        Err(_) => Ok(false),
+    }
+}
+
+fn git_toplevel(workdir: &Path, deadline: Option<Instant>) -> Result<PathBuf, SessionError> {
+    let out = run_git(
+        git_cmd_clean(workdir).args(["rev-parse", "--show-toplevel"]),
+        deadline,
+    )
+    .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
     if !out.status.success() {
         return Err(SessionError::SpawnFailed(format!(
             "git rev-parse --show-toplevel falhou em '{}': {}",
@@ -385,68 +450,48 @@ fn git_toplevel(workdir: &Path) -> Result<PathBuf, SessionError> {
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
-/// Calcula o hash de tree do working tree atual usando um `GIT_INDEX_FILE` temporário (K2/K4),
-/// sem alterar o índice real, a branch, o working tree nem disparar hooks.
+/// Calcula o hash de tree do working tree atual com um git dir e um índice temporários (K2/K4),
+/// sem ler a configuração do repositório (filtros, fsmonitor), alterar o índice real, a branch,
+/// o working tree nem disparar hooks.
 pub(crate) fn compute_worktree_tree(workdir: &Path) -> Result<Option<String>, SessionError> {
-    if !is_git_repo(workdir) {
-        return Ok(None);
-    }
-    let root = git_toplevel(workdir)?;
-    let tmp_dir =
-        std::env::temp_dir().join(format!("octryx-idx-{}", uuid::Uuid::new_v4().simple()));
-    fs::create_dir_all(&tmp_dir).map_err(|err| {
-        SessionError::SpawnFailed(format!("falha ao criar diretório temporário: {err}"))
-    })?;
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _tmp_guard = TempDirGuard(tmp_dir.clone());
-    let idx_path = tmp_dir.join("index");
-
-    let add_out = git_cmd_clean(&root)
-        .env("GIT_INDEX_FILE", &idx_path)
-        .args(["add", "-A"])
-        .output()
-        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git add -A: {err}")))?;
-    if !add_out.status.success() {
-        return Err(SessionError::SpawnFailed(format!(
-            "git add -A em índice temporário falhou em '{}': {}",
-            root.display(),
-            String::from_utf8_lossy(&add_out.stderr).trim()
-        )));
-    }
-
-    let write_out = git_cmd_clean(&root)
-        .env("GIT_INDEX_FILE", &idx_path)
-        .args(["write-tree"])
-        .output()
-        .map_err(|err| {
-            SessionError::SpawnFailed(format!("falha ao executar git write-tree: {err}"))
-        })?;
-    if !write_out.status.success() {
-        return Err(SessionError::SpawnFailed(format!(
-            "git write-tree falhou em '{}': {}",
-            root.display(),
-            String::from_utf8_lossy(&write_out.stderr).trim()
-        )));
-    }
-    Ok(Some(
-        String::from_utf8_lossy(&write_out.stdout)
-            .trim()
-            .to_string(),
-    ))
+    compute_worktree_tree_until(workdir, None)
 }
 
-fn next_checkpoint_number(repo_root: &Path, prefix: &str) -> Result<u32, SessionError> {
-    let out = git_cmd_clean(repo_root)
-        .args(["for-each-ref", "--format=%(refname)", prefix])
-        .output()
+fn compute_worktree_tree_until(
+    workdir: &Path,
+    deadline: Option<Instant>,
+) -> Result<Option<String>, SessionError> {
+    if !is_git_repo_until(workdir, deadline)? {
+        return Ok(None);
+    }
+    let root = git_toplevel(workdir, deadline)?;
+    crate::git_safe::snapshot_tree(&root, deadline)
+        .map(Some)
         .map_err(|err| {
-            SessionError::SpawnFailed(format!("falha ao listar refs de checkpoint: {err}"))
-        })?;
+            if err.contains("prazo do git esgotado") {
+                SessionError::SpawnFailed("prazo do git esgotado".to_string())
+            } else {
+                SessionError::SpawnFailed(format!(
+                    "snapshot do worktree falhou em '{}': {err}",
+                    root.display()
+                ))
+            }
+        })
+}
+
+/// Refs sob `prefix` (`.../<n>`), em ordem crescente de `n`.
+fn list_checkpoint_refs(
+    repo_root: &Path,
+    prefix: &str,
+    deadline: Option<Instant>,
+) -> Result<Vec<(u32, String)>, SessionError> {
+    let out = run_git(
+        git_cmd_clean(repo_root).args(["for-each-ref", "--format=%(refname)", prefix]),
+        deadline,
+    )
+    .map_err(|err| {
+        SessionError::SpawnFailed(format!("falha ao listar refs de checkpoint: {err}"))
+    })?;
     if !out.status.success() {
         return Err(SessionError::SpawnFailed(format!(
             "git for-each-ref falhou em '{}': {}",
@@ -454,37 +499,72 @@ fn next_checkpoint_number(repo_root: &Path, prefix: &str) -> Result<u32, Session
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let max_n = String::from_utf8_lossy(&out.stdout)
+    let mut refs: Vec<(u32, String)> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|line| line.trim().rsplit('/').next()?.parse::<u32>().ok())
-        .max()
-        .unwrap_or(0);
-    Ok(max_n + 1)
+        .filter_map(|line| {
+            let line = line.trim();
+            Some((
+                line.rsplit('/').next()?.parse::<u32>().ok()?,
+                line.to_string(),
+            ))
+        })
+        .collect();
+    refs.sort();
+    Ok(refs)
 }
 
-/// Cria um snapshot determinístico do worktree em `refs/octryx/checkpoints/<run>/<scope>/<n>` (K2).
-///
-/// Usa `GIT_INDEX_FILE` temporário, `git add -A`, `git write-tree`, `git commit-tree` e
-/// `git update-ref`, sem alterar o working tree, o índice real ou a branch, e sem disparar hooks.
-pub(crate) fn create_worktree_checkpoint(
+/// Parâmetros de um snapshot do worktree em refs numeradas sob `prefix`.
+struct SnapshotSpec<'a> {
+    /// Prefixo das refs, terminado em `/`.
+    prefix: &'a str,
+    /// Mensagem do commit, a partir do número da ref.
+    message: &'a dyn Fn(u32) -> std::ffi::OsString,
+    /// Não cria ref se a árvore for igual à da última.
+    skip_if_unchanged: bool,
+    /// Máximo de refs mantidas sob o prefixo (as mais antigas são apagadas).
+    keep: Option<usize>,
+    /// Prazo total; ao estourar, o git em curso é morto.
+    deadline: Option<Instant>,
+}
+
+/// Parte comum dos snapshots: árvore temporária, `commit-tree` e `update-ref`, sem tocar no
+/// working tree, no índice real nem na branch. Devolve `None` fora de git ou sem mudança.
+fn snapshot_worktree(
     workdir: &Path,
-    run_id: &RunId,
-    scope_id: &str,
+    spec: &SnapshotSpec<'_>,
 ) -> Result<Option<String>, SessionError> {
-    let Some(tree_sha) = compute_worktree_tree(workdir)? else {
+    let deadline = spec.deadline;
+    let Some(tree_sha) = compute_worktree_tree_until(workdir, deadline)? else {
         return Ok(None);
     };
-    let root = git_toplevel(workdir)?;
-    let prefix = format!("refs/octryx/checkpoints/{run_id}/{scope_id}/");
-    let seq_num = next_checkpoint_number(&root, &prefix)?;
-    let ref_name = format!("{prefix}{seq_num}");
-
-    let head_out = git_cmd_clean(&root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
+    let root = git_toplevel(workdir, deadline)?;
+    let refs = list_checkpoint_refs(&root, spec.prefix, deadline)?;
+    if spec.skip_if_unchanged
+        && let Some((_, last)) = refs.last()
+    {
+        let last_tree = run_git(
+            git_cmd_clean(&root).args(["rev-parse", "--verify", "-q", &format!("{last}^{{tree}}")]),
+            deadline,
+        )
         .map_err(|err| {
-            SessionError::SpawnFailed(format!("falha ao verificar HEAD em snapshot: {err}"))
+            SessionError::SpawnFailed(format!("falha ao ler a árvore do último checkpoint: {err}"))
         })?;
+        if last_tree.status.success()
+            && String::from_utf8_lossy(&last_tree.stdout).trim() == tree_sha
+        {
+            return Ok(None);
+        }
+    }
+    let seq_num = refs.last().map_or(0, |(n, _)| *n) + 1;
+    let ref_name = format!("{}{seq_num}", spec.prefix);
+
+    let head_out = run_git(
+        git_cmd_clean(&root).args(["rev-parse", "--verify", "HEAD"]),
+        deadline,
+    )
+    .map_err(|err| {
+        SessionError::SpawnFailed(format!("falha ao verificar HEAD em snapshot: {err}"))
+    })?;
     let parent_sha = if head_out.status.success() {
         let s = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
         (!s.is_empty()).then_some(s)
@@ -499,13 +579,13 @@ pub(crate) fn create_worktree_checkpoint(
     }
     commit_cmd
         .arg("-m")
-        .arg(format!("octryx checkpoint {run_id} {scope_id} #{seq_num}"))
+        .arg((spec.message)(seq_num))
         .env("GIT_AUTHOR_NAME", "Octryx")
         .env("GIT_AUTHOR_EMAIL", "octryx@example.com")
         .env("GIT_COMMITTER_NAME", "Octryx")
         .env("GIT_COMMITTER_EMAIL", "octryx@example.com");
 
-    let commit_out = commit_cmd.output().map_err(|err| {
+    let commit_out = run_git(&mut commit_cmd, deadline).map_err(|err| {
         SessionError::SpawnFailed(format!("falha ao executar git commit-tree: {err}"))
     })?;
     if !commit_out.status.success() {
@@ -519,12 +599,11 @@ pub(crate) fn create_worktree_checkpoint(
         .trim()
         .to_string();
 
-    let update_out = git_cmd_clean(&root)
-        .args(["update-ref", &ref_name, &commit_sha])
-        .output()
-        .map_err(|err| {
-            SessionError::SpawnFailed(format!("falha ao executar git update-ref: {err}"))
-        })?;
+    let update_out = run_git(
+        git_cmd_clean(&root).args(["update-ref", &ref_name, &commit_sha]),
+        deadline,
+    )
+    .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git update-ref: {err}")))?;
     if !update_out.status.success() {
         return Err(SessionError::SpawnFailed(format!(
             "git update-ref '{}' falhou: {}",
@@ -533,7 +612,92 @@ pub(crate) fn create_worktree_checkpoint(
         )));
     }
 
+    if let Some(keep) = spec.keep {
+        // Com a nova ref, sobram `keep`: apaga as mais antigas.
+        let excess = (refs.len() + 1).saturating_sub(keep);
+        for (_, old) in refs.iter().take(excess) {
+            let _ = run_git(
+                git_cmd_clean(&root).args(["update-ref", "-d", old]),
+                deadline,
+            );
+        }
+    }
     Ok(Some(ref_name))
+}
+
+/// Cria um snapshot determinístico do worktree em `refs/octryx/checkpoints/<run>/<scope>/<n>` (K2).
+///
+/// Usa `GIT_INDEX_FILE` temporário, `git add -A`, `git write-tree`, `git commit-tree` e
+/// `git update-ref`, sem alterar o working tree, o índice real ou a branch, e sem disparar hooks.
+pub(crate) fn create_worktree_checkpoint(
+    workdir: &Path,
+    run_id: &RunId,
+    scope_id: &str,
+) -> Result<Option<String>, SessionError> {
+    let prefix = format!("refs/octryx/checkpoints/{run_id}/{scope_id}/");
+    let message =
+        |n: u32| std::ffi::OsString::from(format!("octryx checkpoint {run_id} {scope_id} #{n}"));
+    snapshot_worktree(
+        workdir,
+        &SnapshotSpec {
+            prefix: &prefix,
+            message: &message,
+            skip_if_unchanged: false,
+            keep: None,
+            deadline: None,
+        },
+    )
+}
+
+/// Máximo de pontos de retorno por sessão em `refs/octryx/undo/<sessão>/`.
+pub(crate) const UNDO_CHECKPOINTS_MAX: usize = 20;
+/// Máximo de caracteres do comando guardado na mensagem do ponto de retorno.
+const UNDO_COMMAND_MAX_CHARS: usize = 200;
+
+/// Cria o ponto de retorno `refs/octryx/undo/<sessão>/<n>` antes de um comando que apaga.
+///
+/// `command` já vem mascarado. Devolve `None` fora de git ou quando a árvore é igual à do último
+/// ponto. O git é morto se passar de `deadline`.
+pub(crate) fn create_undo_checkpoint(
+    workdir: &Path,
+    session_id: &str,
+    command: &str,
+    deadline: Instant,
+) -> Result<Option<String>, SessionError> {
+    let prefix = format!("refs/octryx/undo/{session_id}/");
+    // Sem quebra de linha: o comando não pode forjar a linha `Octryx-Worktree:` do corpo.
+    let command: String = command
+        .chars()
+        .take(UNDO_COMMAND_MAX_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    // O ponto guarda o worktree de origem: as refs são compartilhadas por todos os worktrees.
+    let origin = git_toplevel(workdir, Some(deadline))
+        .ok()
+        .and_then(|root| fs::canonicalize(root).ok());
+    let message = |n: u32| {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut msg = format!("octryx undo {session_id} #{n}: {command}").into_bytes();
+        if let Some(path) = origin
+            .as_ref()
+            .filter(|p| !p.as_os_str().as_bytes().contains(&b'\n'))
+        {
+            msg.extend(b"\n\n");
+            msg.extend(octryx_core::git_snapshot::UNDO_WORKTREE_KEY.as_bytes());
+            msg.extend(path.as_os_str().as_bytes());
+        }
+        std::ffi::OsString::from_vec(msg)
+    };
+    snapshot_worktree(
+        workdir,
+        &SnapshotSpec {
+            prefix: &prefix,
+            message: &message,
+            skip_if_unchanged: true,
+            keep: Some(UNDO_CHECKPOINTS_MAX),
+            deadline: Some(deadline),
+        },
+    )
 }
 
 /// Chave protegida alterada, com o valor anterior e o novo.
@@ -3162,7 +3326,14 @@ fn detect_worktree_divergence(
     let mut reasons = Vec::new();
     if cur_tree != ckpt_tree {
         let diff_out = git_cmd_clean(workdir)
-            .args(["diff", "--name-status", &ckpt_tree, &cur_tree])
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-status",
+                &ckpt_tree,
+                &cur_tree,
+            ])
             .output()
             .ok();
         let files_summary = diff_out
@@ -3389,7 +3560,13 @@ fn build_worker_briefing(
             let _ = writeln!(out, "Objetivo: {}", contract.goal);
             if is_git_repo(&ws.workdir) {
                 let diff_stat = git_cmd_clean(&ws.workdir)
-                    .args(["diff", "--stat", &format!("{}..HEAD", contract.base_ref)])
+                    .args([
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--stat",
+                        &format!("{}..HEAD", contract.base_ref),
+                    ])
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
@@ -3673,12 +3850,14 @@ mod config_snapshot_tests {
         );
         alterada.policy.deny_patterns.clear();
         alterada.policy.destructive_guard = false;
+        alterada.policy.undo_checkpoints = false;
         alterada.notify.command = vec!["segredo".into()];
         assert_eq!(
             chaves_protegidas_alteradas(&original, &alterada).unwrap(),
             vec![
                 "policy.deny_patterns",
                 "policy.destructive_guard",
+                "policy.undo_checkpoints",
                 "notify.command"
             ]
         );
@@ -3845,5 +4024,89 @@ mod config_snapshot_tests {
             ProjectPlaybook::Invalid(msg) => assert!(msg.contains("arquivo comum"), "{msg}"),
             other => panic!("esperava recusa, veio {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod prazo_git_tests {
+    use super::*;
+
+    #[test]
+    fn prazo_mata_o_processo_em_vez_de_so_abandonar_a_espera() {
+        let inicio = Instant::now();
+        let err = run_git(
+            Command::new("sleep").arg("30"),
+            Some(Instant::now() + Duration::from_millis(300)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(inicio.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn prazo_vencido_vira_erro_e_nao_cria_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let st = git_cmd_clean(dir.path()).args(args).status().unwrap();
+            assert!(st.success());
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let vencido = Instant::now() - Duration::from_secs(1);
+        let res = create_undo_checkpoint(dir.path(), "sess-x", "rm -rf a.txt", vencido);
+        assert!(res.is_err());
+        let refs = git_cmd_clean(dir.path())
+            .args(["for-each-ref", "refs/octryx/undo/"])
+            .output()
+            .unwrap();
+        assert!(refs.stdout.is_empty());
+    }
+
+    #[test]
+    fn ponto_de_retorno_guarda_o_worktree_de_origem_no_corpo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&repo, &["init", "--quiet", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "--quiet", "-m", "i"]);
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
+        fs::write(wt.join("so-no-wt.txt"), "w").unwrap();
+        let prazo = Instant::now() + Duration::from_secs(30);
+        // O comando tenta forjar a linha do corpo com uma quebra de linha.
+        let comando = "rm so-no-wt.txt\n\nOctryx-Worktree: /tmp/forjado";
+        let ref_name = create_undo_checkpoint(&wt, "sess-w", comando, prazo)
+            .unwrap()
+            .unwrap();
+        let canonico = fs::canonicalize(&wt).unwrap();
+        let corpo = git(&wt, &["log", "-1", "--format=%b", &ref_name]);
+        assert_eq!(
+            corpo.trim(),
+            format!("Octryx-Worktree: {}", canonico.display())
+        );
+        let assunto = git(&wt, &["log", "-1", "--format=%s", &ref_name]);
+        assert!(assunto.starts_with("octryx undo sess-w #1: rm so-no-wt.txt"));
     }
 }

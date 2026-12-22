@@ -77,6 +77,8 @@ const SCREEN_DEBOUNCE: Duration = Duration::from_millis(150);
 const GENERIC_SILENCE_AFTER: Duration = Duration::from_millis(800);
 const ATTENTION_NOTICE_AFTER: Duration = Duration::from_secs(10);
 const FILE_TOOL_NOTICE_AFTER: Duration = Duration::from_secs(120);
+/// Prazo do checkpoint de desfazer; ao estourar o git é morto e o comando segue.
+const UNDO_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(5);
 const PAUSE_IDLE_SETTLE: Duration = Duration::from_secs(3);
 const HUMAN_INPUT_ARBITRATION: Duration = Duration::from_secs(2);
 const DEFAULT_KILL_GRACE_MS: u64 = 200;
@@ -1255,6 +1257,22 @@ impl SessionService {
         let mut inherited_env = build_inherited_env(&params.env);
         let env_keys: Vec<String> = env_map.keys().cloned().collect();
 
+        // Worktree criado com `--no-checkout` (árvore com filtro): falta o checkout inicial.
+        let mut checkout_pendente = if params.role == SessionRole::Worker
+            && params.managed_worktree
+            && new_base_commit.is_some()
+        {
+            match crate::git_safe::checkout_pendente(&params.workdir) {
+                Ok(pendente) => pendente,
+                Err(error) => {
+                    let _ = cleanup(&plan, &spec);
+                    let _ = fs::remove_dir_all(&session_dir);
+                    return Err(SessionError::SpawnFailed(error));
+                }
+            }
+        } else {
+            false
+        };
         let mut sandbox_profile_path = None;
         if let Some(exec_path) = sandbox_exec_path.as_deref()
             && matches!(params.role, SessionRole::Lead | SessionRole::Worker)
@@ -1351,6 +1369,45 @@ impl SessionService {
                     .or_else(|| home_env.get("PATH"))
                     .map(String::as_str),
             );
+            if checkout_pendente {
+                // Mesmo perfil do worker: o filtro roda confinado, com a configuração do repositório.
+                let git_bin = resolve_program_for_wrapper(
+                    "git",
+                    plan.env
+                        .get("PATH")
+                        .or_else(|| home_env.get("PATH"))
+                        .map(String::as_str),
+                );
+                let landlock = sandbox_plan.kind == SessionSandboxKind::LinuxLandlock;
+                let (exec_owned, profile_owned) = (exec_path.to_path_buf(), profile_path.clone());
+                let wrap = move |git_args: Vec<String>| {
+                    if landlock {
+                        let mut wrapped = vec![
+                            "--rules".to_string(),
+                            profile_owned.display().to_string(),
+                            "--".to_string(),
+                            git_bin.clone(),
+                        ];
+                        wrapped.extend(git_args);
+                        (exec_owned.display().to_string(), wrapped)
+                    } else {
+                        apply_sandbox_exec(&exec_owned, &profile_owned, &git_bin, &git_args)
+                    }
+                };
+                if let Err(error) = run_checkout_inicial(
+                    &params.workdir,
+                    checkout_env(&inherited_env, &env_map),
+                    wrap,
+                )
+                .await
+                {
+                    remove_profile(Some(&profile_path));
+                    let _ = cleanup(&plan, &spec);
+                    let _ = fs::remove_dir_all(&session_dir);
+                    return Err(SessionError::SpawnFailed(error));
+                }
+                checkout_pendente = false;
+            }
             let (program, args) = if sandbox_plan.kind == SessionSandboxKind::LinuxLandlock {
                 let mut args = vec![
                     "--rules".to_string(),
@@ -1366,6 +1423,20 @@ impl SessionService {
             plan.program = program;
             plan.args = args;
             sandbox_profile_path = Some(profile_path);
+        }
+        if checkout_pendente {
+            // `worker_sandbox = "none"`: sem sandbox, só com o prazo.
+            if let Err(error) = run_checkout_inicial(
+                &params.workdir,
+                checkout_env(&inherited_env, &env_map),
+                |args| ("git".to_string(), args),
+            )
+            .await
+            {
+                let _ = cleanup(&plan, &spec);
+                let _ = fs::remove_dir_all(&session_dir);
+                return Err(SessionError::SpawnFailed(error));
+            }
         }
         let sanitized_args: Vec<String> = plan
             .args
@@ -2659,7 +2730,7 @@ impl SessionService {
                 )
             };
             // A análise pode consultar o git: fora das threads que atendem o daemon.
-            let (decision_payload, targets) = {
+            let (decision_payload, targets, discards) = {
                 let entry = Arc::clone(&entry);
                 let payload = raw_payload.clone();
                 let token = params.token.clone();
@@ -2694,6 +2765,7 @@ impl SessionService {
             )
             .await?;
             let tool = decision_payload.tool.clone();
+            let task_id_undo = task_id.clone();
             let final_decision = if decision_payload.decision.action == HookAction::Ask {
                 let (raw_command, hook_workdir) =
                     crate::policy::extract_raw_command_and_workdir(&raw_payload);
@@ -2732,6 +2804,18 @@ impl SessionService {
             } else {
                 decision_payload.decision
             };
+            if discards
+                && final_decision.action == HookAction::Allow
+                && entry.policy.undo_checkpoints()
+            {
+                self.publish_undo_checkpoint(
+                    &entry,
+                    &raw_payload,
+                    &params.token,
+                    task_id_undo.as_ref(),
+                )
+                .await;
+            }
             if final_decision.action == HookAction::Allow && crate::policy::is_file_tool(&tool) {
                 allowed_file_tool = Some(tool);
             }
@@ -2751,6 +2835,61 @@ impl SessionService {
             state_change,
             decision,
         })
+    }
+
+    /// Cria o ponto de retorno do worktree antes de comando permitido que apaga e publica
+    /// `undo_checkpoint`. Falha ou demora acima de 5 s só gera `warn!`: o comando segue.
+    async fn publish_undo_checkpoint(
+        &self,
+        entry: &Arc<SessionEntry>,
+        raw_payload: &Value,
+        token: &str,
+        task_id: Option<&octryx_core::TaskId>,
+    ) {
+        let (raw_command, _) = crate::policy::extract_raw_command_and_workdir(raw_payload);
+        let (command, _) = crate::policy::sanitize_command_for_approval(
+            &raw_command,
+            Some(token),
+            crate::policy::MAX_APPROVAL_COMMAND_BYTES,
+        );
+        let workdir = entry.spec.workdir.clone();
+        let session = entry.id.as_str().to_string();
+        let masked = command.clone();
+        let deadline = std::time::Instant::now() + UNDO_CHECKPOINT_TIMEOUT;
+        let result = tokio::task::spawn_blocking(move || {
+            crate::runs::create_undo_checkpoint(&workdir, &session, &masked, deadline)
+        })
+        .await;
+        let ref_name = match result {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
+                warn!(session = %entry.id, %err, "checkpoint de desfazer falhou; o comando segue");
+                return;
+            }
+            Err(err) => {
+                warn!(session = %entry.id, %err, "checkpoint de desfazer falhou; o comando segue");
+                return;
+            }
+        };
+        let now = self.inner.clock.now();
+        let payload = octryx_core::api::AgentUndoCheckpointPayload {
+            ref_name,
+            command: command.chars().take(200).collect(),
+            at: now,
+        };
+        if let Err(err) = publish_agent_event(
+            &*self.inner.bus,
+            &entry.id,
+            "undo_checkpoint",
+            task_id,
+            now,
+            &payload,
+        )
+        .await
+        {
+            warn!(session = %entry.id, %err, "falha ao publicar undo_checkpoint");
+        }
     }
 
     /// Encaminha um evento de hook autenticado por token para o detector da sessão.
@@ -5767,9 +5906,8 @@ async fn auto_submit_commit(
         async move {
             let out = tokio::time::timeout(
                 Duration::from_secs(10),
-                tokio::process::Command::new("git")
+                tokio::process::Command::from(crate::git_safe::cmd(&workdir))
                     .args(&args)
-                    .current_dir(&workdir)
                     .output(),
             )
             .await
@@ -6164,12 +6302,8 @@ fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 fn is_linked_git_worktree(workdir: &Path) -> bool {
-    let out = std::process::Command::new("git")
+    let out = crate::git_safe::cmd(workdir)
         .args(["rev-parse", "--git-dir", "--git-common-dir"])
-        .current_dir(workdir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .output();
     let Ok(out) = out else {
         return false;
@@ -6387,13 +6521,7 @@ fn collect_missing_trust_entries(
 }
 
 fn git_cmd(cwd: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(cwd)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove(ENV_ALLOWED_REF);
-    cmd
+    crate::git_safe::cmd(cwd)
 }
 
 fn resolve_managed_allowed_ref(workdir: &Path, session_id: &SessionId) -> String {
@@ -6592,9 +6720,18 @@ fn create_managed_worktree(
         }
     };
 
-    let add_out = git_cmd(&repo_root)
-        .arg("worktree")
-        .arg("add")
+    // Com filtro na árvore, o checkout inicial sai depois, com os filtros normais, no sandbox do
+    // worker: o git do daemon não executa filtro nem hook do repositório.
+    let com_filtro = crate::git_safe::tree_has_filter_attr(&repo_root, &start_commit)
+        .map_err(|err| SessionError::SpawnFailed(format!("falha ao consultar filtros: {err}")))?;
+    let mut add = crate::git_safe::worktree_cmd(&repo_root).map_err(|err| {
+        SessionError::SpawnFailed(format!("git worktree add não executado: {err}"))
+    })?;
+    add.arg("worktree").arg("add");
+    if com_filtro {
+        add.arg("--no-checkout");
+    }
+    let add_out = add
         .arg("-b")
         .arg(branch)
         .arg(worktree_path)
@@ -6612,6 +6749,45 @@ fn create_managed_worktree(
     Ok((repo_root, start_commit))
 }
 
+/// Ambiente do checkout inicial: o que o worker recebe, sem o token nem dados da sessão, mais o
+/// básico (`HOME`, `PATH`...) quando o perfil não o define.
+fn checkout_env(
+    inherited: &BTreeMap<String, String>,
+    worker: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = ["HOME", "PATH", "USER", "LANG", "TMPDIR"]
+        .into_iter()
+        .filter_map(|k| Some((k.to_string(), inherited.get(k)?.clone())))
+        .collect();
+    env.extend(
+        worker
+            .iter()
+            .filter(|(k, _)| {
+                ![SESSION_TOKEN_ENV, DATA_DIR_ENV, ENV_ALLOWED_REF].contains(&k.as_str())
+            })
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    env
+}
+
+/// Checkout inicial com filtros (prazo de 120 s, que mata o grupo de processos).
+async fn run_checkout_inicial<F>(
+    workdir: &Path,
+    env: BTreeMap<String, String>,
+    wrap: F,
+) -> Result<(), String>
+where
+    F: Fn(Vec<String>) -> (String, Vec<String>) + Send + 'static,
+{
+    let workdir = workdir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::git_safe::checkout_inicial(&workdir, &env, &wrap, crate::git_safe::PRAZO_CHECKOUT)
+    })
+    .await
+    .map_err(|err| format!("checkout inicial com filtros interrompido: {err}"))?
+    .map_err(|err| format!("não foi possível criar o worktree com os filtros do projeto: {err}"))
+}
+
 fn remove_failed_worktree(
     repo_root: &Path,
     worktree_path: &Path,
@@ -6619,12 +6795,17 @@ fn remove_failed_worktree(
     hook_lock: &Mutex<()>,
 ) {
     let _guard = hook_lock.lock().expect("hook_lock mutex poisoned");
-    let _ = git_cmd(repo_root)
-        .arg("worktree")
-        .arg("remove")
-        .arg("--force")
-        .arg(worktree_path)
-        .output();
+    match crate::git_safe::worktree_cmd(repo_root) {
+        Ok(mut cmd) => {
+            let _ = cmd
+                .arg("worktree")
+                .arg("remove")
+                .arg("--force")
+                .arg(worktree_path)
+                .output();
+        }
+        Err(err) => warn!(worktree = %worktree_path.display(), %err, "worktree não removido"),
+    }
     let _ = git_cmd(repo_root).args(["branch", "-D", branch]).output();
 }
 

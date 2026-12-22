@@ -80,9 +80,7 @@ impl SessionService {
             return Ok(None);
         }
         let git = |args: &[&str]| {
-            // O worker controla o worktree: o Git do daemon não executa o fsmonitor dele.
             git_cmd_clean(workdir)
-                .args(["-c", "core.fsmonitor=false"])
                 .args(args)
                 .output()
                 .ok()
@@ -94,10 +92,11 @@ impl SessionService {
         if String::from_utf8_lossy(&head.stdout).trim() != commit {
             return Ok(None);
         }
-        let Some(status) = git(&["status", "--porcelain", "--untracked-files=no"]) else {
+        // Sem executar filtros do repositório: arquivo com filtro conta como alterado.
+        let Ok(changes) = crate::git_safe::changes_vs_head(workdir, None, false, None) else {
             return Ok(None);
         };
-        if !status.stdout.is_empty() {
+        if !changes.is_empty() {
             return Ok(None);
         }
         let cfg = config_da_sessao(&self.inner.data_dir, &worker)

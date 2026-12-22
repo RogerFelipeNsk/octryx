@@ -505,6 +505,7 @@ fn ensure_octryx_git_exclude(workdir: &Path) -> Result<(), SessionError> {
 }
 
 fn resolve_git_path(workdir: &Path, git_rel: &str) -> Result<PathBuf, SessionError> {
+    // Sem `git_safe::cmd`: ele troca `core.hooksPath` e o caminho dos hooks sairia errado.
     let out = Command::new("git")
         .args(["rev-parse", "--git-path", git_rel])
         .current_dir(workdir)
@@ -538,13 +539,8 @@ pub(crate) fn resolve_commit_sha(workdir: &Path, commit_ref: &str) -> Result<Str
             "commit inválido: '{commit_ref}'"
         )));
     }
-    let out = Command::new("git")
+    let out = crate::git_safe::cmd(workdir)
         .args(["rev-parse", "--verify", &format!("{trimmed}^{{commit}}")])
-        .current_dir(workdir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove(ENV_ALLOWED_REF)
         .output()
         .map_err(|err| SessionError::InvalidParams(format!("falha ao verificar commit: {err}")))?;
     if !out.status.success() {
@@ -1788,13 +1784,15 @@ async fn load_previous_verdicts(bus: &dyn EventBus, task_id: &TaskId) -> Vec<Tas
 
 fn read_git_diff_bounded(workdir: &Path, base_ref: &str, commit: &str) -> String {
     let range = format!("{base_ref}..{commit}");
-    let Ok(out) = Command::new("git")
-        .args(["-c", "core.quotepath=false", "diff", &range])
-        .current_dir(workdir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove(ENV_ALLOWED_REF)
+    let Ok(out) = crate::git_safe::cmd(workdir)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            &range,
+        ])
         .output()
     else {
         return String::new();
@@ -1818,13 +1816,8 @@ fn read_git_diff_bounded(workdir: &Path, base_ref: &str, commit: &str) -> String
 }
 
 fn read_git_commit_message(workdir: &Path, commit: &str) -> String {
-    let Ok(out) = Command::new("git")
+    let Ok(out) = crate::git_safe::cmd(workdir)
         .args(["log", "-1", "--format=%B", commit])
-        .current_dir(workdir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove(ENV_ALLOWED_REF)
         .output()
     else {
         return String::new();
