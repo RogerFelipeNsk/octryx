@@ -1709,6 +1709,7 @@ impl SessionService {
             None,
             Some(params.run_id.clone()),
             lead_native_override,
+            None,
         )
         .await?;
 
@@ -1796,6 +1797,7 @@ impl SessionService {
                 Some(&manifest.lead.workdir),
                 Some(params.run_id.clone()),
                 worker_native_override,
+                None,
             )
             .await?;
 
@@ -2727,7 +2729,7 @@ fn build_worker_briefing(
             "Task {}: status {:?}, rodada {}.",
             ts.task_id, ts.status, ts.round
         );
-        if let Some(ref contract) = ts.contract {
+        if let Some(contract) = ts.contract_on_base() {
             let _ = writeln!(out, "Objetivo: {}", contract.goal);
             if is_git_repo(&ws.workdir) {
                 let diff_stat = git_cmd_clean(&ws.workdir)

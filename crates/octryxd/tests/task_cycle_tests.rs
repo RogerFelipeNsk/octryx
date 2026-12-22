@@ -189,7 +189,13 @@ impl Adapter for StubApproveReviewerAdapter {
     fn check_version(&self, _: &str) -> VersionCheck {
         VersionCheck::not_applicable()
     }
-    fn oneshot_plan(&self, _: &SessionSpec, _: &str, _: &str) -> Result<SpawnPlan, AdapterError> {
+    fn oneshot_plan(
+        &self,
+        _: &SessionSpec,
+        prompt: &str,
+        _: &str,
+    ) -> Result<SpawnPlan, AdapterError> {
+        fs::write(self.0.with_extension("prompt"), prompt)?;
         Ok(SpawnPlan {
             program: self.0.display().to_string(),
             args: Vec::new(),
@@ -910,4 +916,159 @@ time.sleep(30)
     );
 
     daemon.shutdown().await.unwrap();
+}
+
+/// Checks, revisão e `task.json` usam o commit de onde o worktree partiu, não a referência pedida.
+#[tokio::test]
+async fn checks_and_review_use_the_commit_the_worktree_started_from() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let data_dir = TempDir::new().unwrap();
+        let out_tmp = TempDir::new().unwrap();
+        let repo_tmp = TempDir::new().unwrap();
+        let repo = repo_tmp.path();
+        init_git_repo(repo);
+        let script = repo.join("agent_fake.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf %s \"$OCTRYX_SESSION_TOKEN\" > \"${TOK_OUT:-.octryx/token}\"\nsleep 60\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            repo.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[agents.lead]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "--quiet", "-m", "config"]);
+        // O lead trabalha em outra branch, já à frente da `main`.
+        git_in(repo, &["checkout", "--quiet", "-b", "trunk"]);
+        fs::write(repo.join("lead.txt"), "lead\n").unwrap();
+        git_in(repo, &["add", "lead.txt"]);
+        git_in(repo, &["commit", "--quiet", "-m", "lead"]);
+
+        let daemon = start_daemon(DaemonConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            rebuild_projections: false,
+        })
+        .await
+        .unwrap();
+        let reviewer_script = out_tmp.path().join("reviewer.sh");
+        write_stub_approver_script(&reviewer_script);
+        daemon
+            .sessions()
+            .set_reviewer_adapter_override(Arc::new(StubApproveReviewerAdapter(
+                reviewer_script.clone(),
+            )));
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let lead_token_path = out_tmp.path().join("lead.tok");
+        let lead = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "lead", "role": "lead", "workdir": repo,
+                    "session_id": "lead-diff-base",
+                    "env": {"PATH": std::env::var("PATH").unwrap_or_default(),
+                            "TOK_OUT": lead_token_path},
+                    "cols": 80, "rows": 24,
+                }),
+            )
+            .await;
+        assert!(lead.get("error").is_none(), "{lead:?}");
+        let lead_token = wait_for_file(&lead_token_path).await;
+
+        for (id, base_ref, has_main) in [
+            ("T-OMITTED", None, true),
+            ("T-HEAD", Some("HEAD"), true),
+            ("T-BRANCH", Some("trunk"), true),
+            ("T-NO-MAIN", None, false),
+        ] {
+            if !has_main {
+                git_in(repo, &["branch", "-D", "main"]);
+            }
+            let start = git_in(repo, &["rev-parse", "HEAD"]);
+            let mut task = serde_json::json!({
+                "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["src/**"],
+            });
+            if let Some(base_ref) = base_ref {
+                task["base_ref"] = base_ref.into();
+            }
+            let created = rpc
+                .call(
+                    METHOD_AGENT_TASK_CREATE,
+                    serde_json::json!({"token": lead_token, "task": task}),
+                )
+                .await;
+            assert!(created.get("error").is_none(), "{id}: {created:?}");
+            let spawned = rpc
+                .call(
+                    METHOD_AGENT_SPAWN,
+                    serde_json::json!({"token": lead_token, "profile": "worker", "task_id": id}),
+                )
+                .await;
+            assert!(spawned.get("error").is_none(), "{id}: {spawned:?}");
+            let spawned: AgentSpawnResult =
+                serde_json::from_value(spawned["result"].clone()).unwrap();
+            let worker_token = wait_for_file(&spawned.worktree.join(".octryx/token")).await;
+            let task_json: Value = serde_json::from_str(
+                &fs::read_to_string(spawned.worktree.join(".octryx/task.json")).unwrap(),
+            )
+            .unwrap();
+
+            // O lead segue commitando fora do escopo do worker enquanto ele trabalha.
+            fs::write(repo.join("lead.txt"), format!("{id}\n")).unwrap();
+            git_in(repo, &["commit", "--quiet", "-am", "lead segue"]);
+            fs::write(spawned.worktree.join("src/lib.rs"), format!("// entrega {id}\n")).unwrap();
+            git_in(&spawned.worktree, &["commit", "--quiet", "-am", "entrega"]);
+            // A base vem do log de eventos, não da memória.
+            daemon.bus().recover_task_projections(true).await.unwrap();
+
+            let signal = rpc
+                .call(
+                    METHOD_TASK_SIGNAL,
+                    serde_json::json!({
+                        "token": worker_token,
+                        "signal": {"kind": "submitted", "commit": "HEAD"},
+                    }),
+                )
+                .await;
+            assert!(signal.get("error").is_none(), "{id}: {signal:?}");
+            let task_id = TaskId::new(id).unwrap();
+            let status = loop {
+                let state = daemon.bus().get_task_state(&task_id).await.unwrap().unwrap();
+                match state.status {
+                    TaskStatus::Submitted | TaskStatus::Checking | TaskStatus::Reviewing => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    status => break status,
+                }
+            };
+            let events = daemon
+                .bus()
+                .list(
+                    &SubjectFilter::parse(&format!("tasks.{id}.checks.*")).unwrap(),
+                    Some(1),
+                    10,
+                )
+                .await
+                .unwrap();
+            assert_eq!(status, TaskStatus::Approved, "{id}: {events:?}");
+            let prompt = fs::read_to_string(reviewer_script.with_extension("prompt")).unwrap();
+            assert!(prompt.contains(&format!("+// entrega {id}")), "{id}: {prompt}");
+            assert!(!prompt.contains("lead.txt"), "{id}: {prompt}");
+            assert!(prompt.contains(&start), "{id}: {prompt}");
+            assert_eq!(task_json["base_ref"], start, "{id}");
+            daemon
+                .sessions()
+                .kill(&spawned.session_id, Some(100))
+                .await
+                .unwrap();
+        }
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }

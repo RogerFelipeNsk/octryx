@@ -712,7 +712,7 @@ pub(crate) async fn run_submitted_pipeline(params: CycleRunParams) {
         }
     };
 
-    let Some(contract) = checking_state.contract.clone() else {
+    let Some(contract) = checking_state.contract_on_base() else {
         warn!(task = %params.task_id, "task sem contrato ao iniciar checks");
         return;
     };
@@ -732,7 +732,7 @@ pub(crate) async fn resume_checking_pipeline(params: CycleRunParams) {
         warn!(task = %params.task_id, "task não encontrada ao retomar checks");
         return;
     };
-    let Some(contract) = checking_state.contract.clone() else {
+    let Some(contract) = checking_state.contract_on_base() else {
         warn!(task = %params.task_id, "task sem contrato ao retomar checks");
         return;
     };
@@ -751,7 +751,7 @@ pub(crate) async fn resume_reviewing_pipeline(params: CycleRunParams) {
         warn!(task = %params.task_id, "task não encontrada ao retomar revisão");
         return;
     };
-    let Some(contract) = review_state.contract.clone() else {
+    let Some(contract) = review_state.contract_on_base() else {
         warn!(task = %params.task_id, "task sem contrato ao retomar revisão");
         return;
     };

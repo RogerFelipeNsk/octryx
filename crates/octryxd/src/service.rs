@@ -145,16 +145,18 @@ impl CoreService {
         task_id: TaskId,
         assignee: Participant,
     ) -> Result<(u64, u64), CoreServiceError> {
-        self.assign_task_from(task_id, assignee, Participant::Human)
+        self.assign_task_from(task_id, assignee, Participant::Human, None)
             .await
     }
 
-    /// Variante explícita permitindo informar o solicitante do pedido (`requests.task.assign`).
+    /// Variante explícita permitindo informar o solicitante do pedido (`requests.task.assign`) e o
+    /// commit de onde partiu o worktree criado para a task.
     pub async fn assign_task_from(
         &self,
         task_id: TaskId,
         assignee: Participant,
         requester: Participant,
+        base_commit: Option<String>,
     ) -> Result<(u64, u64), CoreServiceError> {
         let now = self.clock.now();
         let req_id = EventId::new();
@@ -176,7 +178,7 @@ impl CoreService {
             return Err(service_err);
         };
 
-        let next = match current.assign(assignee.clone(), &Participant::Core, now) {
+        let mut next = match current.assign(assignee.clone(), &Participant::Core, now) {
             Ok(next) => next,
             Err(err) => {
                 let service_err = CoreServiceError::InvalidTransition(err);
@@ -214,11 +216,16 @@ impl CoreService {
         let subject = Subject::task(&task_id, "assigned").map_err(|err| {
             CoreServiceError::Bus(octryx_bus::BusError::InvalidEvent(err.to_string()))
         })?;
+        let mut payload = serde_json::json!({ "assignee": assignee });
+        if let Some(base_commit) = base_commit {
+            payload["base_commit"] = base_commit.clone().into();
+            next.base_commit = Some(base_commit);
+        }
         let mut builder = EventBuilder::new(subject, "assigned")
             .task_id(task_id.clone())
             .round(next.round)
             .causation_id(req_id)
-            .payload(serde_json::json!({ "assignee": assignee }));
+            .payload(payload);
         if let Some(ref run_id) = next.run_id {
             builder = builder.run_id(run_id.clone());
         }
@@ -266,13 +273,15 @@ impl CoreService {
         }
     }
 
-    /// Reatribui uma task em andamento depois que o worker anterior saiu.
+    /// Reatribui uma task em andamento depois que o worker anterior saiu. `base_commit` só vem
+    /// quando um worktree novo foi criado; sem ele, vale a base já registrada.
     pub async fn reassign_task_from(
         &self,
         task_id: TaskId,
         from: Participant,
         to: Participant,
         requester: Participant,
+        base_commit: Option<String>,
     ) -> Result<(u64, u64), CoreServiceError> {
         let now = self.clock.now();
         let req_id = EventId::new();
@@ -293,7 +302,7 @@ impl CoreService {
             return Err(service_err);
         };
 
-        let next = match current.reassign(&from, to.clone(), &Participant::Core, now) {
+        let mut next = match current.reassign(&from, to.clone(), &Participant::Core, now) {
             Ok(next) => next,
             Err(err) => {
                 let service_err = CoreServiceError::InvalidTransition(err);
@@ -331,11 +340,16 @@ impl CoreService {
         let subject = Subject::task(&task_id, "reassigned").map_err(|err| {
             CoreServiceError::Bus(octryx_bus::BusError::InvalidEvent(err.to_string()))
         })?;
+        let mut payload = serde_json::json!({ "from": from, "to": to });
+        if let Some(base_commit) = base_commit {
+            payload["base_commit"] = base_commit.clone().into();
+            next.base_commit = Some(base_commit);
+        }
         let mut transition_event = EventBuilder::new(subject, "reassigned")
             .task_id(task_id.clone())
             .round(next.round)
             .causation_id(req_id)
-            .payload(serde_json::json!({ "from": from, "to": to }));
+            .payload(payload);
         if let Some(ref run_id) = next.run_id {
             transition_event = transition_event.run_id(run_id.clone());
         }

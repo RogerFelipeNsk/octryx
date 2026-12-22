@@ -667,7 +667,7 @@ impl SessionService {
         &self,
         params: SessionSpawnParams,
     ) -> Result<SessionSpawnResult, SessionError> {
-        self.spawn_inner(params, None, None, None, None, None, None, None)
+        self.spawn_inner(params, None, None, None, None, None, None, None, None)
             .await
     }
 
@@ -678,8 +678,18 @@ impl SessionService {
         params: SessionSpawnParams,
         detector: Box<dyn StateDetector>,
     ) -> Result<SessionSpawnResult, SessionError> {
-        self.spawn_inner(params, None, Some(detector), None, None, None, None, None)
-            .await
+        self.spawn_inner(
+            params,
+            None,
+            Some(detector),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Sobe uma sessão com prompt inicial e detector opcional (usado em testes e `agent.spawn`).
@@ -699,6 +709,7 @@ impl SessionService {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -710,8 +721,18 @@ impl SessionService {
         params: SessionSpawnParams,
         adapter: Box<dyn Adapter + Send + Sync>,
     ) -> Result<SessionSpawnResult, SessionError> {
-        self.spawn_inner(params, Some(adapter), None, None, None, None, None, None)
-            .await
+        self.spawn_inner(
+            params,
+            Some(adapter),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -725,6 +746,8 @@ impl SessionService {
         config_fallback_dir: Option<&Path>,
         run_id_override: Option<RunId>,
         native_session_id_override: Option<String>,
+        // Base de um worktree recém-criado, ainda não registrada na task.
+        new_base_commit: Option<&str>,
     ) -> Result<SessionSpawnResult, SessionError> {
         if params.cols == 0 || params.rows == 0 {
             return Err(SessionError::SpawnFailed(format!(
@@ -866,8 +889,11 @@ impl SessionService {
             if let Some(ref tid) = params.task_id
                 && let Some(ts) = self.inner.bus.get_task_state(tid).await?
             {
-                if let Some(ref contract) = ts.contract {
-                    prepare_worktree_task_files(&params.workdir, contract)?;
+                if let Some(mut contract) = ts.contract_on_base() {
+                    if let Some(base_commit) = new_base_commit {
+                        contract.base_ref = base_commit.to_string();
+                    }
+                    prepare_worktree_task_files(&params.workdir, &contract)?;
                 }
                 if ts.status == TaskStatus::Assigned {
                     should_start_assigned_task = true;
@@ -2492,7 +2518,7 @@ impl SessionService {
                 })?;
                 let new_path = worktrees_dir.join(worker_session_id.as_str());
                 let new_branch = format!("octryx/{worker_session_id}");
-                let repo_root = {
+                let created = {
                     let _guard = self
                         .inner
                         .hook_lock
@@ -2505,8 +2531,9 @@ impl SessionService {
                         base_ref.as_deref(),
                     )?
                 };
-                (new_path, new_branch, Some(repo_root))
+                (new_path, new_branch, Some(created))
             };
+        let (created_worktree, base_commit) = created_worktree.unzip();
 
         let (cols, rows) = lead_entry.pty.get().map_or((120, 40), |pty| pty.size());
         let spawn_params = SessionSpawnParams {
@@ -2532,6 +2559,7 @@ impl SessionService {
                 Some(&lead_workdir),
                 lead_entry.run_id.clone(),
                 None,
+                base_commit.as_deref(),
             )
             .await
         {
@@ -2548,7 +2576,7 @@ impl SessionService {
             let requester = Participant::Agent(lead_entry.id.as_str().to_string());
             if let Some(from) = reassign_from {
                 if let Err(err) = core
-                    .reassign_task_from(tid.clone(), from, assignee, requester)
+                    .reassign_task_from(tid.clone(), from, assignee, requester, base_commit)
                     .await
                 {
                     let _ = self.kill(&worker_session_id, Some(200)).await;
@@ -2564,7 +2592,7 @@ impl SessionService {
                 }
             } else {
                 if let Err(err) = core
-                    .assign_task_from(tid.clone(), assignee, requester)
+                    .assign_task_from(tid.clone(), assignee, requester, base_commit)
                     .await
                 {
                     let _ = self.kill(&worker_session_id, Some(200)).await;
@@ -5133,13 +5161,14 @@ fn worker_git_write_set(workdir: &Path, allowed_ref: Option<&str>) -> Option<Git
 }
 
 /// Cria o worktree a partir de `base_ref` ou, sem ele, do `HEAD` do lead. A referência é
-/// resolvida antes de criar branch ou pasta, e nunca com `git fetch`.
+/// resolvida antes de criar branch ou pasta, e nunca com `git fetch`. Devolve a raiz do
+/// repositório e o commit de partida.
 fn create_managed_worktree(
     lead_workdir: &Path,
     worktree_path: &Path,
     branch: &str,
     base_ref: Option<&str>,
-) -> Result<PathBuf, SessionError> {
+) -> Result<(PathBuf, String), SessionError> {
     let top_out = git_cmd(lead_workdir)
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -5200,7 +5229,7 @@ fn create_managed_worktree(
         )));
     }
 
-    Ok(repo_root)
+    Ok((repo_root, start_commit))
 }
 
 fn remove_failed_worktree(
@@ -5657,6 +5686,7 @@ mod tests {
                     None,
                     Some(run),
                     Some("thread-1".to_string()),
+                    None,
                 )
                 .await
                 .unwrap()

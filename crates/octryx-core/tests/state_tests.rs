@@ -56,6 +56,7 @@ fn state_in(status: TaskStatus, round: u32, rounds_total: u32) -> TaskState {
         last_diff_hash: None,
         last_failure_sig: None,
         contract: Some(sample_task()),
+        base_commit: None,
     }
 }
 
@@ -465,5 +466,72 @@ fn apply_rejects_mismatched_event_type_for_state() {
     assert!(matches!(
         TaskState::apply(Some(&reviewing), &ev),
         Err(ApplyError::IncompatibleEvent { .. })
+    ));
+}
+
+#[test]
+fn assignment_records_the_commit_the_worktree_started_from() {
+    let task = sample_task();
+    let id = task.id.clone();
+    let event = |kind: &str, payload: serde_json::Value, at: i64| {
+        EventBuilder::new(Subject::task(&id, kind).unwrap(), kind)
+            .task_id(id.clone())
+            .payload(payload)
+            .build_with_source(Participant::Core, EventId::new(), ts_offset(at))
+    };
+    let (first, second) = (
+        Participant::agent("w-1").unwrap(),
+        Participant::agent("w-2").unwrap(),
+    );
+    let requested = task.base_ref.clone();
+    let created = TaskState::create(task, &Participant::Core, ts_offset(1)).unwrap();
+
+    // Evento gravado antes do campo: vale a referência do contrato.
+    let old = event("assigned", serde_json::json!({ "assignee": first }), 2);
+    let old = TaskState::apply(Some(&created), &old).unwrap();
+    assert_eq!(old.base_commit, None);
+    assert_eq!(old.contract_on_base().unwrap().base_ref, requested);
+    assert!(
+        serde_json::to_value(&old)
+            .unwrap()
+            .get("base_commit")
+            .is_none()
+    );
+
+    let assigned = event(
+        "assigned",
+        serde_json::json!({ "assignee": first, "base_commit": "abc123" }),
+        2,
+    );
+    let assigned = TaskState::apply(Some(&created), &assigned).unwrap();
+    assert_eq!(assigned.contract_on_base().unwrap().base_ref, "abc123");
+    assert_eq!(assigned.contract.as_ref().unwrap().base_ref, requested);
+
+    // Reatribuição no mesmo worktree mantém a base; com worktree novo, troca.
+    let started = event("started", serde_json::json!({}), 3);
+    let started = TaskState::apply(Some(&assigned), &started).unwrap();
+    let same = event(
+        "reassigned",
+        serde_json::json!({ "from": first, "to": second }),
+        4,
+    );
+    let same = TaskState::apply(Some(&started), &same).unwrap();
+    assert_eq!(same.base_commit.as_deref(), Some("abc123"));
+    let fresh = event(
+        "reassigned",
+        serde_json::json!({ "from": first, "to": second, "base_commit": "def456" }),
+        4,
+    );
+    let fresh = TaskState::apply(Some(&started), &fresh).unwrap();
+    assert_eq!(fresh.base_commit.as_deref(), Some("def456"));
+
+    let invalid = event(
+        "assigned",
+        serde_json::json!({ "assignee": first, "base_commit": 7 }),
+        2,
+    );
+    assert!(matches!(
+        TaskState::apply(Some(&created), &invalid),
+        Err(ApplyError::InvalidPayload { .. })
     ));
 }

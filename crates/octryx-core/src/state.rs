@@ -281,6 +281,10 @@ pub struct TaskState {
     pub last_failure_sig: Option<String>,
     #[serde(default)]
     pub contract: Option<Task>,
+    /// Commit de onde o worktree do worker partiu, registrado na atribuição. Ausente quando o
+    /// Octryx não criou o worktree e em tasks atribuídas antes deste campo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
 }
 
 impl TaskState {
@@ -312,7 +316,19 @@ impl TaskState {
             last_diff_hash: None,
             last_failure_sig: None,
             contract: Some(task),
+            base_commit: None,
         })
+    }
+
+    /// Contrato com `base_ref` trocado pelo commit de onde o worktree partiu, quando registrado.
+    /// É a base dos diffs em checks, revisão e retomada.
+    #[must_use]
+    pub fn contract_on_base(&self) -> Option<Task> {
+        let mut contract = self.contract.clone()?;
+        if let Some(ref base_commit) = self.base_commit {
+            contract.base_ref.clone_from(base_commit);
+        }
+        Some(contract)
     }
 
     /// Aplica um evento `tasks.<id>.*` sobre o estado opcional atual, produzindo o novo estado.
@@ -405,6 +421,18 @@ impl TaskState {
                     }
                 })?;
             next.assignee = Some(assignee);
+        }
+
+        if matches!(event.event_type.as_str(), "assigned" | "reassigned")
+            && let Some(raw_base) = event.payload.get("base_commit")
+        {
+            let base_commit = raw_base
+                .as_str()
+                .ok_or_else(|| ApplyError::InvalidPayload {
+                    event_type: event.event_type.clone(),
+                    reason: "campo 'base_commit' inválido: esperado texto".to_string(),
+                })?;
+            next.base_commit = Some(base_commit.to_string());
         }
 
         Ok(next)

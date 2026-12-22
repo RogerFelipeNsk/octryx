@@ -98,6 +98,7 @@ async fn make_escalated(core: &CoreService, id: &str, run_id: Option<RunId>, wor
         task_id.clone(),
         Participant::Agent(worker.to_string()),
         Participant::Human,
+        None,
     )
     .await
     .unwrap();
@@ -125,6 +126,7 @@ async fn check_resume_from(initial: TaskStatus, id: &str) {
         task_id.clone(),
         Participant::Agent("worker-a".to_string()),
         Participant::Human,
+        None,
     )
     .await
     .unwrap();
@@ -234,6 +236,7 @@ async fn assert_resume_rejected_for_status(status: TaskStatus, id: &str) {
         task_id.clone(),
         Participant::Agent("worker-a".to_string()),
         Participant::Human,
+        None,
     )
     .await
     .unwrap();
