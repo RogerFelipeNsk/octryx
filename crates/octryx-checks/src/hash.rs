@@ -35,9 +35,14 @@ pub fn hash_normalized_diff(raw_diff: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut hasher = Sha256::new();
-    hasher.update(normalized.as_bytes());
-    format!("{:x}", hasher.finalize())
+    sha256_hex(&normalized)
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn is_git_index_line(line: &str) -> bool {
@@ -66,9 +71,7 @@ pub fn failure_signature(check_name: &str, error_output: &str) -> String {
     canonical.push('\n');
     canonical.push_str(&normalized_lines.join("\n"));
 
-    let mut hasher = Sha256::new();
-    hasher.update(canonical.as_bytes());
-    format!("{:x}", hasher.finalize())
+    sha256_hex(&canonical)
 }
 
 /// Normaliza uma linha de erro removendo timestamps, caminhos temporários e números de linha.
