@@ -922,6 +922,11 @@ impl SessionService {
 
         let config = load_session_config(&params.workdir, config_dir)?;
         let config = if let Some(ref rid) = run_id {
+            if is_new_lead_run {
+                let project_root = config_dir.unwrap_or(&params.workdir);
+                let _ =
+                    crate::runs::playbook_da_run(&self.inner.data_dir, rid, project_root, true)?;
+            }
             crate::runs::config_da_run(&self.inner.data_dir, rid, config, is_new_lead_run)?
         } else {
             config

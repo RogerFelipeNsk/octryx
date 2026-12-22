@@ -8,15 +8,15 @@ use futures::StreamExt;
 use octryx_core::api::{
     AgentSpawnParams, AgentTaskCreateParams, ApprovalDecideParams, AttachFrame, ERR_FORBIDDEN,
     EventsWaitParams, HandoffDoneParams, HookReportParams, InboxAckParams, InboxReadParams,
-    METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
-    METHOD_AGENT_WHOAMI, METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_EVENTS_WAIT,
-    METHOD_HOOK_REPORT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND,
-    METHOD_RUN_END, METHOD_RUN_GET, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME,
-    METHOD_SESSION_ATTACH, METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_LIST,
-    METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_RESUME, METHOD_TASK_SIGNAL,
-    MsgReplyParams, MsgSendParams, RunEndParams, RunPauseParams, RunRef, RunResumeParams,
-    SessionAttachParams, SessionKillParams, SessionListParams, SessionRef, SessionSpawnParams,
-    SystemPingResult, TaskResumeParams, TaskSignalParams, TokenParams,
+    METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS,
+    METHOD_AGENT_TASK_CREATE, METHOD_AGENT_WHOAMI, METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST,
+    METHOD_EVENTS_WAIT, METHOD_HOOK_REPORT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY,
+    METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_GET, METHOD_RUN_LIST, METHOD_RUN_PAUSE,
+    METHOD_RUN_RESUME, METHOD_SESSION_ATTACH, METHOD_SESSION_GET, METHOD_SESSION_KILL,
+    METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_RESUME,
+    METHOD_TASK_SIGNAL, MsgReplyParams, MsgSendParams, RunEndParams, RunPauseParams, RunRef,
+    RunResumeParams, SessionAttachParams, SessionKillParams, SessionListParams, SessionRef,
+    SessionSpawnParams, SystemPingResult, TaskResumeParams, TaskSignalParams, TokenParams,
 };
 use octryx_core::{Participant, SessionState, SubjectFilter, Task, TaskId};
 use octryx_pty::AttachHandle;
@@ -781,6 +781,19 @@ async fn dispatch_session_unary(
                 }
             }
         }
+        METHOD_AGENT_PLAYBOOK => {
+            let params: TokenParams = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx.sessions.agent_playbook(params).await {
+                Ok(res) => serialize_ok(id, &res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
         METHOD_TASK_SIGNAL => {
             let params: TaskSignalParams = match parse_params(raw_params) {
                 Ok(p) => p,
@@ -1202,6 +1215,7 @@ mod tests {
             (METHOD_AGENT_TASK_CREATE, MethodClass::Agent),
             (METHOD_AGENT_SPAWN, MethodClass::Agent),
             (METHOD_AGENT_STATUS, MethodClass::Agent),
+            (METHOD_AGENT_PLAYBOOK, MethodClass::Agent),
             (METHOD_TASK_SIGNAL, MethodClass::Agent),
             (METHOD_AGENT_HANDOFF_DONE, MethodClass::Agent),
             (METHOD_RUN_LIST, MethodClass::HumanRead),
@@ -1266,6 +1280,7 @@ mod tests {
                 "METHOD_AGENT_TASK_CREATE" => Some(METHOD_AGENT_TASK_CREATE),
                 "METHOD_AGENT_SPAWN" => Some(METHOD_AGENT_SPAWN),
                 "METHOD_AGENT_STATUS" => Some(METHOD_AGENT_STATUS),
+                "METHOD_AGENT_PLAYBOOK" => Some(METHOD_AGENT_PLAYBOOK),
                 "METHOD_TASK_SIGNAL" => Some(METHOD_TASK_SIGNAL),
                 "METHOD_TASK_RESUME" => Some(METHOD_TASK_RESUME),
                 "METHOD_AGENT_HANDOFF_DONE" => Some(METHOD_AGENT_HANDOFF_DONE),

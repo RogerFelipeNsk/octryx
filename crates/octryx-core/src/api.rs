@@ -344,6 +344,8 @@ pub const METHOD_AGENT_TASK_CREATE: &str = "agent.task_create";
 pub const METHOD_AGENT_SPAWN: &str = "agent.spawn";
 /// `agent.status`: sessões e tasks visíveis para a sessão.
 pub const METHOD_AGENT_STATUS: &str = "agent.status";
+/// `agent.playbook`: playbook congelado da run e perfis disponíveis (lead).
+pub const METHOD_AGENT_PLAYBOOK: &str = "agent.playbook";
 
 /// Papel sem permissão para a tool/método.
 pub const ERR_FORBIDDEN: i64 = -32014;
@@ -380,6 +382,8 @@ pub mod tools {
     pub const END_RUN: &str = "end_run";
     /// Confirma o handoff durante a pausa (lead e worker, Fase 4b).
     pub const HANDOFF_DONE: &str = "handoff_done";
+    /// Lê o playbook congelado da run e os perfis disponíveis (lead).
+    pub const GET_PLAYBOOK: &str = "get_playbook";
 }
 
 /// Tools permitidas por papel (§10). O daemon é a fonte de verdade; o servidor MCP
@@ -401,6 +405,7 @@ pub fn tools_for_role(role: SessionRole) -> &'static [&'static str] {
             PAUSE_RUN,
             END_RUN,
             HANDOFF_DONE,
+            GET_PLAYBOOK,
         ],
         SessionRole::Worker => &[
             SEND,
@@ -442,6 +447,33 @@ pub struct WhoAmIResult {
     pub lead_session_id: Option<SessionId>,
     /// Tools permitidas.
     pub tools: Vec<String>,
+}
+
+/// Perfil disponível na configuração congelada da run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookProfile {
+    /// Nome do perfil em `[agents.<nome>]`.
+    pub name: String,
+    /// Adapter do harness (ex.: `claude-code`, `codex`, `antigravity`).
+    pub adapter: String,
+    /// Modelo configurado, se houver.
+    pub model: Option<String>,
+    /// Esforço configurado, se houver.
+    pub effort: Option<String>,
+}
+
+/// Resultado de `agent.playbook` (tool `get_playbook`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookResult {
+    /// Conteúdo do playbook congelado da run (vazio quando `source == "none"`).
+    pub content: String,
+    /// Origem do playbook: `"project"` ou `"none"`.
+    pub source: String,
+    /// Aviso opcional (ex.: arquivo maior que 32 KiB, UTF-8 inválido ou alterado após o início).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Perfis da configuração congelada da run.
+    pub profiles: Vec<PlaybookProfile>,
 }
 
 /// Parâmetros de `msg.send`.
@@ -1116,6 +1148,7 @@ mod tests {
         assert!(worker.contains(&tools::SUBMIT) && !lead.contains(&tools::SUBMIT));
         assert!(lead.contains(&tools::PAUSE_RUN) && !worker.contains(&tools::PAUSE_RUN));
         assert!(worker.contains(&tools::HANDOFF_DONE) && lead.contains(&tools::HANDOFF_DONE));
+        assert!(lead.contains(&tools::GET_PLAYBOOK) && !worker.contains(&tools::GET_PLAYBOOK));
         assert!(tools_for_role(SessionRole::Reviewer).is_empty());
     }
 

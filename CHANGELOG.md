@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `/start` gives the lead a way of working: it classifies the request (feature, fix, refactor, investigation or resume) and follows the steps for that kind. Without arguments it shows what is open and asks what to do. The lead does nothing when a session opens until you ask.
+- An optional `octryx-playbook.md` next to `octryx.toml` tells the lead which profile, checks and rules your project uses. It guides the lead but grants no permission, and it is fixed when a run starts, like the policy. `octryx init` creates a commented template and never overwrites an existing one.
 - `octryx policy show` and `octryx policy apply [--run <id>] [--yes]` compare the project's `octryx.toml` with the policy a run is using and apply the difference to sessions opened from then on. `apply` is refused from inside an agent session.
 - The lead gets a message when a worker stays idle for 2 minutes with its task still in progress and nothing delivered.
 - The reviewer receives the command, exit code, duration and end of the output of each check.

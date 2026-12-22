@@ -321,6 +321,15 @@ fn cli_init_creates_octryx_toml_and_refuses_overwrite_without_force() {
         String::from_utf8_lossy(&init_out.stderr)
     );
     assert!(cfg_path.exists());
+    let playbook_path = dir.path().join("octryx-playbook.md");
+    assert!(playbook_path.exists());
+    let playbook_template = fs::read_to_string(&playbook_path).unwrap();
+    assert!(playbook_template.contains("<!--"));
+    assert!(playbook_template.contains("-->"));
+    assert!(playbook_template.contains("Perfil por tipo de tarefa"));
+    assert!(playbook_template.contains("Checks por área"));
+    assert!(playbook_template.contains("Pastas proibidas"));
+    assert!(playbook_template.contains("Regras de merge"));
 
     let raw = fs::read_to_string(&cfg_path).unwrap();
     let parsed = octryx_core::OctryxConfig::from_toml_str(&raw).unwrap();
@@ -333,6 +342,7 @@ fn cli_init_creates_octryx_toml_and_refuses_overwrite_without_force() {
 
     // 2. Recusa sobrescrever sem --force e preserva conteúdo existente
     fs::write(&cfg_path, "# custom\n").unwrap();
+    fs::write(&playbook_path, "# meu playbook\n").unwrap();
     let refuse_out = Command::new(octryx_bin())
         .current_dir(dir.path())
         .args(["init"])
@@ -342,8 +352,12 @@ fn cli_init_creates_octryx_toml_and_refuses_overwrite_without_force() {
     let err = String::from_utf8_lossy(&refuse_out.stderr);
     assert!(err.contains("--force"), "erro inesperado: {err}");
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "# custom\n");
+    assert_eq!(
+        fs::read_to_string(&playbook_path).unwrap(),
+        "# meu playbook\n"
+    );
 
-    // 3. Com --force sobrescreve
+    // 3. Com --force sobrescreve octryx.toml, mas preserva octryx-playbook.md
     let force_out = Command::new(octryx_bin())
         .current_dir(dir.path())
         .args(["init", "--force"])
@@ -352,4 +366,8 @@ fn cli_init_creates_octryx_toml_and_refuses_overwrite_without_force() {
     assert!(force_out.status.success());
     let overwritten = fs::read_to_string(&cfg_path).unwrap();
     assert!(octryx_core::OctryxConfig::from_toml_str(&overwritten).is_ok());
+    assert_eq!(
+        fs::read_to_string(&playbook_path).unwrap(),
+        "# meu playbook\n"
+    );
 }

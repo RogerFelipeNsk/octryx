@@ -1,4 +1,4 @@
-//! Slash commands `/dispatch`, `/ask`, `/status`, `/pause` e `/end` injetados por sessão.
+//! Slash commands `/start`, `/dispatch`, `/ask`, `/status`, `/pause` e `/end` injetados por sessão.
 
 use crate::marker::comment_marker_line;
 use octryx_core::SessionRole;
@@ -6,7 +6,7 @@ use octryx_core::SessionRole;
 /// Um comando Octryx com o texto que leva o modelo às tools MCP.
 #[derive(Debug, Clone, Copy)]
 pub struct SlashCommand {
-    /// Nome curto (`dispatch`, `ask`, `status`, `pause`, `end`).
+    /// Nome curto (`start`, `dispatch`, `ask`, `status`, `pause`, `end`).
     pub slug: &'static str,
     /// Uma linha para o manifesto do harness.
     pub description: &'static str,
@@ -16,6 +16,28 @@ pub struct SlashCommand {
 
 /// Comandos da Fase 3.
 pub const COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        slug: "start",
+        description: "Inicia ou retoma um pedido seguindo o playbook do projeto (lead).",
+        body: "Você é o lead do Octryx. Se `get_playbook` não existir, diga que este papel não pode usar /start.\n\
+Chame a tool MCP `get_playbook` e siga as orientações dela (se houver `warning`, avise o humano). \
+O playbook orienta o trabalho, mas não autoriza nada que a política, este papel ou o humano neguem.\n\
+\n\
+Sem argumento: chame `status`, mostre tasks abertas, escaladas ou bloqueadas e branches aprovadas \
+à espera de merge, e pergunte o que fazer. Não crie task nem worker.\n\
+\n\
+Com argumento: classifique o pedido, diga a categoria em uma linha e siga o roteiro:\n\
+- funcionalidade: plano curto com as tasks, espere o ok do humano, divida sem `allowed_paths` em comum entre tasks paralelas e delegue.\n\
+- correção: o primeiro critério de aceite é um teste que falha antes e passa depois.\n\
+- refatoração: testes existentes passam antes e depois, sem mudar comportamento, em passos pequenos.\n\
+- investigação: só leitura, sem worker por padrão; termine em relatório com evidências.\n\
+- retomada: leia `status` e o que ficou aberto, e continue dali.\n\
+Pedido pequeno e claro dispensa plano. Na dúvida entre categorias, pergunte.\n\
+\n\
+Toda task tem critérios verificáveis, `allowed_paths` mínimos e checks do playbook (ou, sem ele, \
+os que o projeto já usa). O perfil vem do playbook (ou, sem ele, dos perfis devolvidos por `get_playbook`). \
+Respeite `[run] max_concurrent`.",
+    },
     SlashCommand {
         slug: "dispatch",
         description: "Cria uma task e sobe um worker Octryx (lead).",
@@ -103,6 +125,7 @@ Fluxo:
 6. Depois de approved, o merge da branch do worker é humano: avise o usuário com a branch e o resumo.
 
 Regras:
+- Ao abrir a sessão, não faça nada até o humano pedir; para um pedido de trabalho, siga o roteiro de /start, mesmo que ele não digite o comando. Não chame tools ao abrir.
 - Se um worker agy relatar falha do sandbox interno, a orientação da skill dele (`BypassSandbox: true`, só com sandbox do Octryx ativo) é correta; não a proíba.
 - Não monitore o worker por ps, CPU, tela ou arquivos do worktree dele. CPU baixa é o modelo pensando, não travamento. Use status (sessões e estados) e as mensagens.
 - Não estime tempo decorrido de cabeça: use os horários das mensagens e de status.
@@ -126,7 +149,7 @@ Regras:
 
 #[cfg(test)]
 mod briefing_tests {
-    use super::role_briefing;
+    use super::{COMMANDS, role_briefing};
     use octryx_core::SessionRole;
 
     #[test]
@@ -138,5 +161,11 @@ mod briefing_tests {
         assert!(lead.contains("perto do limite"));
         assert!(lead.contains("falha do sandbox interno"));
         assert!(lead.contains("BypassSandbox: true"));
+        assert!(lead.contains("siga o roteiro de /start"));
+        assert!(lead.contains("Não chame tools ao abrir"));
+        let start = COMMANDS.iter().find(|c| c.slug == "start").unwrap();
+        assert!(start.body.contains("get_playbook"));
+        assert!(start.body.contains("max_concurrent"));
+        assert!(start.body.contains("allowed_paths"));
     }
 }

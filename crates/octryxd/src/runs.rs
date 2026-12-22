@@ -17,9 +17,10 @@ use octryx_bus::{BusError, EventBus};
 use octryx_checks::runner::kill_process_group;
 use octryx_core::api::{
     AgentSpawnedPayload, CheckpointManifest, HandoffDoneParams, ManifestSession, PauseReason,
-    RunEndParams, RunInfo, RunPauseParams, RunResumeParams, RunResumeResult, RunStatus,
-    SessionSpawnParams, tools,
+    PlaybookProfile, PlaybookResult, RunEndParams, RunInfo, RunPauseParams, RunResumeParams,
+    RunResumeResult, RunStatus, SessionSpawnParams, TokenParams, tools,
 };
+use octryx_core::config::{PLAYBOOK_FILE, PLAYBOOK_MAX_BYTES};
 use octryx_core::{
     Event, EventBuilder, EventId, Message, MessageKind, Participant, RunId, SessionId, SessionRole,
     SessionState, Subject, SubjectFilter, TaskId, TaskStatus,
@@ -642,6 +643,269 @@ pub(crate) fn config_da_run(
     Ok(aplicar_config_protegida(atual, &snapshot))
 }
 
+/// Estado do `octryx-playbook.md` lido no diretório do projeto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectPlaybook {
+    Absent,
+    Present(String),
+    Invalid(String),
+}
+
+/// Snapshot congelado do playbook da run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlaybookSnapshot {
+    /// Ausência registrada (com motivo opcional caso o arquivo estivesse inválido na abertura).
+    Absent(Option<String>),
+    /// Conteúdo congelado válido (UTF-8, ≤ 32 KiB).
+    Present(String),
+}
+
+/// Lê `<workdir>/octryx-playbook.md` respeitando o limite de 32 KiB em UTF-8.
+pub(crate) fn read_project_playbook(workdir: &Path) -> ProjectPlaybook {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = workdir.join(PLAYBOOK_FILE);
+    // Sem seguir link: um repositório clonado poderia apontar para um segredo do usuário, e o
+    // conteúdo iria para o modelo. `O_NONBLOCK` evita travar o daemon num FIFO.
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProjectPlaybook::Absent,
+        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return ProjectPlaybook::Invalid(format!(
+                "{PLAYBOOK_FILE} não pode ser link simbólico"
+            ));
+        }
+        Err(e) => return ProjectPlaybook::Invalid(format!("falha ao abrir {PLAYBOOK_FILE}: {e}")),
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return ProjectPlaybook::Invalid(format!("{PLAYBOOK_FILE} não é um arquivo comum"));
+    }
+    let mut buf = Vec::new();
+    if let Err(e) = file
+        .take((PLAYBOOK_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+    {
+        return ProjectPlaybook::Invalid(format!("falha ao ler {PLAYBOOK_FILE}: {e}"));
+    }
+    if buf.len() > PLAYBOOK_MAX_BYTES {
+        return ProjectPlaybook::Invalid(format!(
+            "{PLAYBOOK_FILE} excede o limite de 32 KiB ({PLAYBOOK_MAX_BYTES} bytes)"
+        ));
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => ProjectPlaybook::Present(text),
+        Err(_) => ProjectPlaybook::Invalid(format!("{PLAYBOOK_FILE} não é UTF-8 válido")),
+    }
+}
+
+fn playbook_snapshot_paths(data_dir: &Path, run_id: &RunId) -> (PathBuf, PathBuf) {
+    let dir = data_dir.join("runs").join(run_id.as_str());
+    (dir.join("playbook.md"), dir.join("playbook.absent"))
+}
+
+fn ensure_run_dir_0700(data_dir: &Path, run_id: &RunId) -> Result<PathBuf, SessionError> {
+    let dir = data_dir.join("runs").join(run_id.as_str());
+    fs::create_dir_all(&dir).map_err(|e| {
+        SessionError::SpawnFailed(format!("falha ao criar '{}': {e}", dir.display()))
+    })?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).map_err(|e| {
+        SessionError::SpawnFailed(format!("falha nas permissões de '{}': {e}", dir.display()))
+    })?;
+    Ok(dir)
+}
+
+fn write_atomic_create_0600(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), SessionError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = dir.join(format!(".playbook-{}", Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        match fs::hard_link(&tmp, target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    })();
+    let _ = fs::remove_file(&tmp);
+    result.map_err(|e| {
+        SessionError::SpawnFailed(format!("falha ao gravar '{}': {e}", target.display()))
+    })
+}
+
+fn write_atomic_replace_0600(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), SessionError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = dir.join(format!(".playbook-tmp-{}", Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, target)
+    })();
+    let _ = fs::remove_file(&tmp);
+    result.map_err(|e| {
+        SessionError::SpawnFailed(format!("falha ao atualizar '{}': {e}", target.display()))
+    })
+}
+
+fn read_existing_playbook_snapshot(
+    md_path: &Path,
+    absent_path: &Path,
+) -> Result<Option<PlaybookSnapshot>, SessionError> {
+    if md_path.exists() {
+        let bytes = fs::read(md_path).map_err(|e| {
+            SessionError::SpawnFailed(format!(
+                "falha ao ler snapshot '{}': {e}",
+                md_path.display()
+            ))
+        })?;
+        if bytes.len() > PLAYBOOK_MAX_BYTES {
+            return Err(SessionError::SpawnFailed(format!(
+                "snapshot inválido '{}': excede 32 KiB",
+                md_path.display()
+            )));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| {
+            SessionError::SpawnFailed(format!(
+                "snapshot inválido '{}': não é UTF-8 válido",
+                md_path.display()
+            ))
+        })?;
+        return Ok(Some(PlaybookSnapshot::Present(text)));
+    }
+    if absent_path.exists() {
+        let raw = fs::read_to_string(absent_path).map_err(|e| {
+            SessionError::SpawnFailed(format!(
+                "falha ao ler snapshot '{}': {e}",
+                absent_path.display()
+            ))
+        })?;
+        let trimmed = raw.trim();
+        let warning = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        return Ok(Some(PlaybookSnapshot::Absent(warning)));
+    }
+    Ok(None)
+}
+
+/// Carrega ou cria o snapshot congelado do `octryx-playbook.md` da run.
+pub(crate) fn playbook_da_run(
+    data_dir: &Path,
+    run_id: &RunId,
+    workdir: &Path,
+    nova: bool,
+) -> Result<PlaybookSnapshot, SessionError> {
+    let dir = ensure_run_dir_0700(data_dir, run_id)?;
+    let (md_path, absent_path) = playbook_snapshot_paths(data_dir, run_id);
+    if let Some(snap) = read_existing_playbook_snapshot(&md_path, &absent_path)? {
+        return Ok(snap);
+    }
+    if !nova {
+        warn!(run = %run_id, "run antiga sem snapshot de playbook");
+    }
+    match read_project_playbook(workdir) {
+        ProjectPlaybook::Present(text) => {
+            write_atomic_create_0600(&dir, &md_path, text.as_bytes())?;
+        }
+        ProjectPlaybook::Absent => {
+            write_atomic_create_0600(&dir, &absent_path, b"")?;
+        }
+        ProjectPlaybook::Invalid(reason) => {
+            write_atomic_create_0600(&dir, &absent_path, reason.as_bytes())?;
+        }
+    }
+    read_existing_playbook_snapshot(&md_path, &absent_path)?.ok_or_else(|| {
+        SessionError::SpawnFailed(format!(
+            "snapshot de playbook ausente em '{}'",
+            dir.display()
+        ))
+    })
+}
+
+fn playbook_diff(
+    snapshot: &PlaybookSnapshot,
+    atual: &ProjectPlaybook,
+) -> Option<(&'static str, &'static str)> {
+    match (snapshot, atual) {
+        (PlaybookSnapshot::Absent(_), ProjectPlaybook::Present(_)) => Some(("ausente", "criado")),
+        (PlaybookSnapshot::Present(s), ProjectPlaybook::Present(c)) if s != c => {
+            Some(("anterior", "alterado"))
+        }
+        (PlaybookSnapshot::Present(_), ProjectPlaybook::Absent) => Some(("presente", "removido")),
+        _ => None,
+    }
+}
+
+fn playbook_warning(snapshot: &PlaybookSnapshot, atual: &ProjectPlaybook) -> Option<String> {
+    match (snapshot, atual) {
+        (PlaybookSnapshot::Present(s), ProjectPlaybook::Present(c)) if s == c => None,
+        (PlaybookSnapshot::Present(_), ProjectPlaybook::Present(_)) => Some(
+            "octryx-playbook.md foi alterado após o início da run; esta run segue com a versão anterior. Use octryx policy show / apply para atualizar."
+                .to_string(),
+        ),
+        (PlaybookSnapshot::Present(_), ProjectPlaybook::Absent) => Some(
+            "octryx-playbook.md foi removido após o início da run; esta run segue com a versão anterior. Use octryx policy show / apply para atualizar."
+                .to_string(),
+        ),
+        (PlaybookSnapshot::Present(_), ProjectPlaybook::Invalid(reason)) => {
+            Some(format!("{reason}; esta run segue com a versão anterior."))
+        }
+        (PlaybookSnapshot::Absent(None), ProjectPlaybook::Absent) => None,
+        (PlaybookSnapshot::Absent(Some(reason)), ProjectPlaybook::Absent) => {
+            Some(format!("{reason}; esta run segue sem playbook."))
+        }
+        (PlaybookSnapshot::Absent(None), ProjectPlaybook::Present(_)) => Some(
+            "octryx-playbook.md foi criado após o início da run; esta run segue sem playbook. Use octryx policy show / apply para atualizar."
+                .to_string(),
+        ),
+        (PlaybookSnapshot::Absent(Some(_)), ProjectPlaybook::Present(_)) => Some(
+            "octryx-playbook.md foi alterado após o início da run; esta run segue sem playbook. Use octryx policy show / apply para atualizar."
+                .to_string(),
+        ),
+        (PlaybookSnapshot::Absent(_), ProjectPlaybook::Invalid(reason)) => {
+            Some(format!("{reason}; esta run segue sem playbook."))
+        }
+    }
+}
+
+fn apply_playbook_snapshot(
+    data_dir: &Path,
+    run_id: &RunId,
+    atual: &ProjectPlaybook,
+) -> Result<(), SessionError> {
+    let dir = ensure_run_dir_0700(data_dir, run_id)?;
+    let (md_path, absent_path) = playbook_snapshot_paths(data_dir, run_id);
+    match atual {
+        ProjectPlaybook::Present(text) => {
+            write_atomic_replace_0600(&dir, &md_path, text.as_bytes())?;
+            let _ = fs::remove_file(&absent_path);
+        }
+        ProjectPlaybook::Absent => {
+            write_atomic_replace_0600(&dir, &absent_path, b"")?;
+            let _ = fs::remove_file(&md_path);
+        }
+        ProjectPlaybook::Invalid(reason) => {
+            return Err(SessionError::InvalidParams(format!(
+                "playbook inválido: {reason}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Caminho do arquivo `manifest.json` espelhado em `<data_dir>/runs/<run>/manifest.json`.
 pub(crate) fn manifest_file_path(data_dir: &Path, run_id: &RunId) -> PathBuf {
     data_dir
@@ -838,12 +1102,22 @@ impl SessionService {
             .map_err(|e| SessionError::SpawnFailed(format!("snapshot inválido: {e}")))?;
         let mudancas = mudancas_protegidas(&anterior, &atual)
             .map_err(|e| SessionError::SpawnFailed(e.to_string()))?;
-        let diferencas: Vec<Value> = mudancas
+        let mut diferencas: Vec<Value> = mudancas
             .iter()
             .map(|(chave, antes, depois)| {
                 serde_json::json!({"chave": chave, "antes": antes, "depois": depois})
             })
             .collect();
+        let playbook_snap = playbook_da_run(&self.inner.data_dir, run_id, &workdir, false)?;
+        let playbook_atual = read_project_playbook(&workdir);
+        let playbook_mudanca = playbook_diff(&playbook_snap, &playbook_atual);
+        if let Some((antes, depois)) = playbook_mudanca {
+            diferencas.push(serde_json::json!({
+                "chave": "playbook",
+                "antes": antes,
+                "depois": depois,
+            }));
+        }
         if aplicar
             && let Some(esperadas) = esperadas
             && esperadas != &serde_json::json!(diferencas)
@@ -852,6 +1126,7 @@ impl SessionService {
                 "a configuração mudou; consulte novamente".into(),
             ));
         }
+        let houve_mudanca = !mudancas.is_empty() || playbook_mudanca.is_some();
         if aplicar && !mudancas.is_empty() {
             let atualizado = aplicar_config_protegida(anterior, &atual);
             let texto = atualizado
@@ -873,9 +1148,80 @@ impl SessionService {
                 SessionError::SpawnFailed(format!("falha ao atualizar snapshot: {e}"))
             })?;
         }
-        Ok(
-            serde_json::json!({"run_id":run_id, "diferencas":diferencas, "aplicado":aplicar && !mudancas.is_empty()}),
-        )
+        if aplicar && playbook_mudanca.is_some() {
+            apply_playbook_snapshot(&self.inner.data_dir, run_id, &playbook_atual)?;
+        }
+        Ok(serde_json::json!({
+            "run_id": run_id,
+            "diferencas": diferencas,
+            "aplicado": aplicar && houve_mudanca,
+        }))
+    }
+
+    /// `agent.playbook` (tool `get_playbook`, somente lead): devolve o playbook congelado
+    /// da run, aviso opcional e os perfis da config congelada.
+    pub async fn agent_playbook(
+        &self,
+        params: TokenParams,
+    ) -> Result<PlaybookResult, SessionError> {
+        let entry = self.authenticate(&params.token)?;
+        ensure_role_allows(entry.role, tools::GET_PLAYBOOK)?;
+
+        let (cfg, snapshot, current) = if let Some(ref run_id) = entry.run_id {
+            self.ensure_runs_loaded().await?;
+            let workdir = {
+                let runs = self.inner.runs.read().expect("runs rwlock poisoned");
+                runs.get(run_id)
+                    .map(|r| r.workdir.clone())
+                    .unwrap_or_else(|| {
+                        entry
+                            .config_dir
+                            .clone()
+                            .unwrap_or_else(|| entry.spec.workdir.clone())
+                    })
+            };
+            let atual = load_session_config(&workdir, None)?;
+            let cfg = config_da_run(&self.inner.data_dir, run_id, atual, false)?;
+            let snapshot = playbook_da_run(&self.inner.data_dir, run_id, &workdir, false)?;
+            let current = read_project_playbook(&workdir);
+            (cfg, snapshot, current)
+        } else {
+            let workdir = entry
+                .config_dir
+                .clone()
+                .unwrap_or_else(|| entry.spec.workdir.clone());
+            let cfg = load_session_config(&workdir, None)?;
+            let current = read_project_playbook(&workdir);
+            let snapshot = match &current {
+                ProjectPlaybook::Present(text) => PlaybookSnapshot::Present(text.clone()),
+                ProjectPlaybook::Absent => PlaybookSnapshot::Absent(None),
+                ProjectPlaybook::Invalid(reason) => PlaybookSnapshot::Absent(Some(reason.clone())),
+            };
+            (cfg, snapshot, current)
+        };
+
+        let (content, source) = match &snapshot {
+            PlaybookSnapshot::Present(text) => (text.clone(), "project".to_string()),
+            PlaybookSnapshot::Absent(_) => (String::new(), "none".to_string()),
+        };
+        let warning = playbook_warning(&snapshot, &current);
+        let profiles = cfg
+            .agents
+            .iter()
+            .map(|(name, p)| PlaybookProfile {
+                name: name.clone(),
+                adapter: p.adapter.clone(),
+                model: p.model.clone(),
+                effort: p.effort.clone(),
+            })
+            .collect();
+
+        Ok(PlaybookResult {
+            content,
+            source,
+            warning,
+            profiles,
+        })
     }
     /// Carrega o estado das runs a partir do log de eventos na primeira consulta/operação.
     pub(crate) async fn ensure_runs_loaded(&self) -> Result<(), SessionError> {
@@ -3316,5 +3662,120 @@ mod config_snapshot_tests {
         assert!(config_da_run(dir.path(), &run, changed, false).is_err());
         fs::remove_file(path).unwrap();
         assert!(config_da_run(dir.path(), &run, original, false).is_ok());
+    }
+
+    #[test]
+    fn playbook_snapshot_com_sem_invalido_e_permissoes() {
+        let data = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let run_com = RunId::new("run-com").unwrap();
+        let run_sem = RunId::new("run-sem").unwrap();
+        let run_grande = RunId::new("run-grande").unwrap();
+        let run_utf8 = RunId::new("run-utf8").unwrap();
+
+        // 1. Sem playbook: registra ausência com 0600 e ignora arquivo criado depois.
+        let snap = playbook_da_run(data.path(), &run_sem, proj.path(), true).unwrap();
+        assert_eq!(snap, PlaybookSnapshot::Absent(None));
+        let absent_path = data.path().join("runs/run-sem/playbook.absent");
+        assert_eq!(
+            fs::metadata(&absent_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(absent_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        fs::write(proj.path().join(PLAYBOOK_FILE), "# criado depois\n").unwrap();
+        let snap_depois = playbook_da_run(data.path(), &run_sem, proj.path(), false).unwrap();
+        assert_eq!(snap_depois, PlaybookSnapshot::Absent(None));
+        let cur = read_project_playbook(proj.path());
+        assert_eq!(
+            playbook_diff(&snap_depois, &cur),
+            Some(("ausente", "criado"))
+        );
+        assert!(
+            playbook_warning(&snap_depois, &cur)
+                .unwrap()
+                .contains("sem playbook")
+        );
+
+        // 2. Com playbook: copia com 0600 e mantém versão anterior ao alterar ou remover.
+        fs::write(proj.path().join(PLAYBOOK_FILE), "# v1\n").unwrap();
+        let snap = playbook_da_run(data.path(), &run_com, proj.path(), true).unwrap();
+        assert_eq!(snap, PlaybookSnapshot::Present("# v1\n".into()));
+        let md_path = data.path().join("runs/run-com/playbook.md");
+        assert_eq!(
+            fs::metadata(&md_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::write(proj.path().join(PLAYBOOK_FILE), "# v2\n").unwrap();
+        let snap_reload = playbook_da_run(data.path(), &run_com, proj.path(), false).unwrap();
+        assert_eq!(snap_reload, PlaybookSnapshot::Present("# v1\n".into()));
+        let cur = read_project_playbook(proj.path());
+        assert_eq!(
+            playbook_diff(&snap_reload, &cur),
+            Some(("anterior", "alterado"))
+        );
+        assert!(
+            playbook_warning(&snap_reload, &cur)
+                .unwrap()
+                .contains("versão anterior")
+        );
+        apply_playbook_snapshot(data.path(), &run_com, &cur).unwrap();
+        assert_eq!(
+            fs::metadata(&md_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let snap_updated = playbook_da_run(data.path(), &run_com, proj.path(), false).unwrap();
+        assert_eq!(snap_updated, PlaybookSnapshot::Present("# v2\n".into()));
+        assert!(playbook_warning(&snap_updated, &cur).is_none());
+
+        fs::remove_file(proj.path().join(PLAYBOOK_FILE)).unwrap();
+        let cur_removed = read_project_playbook(proj.path());
+        assert_eq!(
+            playbook_diff(&snap_updated, &cur_removed),
+            Some(("presente", "removido"))
+        );
+
+        // 3. Playbook grande demais (> 32 KiB) e UTF-8 inválido abrem sem playbook e com aviso.
+        let big = vec![b'a'; PLAYBOOK_MAX_BYTES + 1];
+        fs::write(proj.path().join(PLAYBOOK_FILE), &big).unwrap();
+        let snap_big = playbook_da_run(data.path(), &run_grande, proj.path(), true).unwrap();
+        match &snap_big {
+            PlaybookSnapshot::Absent(Some(msg)) => assert!(msg.contains("32 KiB"), "{msg}"),
+            other => panic!("esperava Absent com aviso, veio {other:?}"),
+        }
+        let warn_big = playbook_warning(&snap_big, &read_project_playbook(proj.path())).unwrap();
+        assert!(warn_big.contains("32 KiB"), "{warn_big}");
+
+        fs::write(proj.path().join(PLAYBOOK_FILE), [0xff, 0xfe, 0xfd]).unwrap();
+        let snap_utf8 = playbook_da_run(data.path(), &run_utf8, proj.path(), true).unwrap();
+        match &snap_utf8 {
+            PlaybookSnapshot::Absent(Some(msg)) => assert!(msg.contains("UTF-8"), "{msg}"),
+            other => panic!("esperava Absent com aviso, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn playbook_recusa_link_simbolico_e_arquivo_especial() {
+        let proj = tempfile::tempdir().unwrap();
+        let segredo = proj.path().join("segredo.txt");
+        fs::write(&segredo, "conteudo-secreto").unwrap();
+        let alvo = proj.path().join(PLAYBOOK_FILE);
+        std::os::unix::fs::symlink(&segredo, &alvo).unwrap();
+        match read_project_playbook(proj.path()) {
+            ProjectPlaybook::Invalid(msg) => assert!(msg.contains("link simbólico"), "{msg}"),
+            other => panic!("esperava recusa, veio {other:?}"),
+        }
+        fs::remove_file(&alvo).unwrap();
+        nix::unistd::mkfifo(&alvo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        match read_project_playbook(proj.path()) {
+            ProjectPlaybook::Invalid(msg) => assert!(msg.contains("arquivo comum"), "{msg}"),
+            other => panic!("esperava recusa, veio {other:?}"),
+        }
     }
 }

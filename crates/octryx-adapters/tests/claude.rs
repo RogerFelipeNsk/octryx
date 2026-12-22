@@ -174,12 +174,14 @@ fn spawn_plan_writes_only_session_dir() {
     )
     .unwrap();
     assert_eq!(plugin["name"], "octryx");
-    for slug in ["dispatch", "ask", "status", "pause", "end"] {
+    for slug in ["start", "dispatch", "ask", "status", "pause", "end"] {
         let command_md =
             fs::read_to_string(session_dir.join(format!("plugin/commands/{slug}.md"))).unwrap();
         assert!(command_md.contains("# _octryx: sess-1"), "{slug}");
         assert!(command_md.contains("---"), "{slug}");
     }
+    let start = fs::read_to_string(session_dir.join("plugin/commands/start.md")).unwrap();
+    assert!(start.contains("get_playbook"));
     let dispatch = fs::read_to_string(session_dir.join("plugin/commands/dispatch.md")).unwrap();
     assert!(dispatch.contains("create_task"));
     assert!(dispatch.contains("spawn_agent"));

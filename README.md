@@ -118,7 +118,7 @@ From a git repository:
 octryx init
 ```
 
-That writes `octryx.toml` with the default profiles (`claude`, `codex`, `agy`, `kiro`, `cursor`), policy, guardrails and notify settings. Commit it on the base branch so later diffs stay in scope.
+That writes `octryx.toml` with the default profiles (`claude`, `codex`, `agy`, `kiro`, `cursor`), policy, guardrails and notify settings, plus a commented `octryx-playbook.md` template (never overwritten, even with `--force`). Commit both on the base branch so later diffs stay in scope.
 
 The default reviewer is Claude Code (`[roles.reviewer] profile = "claude"`). If you do not use Claude Code, point it at another profile before the first run, for example `profile = "codex"`.
 
@@ -144,6 +144,7 @@ Octryx injects slash commands into the lead session and an MCP server (`octryx m
 
 | Slash command | What it does |
 | --- | --- |
+| `/start` | Load the project playbook and guide the request (lead) |
 | `/dispatch` | Fill in a task contract and start a worker |
 | `/ask` | Ask another session a question and wait for the reply |
 | `/status` | Sessions of the run |
@@ -152,9 +153,29 @@ Octryx injects slash commands into the lead session and an MCP server (`octryx m
 
 | Role | MCP tools |
 | --- | --- |
-| Lead | `create_task`, `spawn_agent`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `pause_run`, `end_run`, `handoff_done` |
+| Lead | `get_playbook`, `create_task`, `spawn_agent`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `pause_run`, `end_run`, `handoff_done` |
 | Worker | `submit`, `report_progress`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `handoff_done` |
 | Reviewer | none (oneshot, read-only) |
+
+### `/start` and project playbook
+
+`/start` guides the lead with your project's workflow: it calls `get_playbook`, follows the guidelines returned, classifies the request (feature, fix, refactor, investigation or resume), respects `[run] max_concurrent`, and without arguments reports open/escalated/blocked tasks and approved branches waiting for merge. On session start, the lead does nothing and calls no tools until you ask for something; for work requests it follows `/start` even if you do not type the command.
+
+`octryx-playbook.md` is an optional, version-controlled file next to `octryx.toml` (limit: 32 KiB, UTF-8, not a symbolic link). It guides the lead, but never overrides `octryx.toml` policy, role limits or human decisions. Like protected config sections, the playbook (or its absence) is frozen when a run starts and copied to `<data_dir>/runs/<run>/playbook.md` (`0600`). Editing the file mid-run leaves the run on the previous version with a warning; use `octryx policy show` (lists `playbook: criado|alterado|removido` without content) and `octryx policy apply` to update it.
+
+```markdown
+# Octryx Playbook
+
+## Profiles by task type
+- feature: claude
+- fix: codex
+
+## Checks by area
+- `crates/**`: `cargo test --workspace`
+
+## Restricted paths
+- Do not edit `vendor/`.
+```
 
 ### `/dispatch`
 
