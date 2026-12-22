@@ -714,7 +714,12 @@ env_allow = ["PATH", "TOK_OUT"]
             serde_json::json!({ "token": w1_tok, "signal": { "kind": "progress", "note": "tarde" } }),
         )
         .await;
-    assert_eq!(sig_rt["error"]["code"], ERR_GUARDRAIL);
+    // O watchdog e este sinal observam o mesmo avanço do relógio; se o watchdog ganhar a
+    // corrida, a task já estará bloqueada e o sinal responde com invalid_transition (-32001).
+    assert!(
+        [ERR_GUARDRAIL, -32001].contains(&sig_rt["error"]["code"].as_i64().unwrap_or_default()),
+        "resposta inesperada: {sig_rt:?}"
+    );
 
     let st_rt = wait_task_status(
         &daemon,
