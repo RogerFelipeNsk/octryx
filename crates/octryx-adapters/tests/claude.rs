@@ -114,11 +114,19 @@ fn spawn_plan_writes_only_session_dir() {
             .as_str()
             .unwrap();
         assert!(
-            command.contains(&format!("hook claude-code {event}")),
+            command.contains(&if event == "PreToolUse" {
+                format!("hook --deadline-secs 130 claude-code {event}")
+            } else {
+                format!("hook claude-code {event}")
+            }),
             "{command}"
         );
         assert!(command.contains("'/opt/octryx bin'"), "{command}");
     }
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"],
+        "block"
+    );
     assert_eq!(settings["hooks"]["PermissionRequest"][0]["matcher"], "*");
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["matcher"],
@@ -126,7 +134,7 @@ fn spawn_plan_writes_only_session_dir() {
     );
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
-        135
+        140
     );
     assert!(
         settings["hooks"]["Stop"][0]["hooks"][0]
@@ -195,7 +203,7 @@ fn pretool_hook_timeout_follows_approval_timeout() {
     fs::create_dir_all(&session_dir).unwrap();
     fs::write(
         workdir.join("octryx.toml"),
-        "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 30\n",
+        "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 1\n",
     )
     .unwrap();
     let spec = spec(&workdir, &session_dir);
@@ -211,7 +219,7 @@ fn pretool_hook_timeout_follows_approval_timeout() {
     .unwrap();
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
-        45
+        140
     );
 }
 

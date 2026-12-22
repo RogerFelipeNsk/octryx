@@ -116,12 +116,15 @@ fn spawn_plan_writes_agents_and_cleanup_restores_the_worktree() {
     let pretool = hooks_json["octryx"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
-    assert_eq!(pretool, "'/opt/octryx bin' hook antigravity PreToolUse");
+    assert_eq!(
+        pretool,
+        "'/opt/octryx bin' hook --deadline-secs 130 antigravity PreToolUse"
+    );
     assert_eq!(
         hooks_json["octryx"]["PreToolUse"][0]["hooks"][0]["timeout"],
-        135
+        140
     );
-    assert_eq!(hooks_json["octryx"]["PreInvocation"][0]["timeout"], 135);
+    assert_eq!(hooks_json["octryx"]["PreInvocation"][0]["timeout"], 140);
     assert!(hooks_json["octryx"]["Stop"][0].get("timeout").is_none());
     let mcp: Value = serde_json::from_str(
         &fs::read_to_string(workdir.join(".agents/plugins/octryx/mcp_config.json")).unwrap(),
@@ -370,7 +373,7 @@ fn pretool_hook_timeout_follows_approval_timeout() {
     fs::create_dir_all(&workdir).unwrap();
     fs::write(
         workdir.join("octryx.toml"),
-        "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 30\n",
+        "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 1\n",
     )
     .unwrap();
     let spec = spec(&workdir, &tmp.path().join("session"));
@@ -381,8 +384,8 @@ fn pretool_hook_timeout_follows_approval_timeout() {
         .find(|file| file.path.ends_with("hooks.json"))
         .unwrap();
     let value: Value = serde_json::from_str(&hooks.contents).unwrap();
-    assert_eq!(value["octryx"]["PreToolUse"][0]["hooks"][0]["timeout"], 45);
-    assert_eq!(value["octryx"]["PreInvocation"][0]["timeout"], 45);
+    assert_eq!(value["octryx"]["PreToolUse"][0]["hooks"][0]["timeout"], 140);
+    assert_eq!(value["octryx"]["PreInvocation"][0]["timeout"], 140);
     assert!(value["octryx"]["Stop"][0].get("timeout").is_none());
 }
 

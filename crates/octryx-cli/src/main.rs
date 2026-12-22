@@ -78,6 +78,11 @@ enum Commands {
         #[arg(long)]
         verbose: bool,
     },
+    /// Consulta ou aplica a política da run.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
     /// Operações sobre tasks.
     Task(TaskCmd),
     /// Consulta e assinatura do log de eventos.
@@ -137,8 +142,11 @@ enum Commands {
     /// `octryx <perfil> [args do harness…]` (launcher).
     #[command(external_subcommand)]
     Launch(Vec<String>),
-    /// Repassa um evento de hook do harness. Pré-execução aplica H4; sem daemon sai 0.
+    /// Repassa um evento de hook do harness. Pré-execução nega em caso de erro.
     Hook {
+        /// Prazo da chamada ao daemon em segundos.
+        #[arg(long)]
+        deadline_secs: Option<u64>,
         /// Harness (`claude-code`, `codex`, `antigravity`).
         harness: String,
         /// Nome do evento (`Stop`, `notify`…).
@@ -296,16 +304,33 @@ enum EventsSubcommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum PolicyAction {
+    /// Mostra mudanças protegidas.
+    Show {
+        #[arg(long)]
+        run: Option<String>,
+    },
+    /// Aplica mudanças para sessões futuras.
+    Apply {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Init { force } => return run_init(force, cli.json),
         Commands::Hook {
+            deadline_secs,
             harness,
             event,
             rest,
-        } => return run_hook(cli.data_dir, cli.json, harness, event, rest).await,
+        } => return run_hook(cli.data_dir, cli.json, harness, event, rest, deadline_secs).await,
         Commands::Signal { kind, commit, note } => {
             return run_signal(cli.data_dir, cli.json, kind, commit, note).await;
         }
@@ -334,6 +359,65 @@ async fn main() -> Result<()> {
         | Commands::Doctor { .. }
         | Commands::Launch(_) => {
             unreachable!("tratado antes da conexão com o daemon")
+        }
+        Commands::Policy { action } => {
+            let (run, aplicar, yes) = match action {
+                PolicyAction::Show { run } => (run, false, false),
+                PolicyAction::Apply { run, yes } => (run, true, yes),
+            };
+            let run = if let Some(run) = run {
+                run
+            } else {
+                let cwd = std::env::current_dir()?.canonicalize()?;
+                let runs: Vec<_> = list_runs(&mut client)
+                    .await?
+                    .into_iter()
+                    .filter(|r| matches!(r.status, RunStatus::Active | RunStatus::Paused))
+                    .filter(|r| r.workdir.canonicalize().is_ok_and(|p| p == cwd))
+                    .collect();
+                if runs.len() != 1 {
+                    for run in &runs {
+                        eprintln!("{}", run.run_id);
+                    }
+                    anyhow::bail!("selecione uma run com --run");
+                }
+                runs[0].run_id.to_string()
+            };
+            let params = serde_json::json!({"run_id":run});
+            let diff = client.call("policy.show", params.clone()).await?;
+            let mudancas = diff["diferencas"].as_array().cloned().unwrap_or_default();
+            if cli.json && !aplicar {
+                println!("{}", serde_json::to_string_pretty(&diff)?);
+            } else if mudancas.is_empty() {
+                println!("run {run}: nenhuma mudança na política");
+            } else {
+                println!("run {run}:");
+                for mudanca in &mudancas {
+                    println!(
+                        "{}\n  antes:  {}\n  depois: {}",
+                        mudanca["chave"].as_str().unwrap_or_default(),
+                        mudanca["antes"],
+                        mudanca["depois"]
+                    );
+                }
+            }
+            if aplicar && !mudancas.is_empty() {
+                if !yes {
+                    eprint!("Aplicar para sessões futuras? [s/N] ");
+                    io::stderr().flush()?;
+                    let mut resposta = String::new();
+                    io::stdin().read_line(&mut resposta)?;
+                    if !resposta.trim().eq_ignore_ascii_case("s") {
+                        return Ok(());
+                    }
+                }
+                let params =
+                    serde_json::json!({"run_id":run, "diferencas_esperadas":diff["diferencas"]});
+                client.call("policy.apply", params).await?;
+                println!(
+                    "Política aplicada. Vale para sessões abertas daqui em diante; as abertas seguem com a anterior."
+                );
+            }
         }
         Commands::Status => {
             let res = client.call("system.ping", Value::Null).await?;
@@ -1089,21 +1173,14 @@ fn is_pre_exec_event(event: &str) -> bool {
     matches!(event, "PreToolUse" | "PreInvocation" | "preToolUse")
 }
 
-fn hook_call_deadline(event: &str) -> Duration {
+fn hook_call_deadline(event: &str, deadline_secs: Option<u64>) -> Duration {
     if is_pre_exec_event(event) {
-        Duration::from_secs(approval_timeout_from_cwd().saturating_add(15))
+        Duration::from_secs(deadline_secs.unwrap_or_else(|| {
+            octryx_adapters::cli_hook_deadline_secs(octryx_adapters::DEFAULT_APPROVAL_TIMEOUT_SECS)
+        }))
     } else {
         HOOK_DEADLINE
     }
-}
-
-fn approval_timeout_from_cwd() -> u64 {
-    std::env::current_dir()
-        .ok()
-        .and_then(|cwd| std::fs::read_to_string(cwd.join("octryx.toml")).ok())
-        .and_then(|raw| OctryxConfig::from_toml_str(&raw).ok())
-        .map(|cfg| cfg.policy.approval_timeout_seconds)
-        .unwrap_or(120)
 }
 
 async fn decide_approval(
@@ -1174,6 +1251,7 @@ async fn run_hook(
     harness: String,
     event: String,
     rest: Vec<String>,
+    deadline_secs: Option<u64>,
 ) -> Result<()> {
     if event == CLAUDE_READ_GUARD_EVENT {
         // Local e fechado: qualquer erro nega. Exit 2 bloqueia a tool no Claude Code.
@@ -1183,7 +1261,16 @@ async fn run_hook(
         }
         return Ok(());
     }
-    match run_hook_inner(data_dir, json, harness, event, rest).await {
+    match run_hook_inner(
+        data_dir,
+        json,
+        harness.clone(),
+        event.clone(),
+        rest,
+        deadline_secs,
+    )
+    .await
+    {
         Ok(output) => {
             emit_hook_output(&output);
             if output.exit_code != 0 {
@@ -1192,7 +1279,28 @@ async fn run_hook(
             Ok(())
         }
         Err(err) => {
-            eprintln!("{err:#}");
+            if matches!(event.as_str(), "PreToolUse" | "preToolUse") {
+                let reason = format!(
+                    "octryx hook: {err:#}. Comando negado por segurança; peça ao humano para rodar `octryx doctor`."
+                );
+                if let Some(adapter) = adapter_for_harness(&harness) {
+                    let decision = octryx_core::api::HookDecision {
+                        action: octryx_core::api::HookAction::Deny,
+                        reason,
+                        rule: None,
+                    };
+                    let output = adapter.hook_output("PreToolUse", Some(&decision));
+                    emit_hook_output(&output);
+                    if output.exit_code != 0 {
+                        std::process::exit(output.exit_code);
+                    }
+                } else {
+                    eprintln!("{reason}");
+                    std::process::exit(2);
+                }
+            } else {
+                eprintln!("{err:#}");
+            }
             Ok(())
         }
     }
@@ -1210,9 +1318,13 @@ async fn run_hook_inner(
     harness: String,
     event: String,
     rest: Vec<String>,
+    deadline_secs: Option<u64>,
 ) -> Result<HookOutput> {
     let payload = hook_payload(&harness, &event, &rest)?;
     let token = std::env::var(SESSION_TOKEN_ENV).unwrap_or_default();
+    if matches!(event.as_str(), "PreToolUse" | "preToolUse") && token.trim().is_empty() {
+        anyhow::bail!("sessão sem token; inicie uma sessão pelo Octryx");
+    }
     let params = HookReportParams {
         token,
         harness,
@@ -1220,9 +1332,11 @@ async fn run_hook_inner(
         payload,
     };
     let data_dir = resolve_data_dir(data_dir)?;
-    let deadline = hook_call_deadline(&params.event);
+    let deadline = hook_call_deadline(&params.event, deadline_secs);
     let result = tokio::time::timeout(deadline, async {
-        let mut client = ControlClient::connect(&data_dir).await?;
+        let mut client = ControlClient::connect(&data_dir)
+            .await
+            .context("daemon indisponível; inicie o daemon")?;
         client
             .call(METHOD_HOOK_REPORT, serde_json::to_value(&params)?)
             .await

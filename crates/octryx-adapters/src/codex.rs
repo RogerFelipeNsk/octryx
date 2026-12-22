@@ -177,7 +177,10 @@ impl Adapter for CodexAdapter {
             && !project_hooks
             && !profile_sets_hooks;
         if inject_policy {
-            let hook_cmd = toml_basic_string(&format!("{bin} hook codex PreToolUse"));
+            let hook_cmd = toml_basic_string(&format!(
+                "{bin} hook --deadline-secs {} codex PreToolUse",
+                crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(spec))
+            ));
             let timeout = crate::spec::pre_exec_hook_timeout_secs(
                 crate::spec::approval_timeout_seconds(spec),
             );

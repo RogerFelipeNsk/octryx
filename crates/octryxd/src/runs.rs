@@ -38,7 +38,7 @@ use crate::guardrails::TaskEpochHistory;
 use crate::service::CoreService;
 use crate::sessions::{
     ActiveCycleJob, SessionEntry, SessionError, SessionService, ensure_role_allows,
-    inbox_consumer_name, load_config_with_fallback,
+    inbox_consumer_name, load_session_config,
 };
 
 /// Payload de `runs.<run>.started`.
@@ -528,6 +528,120 @@ pub(crate) fn create_worktree_checkpoint(
     Ok(Some(ref_name))
 }
 
+/// Chave protegida alterada, com o valor anterior e o novo.
+pub(crate) type MudancaProtegida = (String, Value, Value);
+
+/// Lista as chaves protegidas alteradas, sem os valores.
+pub(crate) fn chaves_protegidas_alteradas(
+    anterior: &octryx_core::config::OctryxConfig,
+    atual: &octryx_core::config::OctryxConfig,
+) -> Result<Vec<String>, serde_json::Error> {
+    Ok(mudancas_protegidas(anterior, atual)?
+        .into_iter()
+        .map(|(chave, _, _)| chave)
+        .collect())
+}
+
+/// Compara as seções protegidas de duas configurações.
+pub(crate) fn mudancas_protegidas(
+    anterior: &octryx_core::config::OctryxConfig,
+    atual: &octryx_core::config::OctryxConfig,
+) -> Result<Vec<MudancaProtegida>, serde_json::Error> {
+    fn visitar(prefixo: &str, a: &Value, b: &Value, saida: &mut Vec<MudancaProtegida>) {
+        if a == b {
+            return;
+        }
+        if let (Some(a), Some(b)) = (a.as_object(), b.as_object()) {
+            let chaves: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).collect();
+            for chave in chaves {
+                let nome = format!("{prefixo}.{chave}");
+                match (a.get(chave), b.get(chave)) {
+                    (Some(a), Some(b)) => visitar(&nome, a, b, saida),
+                    (a, b) => saida.push((
+                        nome,
+                        a.cloned().unwrap_or(Value::Null),
+                        b.cloned().unwrap_or(Value::Null),
+                    )),
+                }
+            }
+        } else {
+            saida.push((prefixo.to_string(), a.clone(), b.clone()));
+        }
+    }
+    let a = serde_json::to_value(anterior)?;
+    let b = serde_json::to_value(atual)?;
+    let mut saida = Vec::new();
+    for chave in ["policy", "notify", "agents", "roles"] {
+        visitar(chave, &a[chave], &b[chave], &mut saida);
+    }
+    Ok(saida)
+}
+
+/// Combina as seções protegidas com a configuração atual.
+pub(crate) fn aplicar_config_protegida(
+    mut atual: octryx_core::config::OctryxConfig,
+    snapshot: &octryx_core::config::OctryxConfig,
+) -> octryx_core::config::OctryxConfig {
+    atual.policy = snapshot.policy.clone();
+    atual.notify = snapshot.notify.clone();
+    atual.agents = snapshot.agents.clone();
+    atual.roles = snapshot.roles.clone();
+    atual
+}
+
+/// Carrega ou cria o snapshot de configuração da run.
+pub(crate) fn config_da_run(
+    data_dir: &Path,
+    run_id: &RunId,
+    atual: octryx_core::config::OctryxConfig,
+    nova: bool,
+) -> Result<octryx_core::config::OctryxConfig, SessionError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = data_dir.join("runs").join(run_id.as_str());
+    let path = dir.join("config.toml");
+    fs::create_dir_all(&dir).map_err(|e| {
+        SessionError::SpawnFailed(format!("falha ao criar '{}': {e}", dir.display()))
+    })?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).map_err(|e| {
+        SessionError::SpawnFailed(format!("falha nas permissões de '{}': {e}", dir.display()))
+    })?;
+    if !path.exists() {
+        if !nova {
+            warn!(run = %run_id, "run antiga sem snapshot de configuração");
+        }
+        let tmp = dir.join(format!(".config-{}", Uuid::new_v4()));
+        let content = atual.to_toml_string().map_err(|e| {
+            SessionError::SpawnFailed(format!("falha ao serializar configuração: {e}"))
+        })?;
+        let result = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            match fs::hard_link(&tmp, &path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(e) => Err(e),
+            }
+        })();
+        let _ = fs::remove_file(&tmp);
+        result.map_err(|e| {
+            SessionError::SpawnFailed(format!("falha ao gravar '{}': {e}", path.display()))
+        })?;
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        SessionError::SpawnFailed(format!("falha ao ler snapshot '{}': {e}", path.display()))
+    })?;
+    let snapshot = octryx_core::config::OctryxConfig::from_toml_str(&raw).map_err(|e| {
+        SessionError::SpawnFailed(format!("snapshot inválido '{}': {e}", path.display()))
+    })?;
+    Ok(aplicar_config_protegida(atual, &snapshot))
+}
+
 /// Caminho do arquivo `manifest.json` espelhado em `<data_dir>/runs/<run>/manifest.json`.
 pub(crate) fn manifest_file_path(data_dir: &Path, run_id: &RunId) -> PathBuf {
     data_dir
@@ -690,6 +804,79 @@ struct CapturedSessionMeta {
 }
 
 impl SessionService {
+    /// Compara ou aplica as seções protegidas da run.
+    pub(crate) async fn policy_config(
+        &self,
+        run_id: &RunId,
+        aplicar: bool,
+        esperadas: Option<&Value>,
+    ) -> Result<Value, SessionError> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        self.ensure_runs_loaded().await?;
+        let workdir = {
+            let runs = self.inner.runs.read().expect("runs rwlock poisoned");
+            let run = runs
+                .get(run_id)
+                .ok_or_else(|| SessionError::RunNotFound(run_id.clone()))?;
+            if run.status == RunStatus::Ended {
+                return Err(SessionError::InvalidParams("run encerrada".into()));
+            }
+            run.workdir.clone()
+        };
+        let atual = load_session_config(&workdir, None)?;
+        let _ = config_da_run(&self.inner.data_dir, run_id, atual.clone(), false)?;
+        let path = self
+            .inner
+            .data_dir
+            .join("runs")
+            .join(run_id.as_str())
+            .join("config.toml");
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| SessionError::SpawnFailed(format!("falha ao ler snapshot: {e}")))?;
+        let anterior = octryx_core::config::OctryxConfig::from_toml_str(&raw)
+            .map_err(|e| SessionError::SpawnFailed(format!("snapshot inválido: {e}")))?;
+        let mudancas = mudancas_protegidas(&anterior, &atual)
+            .map_err(|e| SessionError::SpawnFailed(e.to_string()))?;
+        let diferencas: Vec<Value> = mudancas
+            .iter()
+            .map(|(chave, antes, depois)| {
+                serde_json::json!({"chave": chave, "antes": antes, "depois": depois})
+            })
+            .collect();
+        if aplicar
+            && let Some(esperadas) = esperadas
+            && esperadas != &serde_json::json!(diferencas)
+        {
+            return Err(SessionError::InvalidParams(
+                "a configuração mudou; consulte novamente".into(),
+            ));
+        }
+        if aplicar && !mudancas.is_empty() {
+            let atualizado = aplicar_config_protegida(anterior, &atual);
+            let texto = atualizado
+                .to_toml_string()
+                .map_err(|e| SessionError::SpawnFailed(e.to_string()))?;
+            let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+            let result = (|| -> std::io::Result<()> {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                file.write_all(texto.as_bytes())?;
+                file.sync_all()?;
+                fs::rename(&tmp, &path)
+            })();
+            let _ = fs::remove_file(&tmp);
+            result.map_err(|e| {
+                SessionError::SpawnFailed(format!("falha ao atualizar snapshot: {e}"))
+            })?;
+        }
+        Ok(
+            serde_json::json!({"run_id":run_id, "diferencas":diferencas, "aplicado":aplicar && !mudancas.is_empty()}),
+        )
+    }
     /// Carrega o estado das runs a partir do log de eventos na primeira consulta/operação.
     pub(crate) async fn ensure_runs_loaded(&self) -> Result<(), SessionError> {
         if self.inner.runs_loaded.load(Ordering::Acquire) {
@@ -982,7 +1169,22 @@ impl SessionService {
             CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
         let pending_reviews = self.cancel_checks_and_collect_reviews(&core, &run_id).await;
 
-        let config = load_config_with_fallback(&run_snapshot.workdir, None)?;
+        let lead = self
+            .inner
+            .entries
+            .read()
+            .expect("entries rwlock")
+            .get(&run_snapshot.lead_session_id)
+            .cloned();
+        if let Some(lead) = lead {
+            self.avisar_politica(&lead).await?;
+        }
+        let config = config_da_run(
+            &self.inner.data_dir,
+            &run_id,
+            load_session_config(&run_snapshot.workdir, None)?,
+            false,
+        )?;
         let grace = Duration::from_secs(u64::from(config.pause.grace_seconds));
 
         let captured = self
@@ -1585,7 +1787,12 @@ impl SessionService {
         let lead_profile = params
             .lead_profile
             .unwrap_or_else(|| manifest.lead.profile.clone());
-        let config = load_config_with_fallback(&manifest.lead.workdir, None)?;
+        let config = config_da_run(
+            &self.inner.data_dir,
+            &params.run_id,
+            load_session_config(&manifest.lead.workdir, None)?,
+            false,
+        )?;
         if !config.agents.contains_key(&lead_profile) {
             return Err(SessionError::SpawnFailed(format!(
                 "perfil '{}' não encontrado em octryx.toml / padrões",
@@ -1593,7 +1800,12 @@ impl SessionService {
             )));
         }
         for ws in &manifest.sessions {
-            let worker_cfg = load_config_with_fallback(&ws.workdir, Some(&manifest.lead.workdir))?;
+            let worker_cfg = config_da_run(
+                &self.inner.data_dir,
+                &params.run_id,
+                load_session_config(&ws.workdir, Some(&manifest.lead.workdir))?,
+                false,
+            )?;
             if !worker_cfg.agents.contains_key(&ws.profile) {
                 return Err(SessionError::SpawnFailed(format!(
                     "perfil '{}' do worker não encontrado em octryx.toml / padrões",
@@ -1739,7 +1951,12 @@ impl SessionService {
                 continue;
             }
 
-            let worker_cfg = load_config_with_fallback(&ws.workdir, Some(&manifest.lead.workdir))?;
+            let worker_cfg = config_da_run(
+                &self.inner.data_dir,
+                &params.run_id,
+                load_session_config(&ws.workdir, Some(&manifest.lead.workdir))?,
+                false,
+            )?;
             let worker_profile_cfg = &worker_cfg.agents[&ws.profile];
             let worker_adapter =
                 self.resolve_adapter_for_profile(&ws.profile, worker_profile_cfg)?;
@@ -1880,7 +2097,7 @@ impl SessionService {
             &manifest.lead.workdir,
             &params.env,
         )
-        .await;
+        .await?;
 
         Ok(RunResumeResult {
             run_id: params.run_id,
@@ -1954,7 +2171,7 @@ impl SessionService {
         task_to_worker: &HashMap<TaskId, (SessionId, PathBuf)>,
         lead_workdir: &Path,
         inherited_env: &BTreeMap<String, String>,
-    ) {
+    ) -> Result<(), SessionError> {
         for ts in run_tasks {
             if ts.status.is_terminal() {
                 continue;
@@ -1962,10 +2179,8 @@ impl SessionService {
             let Some((worker_sid, worker_wd)) = task_to_worker.get(&ts.task_id) else {
                 continue;
             };
-            let Ok(cfg) = load_config_with_fallback(worker_wd, Some(lead_workdir)) else {
-                continue;
-            };
-
+            let cfg = load_session_config(worker_wd, Some(lead_workdir))?;
+            let cfg = config_da_run(&self.inner.data_dir, run_id, cfg, false)?;
             match ts.status {
                 TaskStatus::InProgress => {
                     self.on_round_resumed(worker_sid, &ts.task_id, &cfg);
@@ -1988,6 +2203,7 @@ impl SessionService {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     pub(crate) fn spawn_pending_cycle(
@@ -2137,7 +2353,22 @@ impl SessionService {
         )
         .await?;
 
-        let config = load_config_with_fallback(&run_snapshot.workdir, None)?;
+        let lead = self
+            .inner
+            .entries
+            .read()
+            .expect("entries rwlock")
+            .get(&run_snapshot.lead_session_id)
+            .cloned();
+        if let Some(lead) = lead {
+            self.avisar_politica(&lead).await?;
+        }
+        let config = config_da_run(
+            &self.inner.data_dir,
+            &run_id,
+            load_session_config(&run_snapshot.workdir, None)?,
+            false,
+        )?;
         let grace = Duration::from_secs(u64::from(config.pause.grace_seconds));
 
         let deferred_for_kill = if was_active { defer_kill_session } else { None };
@@ -3015,5 +3246,75 @@ mod native_lease_tests {
                 "esperava {expected} em all_sessions: {all_ids:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod config_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn compara_chaves_sem_valores() {
+        let original = octryx_core::config::OctryxConfig::default();
+        let mut alterada = original.clone();
+        assert!(
+            chaves_protegidas_alteradas(&original, &alterada)
+                .unwrap()
+                .is_empty()
+        );
+        alterada.policy.deny_patterns.clear();
+        alterada.notify.command = vec!["segredo".into()];
+        assert_eq!(
+            chaves_protegidas_alteradas(&original, &alterada).unwrap(),
+            vec!["policy.deny_patterns", "notify.command"]
+        );
+        // Nome de perfil com ponto e barra: o humano precisa ver o valor real.
+        let mut perfil = original.clone();
+        let mut novo = original.agents["claude"].clone();
+        novo.command = "outro".into();
+        perfil.agents.insert("a.b/c".into(), novo);
+        let mudancas = mudancas_protegidas(&original, &perfil).unwrap();
+        assert_eq!(mudancas.len(), 1);
+        assert_eq!(mudancas[0].0, "agents.a.b/c");
+        assert!(mudancas[0].1.is_null());
+        assert_eq!(mudancas[0].2["command"], "outro");
+    }
+
+    #[test]
+    fn snapshot_preserva_seguranca_e_rejeita_corrupcao() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunId::new("run-teste").unwrap();
+        let mut original = octryx_core::config::OctryxConfig::default();
+        original.notify.command.clear();
+        let saved = config_da_run(dir.path(), &run, original.clone(), true).unwrap();
+        let path = dir.path().join("runs/run-teste/config.toml");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let mut changed = original.clone();
+        changed.policy.deny_patterns.clear();
+        changed.notify.command = vec!["touch".into()];
+        changed.guardrails.max_minutes = original.guardrails.max_minutes + 1;
+        let loaded = config_da_run(dir.path(), &run, changed.clone(), false).unwrap();
+        assert_eq!(loaded.policy, saved.policy);
+        assert_eq!(loaded.notify, saved.notify);
+        assert_eq!(
+            loaded.guardrails.max_minutes,
+            changed.guardrails.max_minutes
+        );
+        fs::write(&path, "inválido = [").unwrap();
+        assert!(config_da_run(dir.path(), &run, changed, false).is_err());
+        fs::remove_file(path).unwrap();
+        assert!(config_da_run(dir.path(), &run, original, false).is_ok());
     }
 }

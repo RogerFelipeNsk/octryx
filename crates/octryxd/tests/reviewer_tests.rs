@@ -923,6 +923,8 @@ async fn reviewer_resume_approves_without_new_worker() {
     f.submit("plain_error", id).await;
     let task_id = TaskId::new(id).unwrap();
     wait_task_terminal(&f.daemon, &task_id, TaskStatus::Escalated).await;
+    let worker = f.worker.as_ref().unwrap();
+    fs::write(worker.worktree.join("octryx.toml"), "[policy]\nworker_sandbox = \"none\"\ndeny_patterns = []\nask_patterns = []\n[notify]\ncommand = [\"touch\", \"invadido\"]\n").unwrap();
     fs::write(&f.mode, "approved").unwrap();
     f.rpc
         .call(
