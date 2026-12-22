@@ -160,7 +160,7 @@ Octryx injects slash commands into the lead session and an MCP server (`octryx m
 
 Inside the lead harness, `/dispatch` is a slash command Octryx injects for the session. The lead fills in the task contract (`goal`, `acceptance`, `allowed_paths`, `checks`) and calls the MCP tools `create_task` and `spawn_agent`. The core validates the contract; an incomplete one is rejected with the reason.
 
-Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx/<session>`. The worktree stays after the session for a human merge.
+Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx/<session>`. The worktree starts from the lead's current `HEAD`, or from the contract's `base_ref` (commit, branch or tag) when the task sets one. The reference must already exist locally: Octryx does not run `git fetch`. Reassigning or resuming a task keeps its existing worktree. The worktree stays after the session for a human merge.
 
 ## Configuration
 
@@ -261,6 +261,8 @@ Before a worker runs a matching tool, a pre-execution hook asks the core. `[poli
 
 One exception to the harness-config rule: a plain read (`cat`, `head`, `tail`, `less`, `grep`, `rg`, …) of a Markdown file in those folders, such as `cat ~/.codex/RTK.md` from a global AGENTS.md, is allowed. A redirect, a write command, a non-Markdown file (`auth.json`, `settings.json`) or a `..` in the path keeps the deny.
 
+Claude Code sessions are stricter with `~/.claude`: they can read only their own project's memory (`projects/<project>/memory/`) and their own session's `tool-results/`, and only with the `Read`, `Grep` and `Glob` tools. A local read guard (`octryx hook claude-code ReadGuard`) checks each call without the daemon, resolves `..` and symlinks, and blocks when it fails or cannot decide (needs Claude Code 2.1.295 or newer to block on a crash or timeout). Shell commands that name `~/.claude` are blocked, but a path assembled at run time by a script is not detected. A search that starts in a folder containing `~/.claude`, such as your home directory, is blocked too.
+
 Ask opens a pending request. Decide it with:
 
 ```bash
@@ -316,7 +318,7 @@ The guardrails are not the same for every harness, because each one exposes diff
 
 | Harness | Lead | Worker | Reviewer (oneshot) |
 | --- | --- | --- | --- |
-| **Claude Code** | Static deny list (`permissions.deny`) + pre-execution hook: `[policy]` deny / ask / allow with the approval queue | OS sandbox plus the git guard | `--permission-mode plan`, tools `Read`, `Grep`, `Glob`, plus OS sandbox |
+| **Claude Code** | Static deny list (`permissions.deny`) + read guard for `~/.claude` + pre-execution hook: `[policy]` deny / ask / allow with the approval queue | OS sandbox plus the git guard | `--permission-mode plan`, tools `Read`, `Grep`, `Glob`, plus OS sandbox |
 | **Codex** | Codex `PreToolUse` hook enforces `[policy]` deny / ask / allow with the approval queue; Codex sandbox `-s workspace-write` (default, `[policy] codex_lead_sandbox`) keeps the git directory writable | PreToolUse hook enforces `[policy]`; OS sandbox plus git guard. Inside the OS sandbox Codex uses `-s danger-full-access --ask-for-approval never` | `codex exec -s read-only` plus OS sandbox |
 | **agy** | Static deny list (`--settings`) + pre-execution hook with `[policy]` and the approval queue | OS sandbox plus the git guard | `agy --mode plan` plus OS sandbox |
 | **Kiro** | `preToolUse` hook: `[policy]` deny / ask / allow with the approval queue (deny exits 2) | OS sandbox plus the git guard | Dedicated read-only agent (tools `read`, `grep`, `glob`) plus OS sandbox |

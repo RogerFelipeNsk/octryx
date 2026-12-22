@@ -12,6 +12,7 @@ fn sample_task() -> Task {
         assignee: None,
         repo: ".".to_string(),
         base_ref: "main".to_string(),
+        base_ref_explicit: false,
         goal: "Implementar módulo".to_string(),
         context: None,
         acceptance: vec!["passa nos testes".to_string()],

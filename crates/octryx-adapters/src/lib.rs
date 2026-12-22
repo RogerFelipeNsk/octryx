@@ -7,6 +7,7 @@
 mod adapter;
 mod antigravity;
 mod claude;
+mod claude_guard;
 mod codex;
 mod commands;
 mod detect;
@@ -25,7 +26,8 @@ mod trust;
 
 pub use adapter::{Adapter, HookOutput, TrustEntry, VersionCheck};
 pub use antigravity::{AGY_TESTED_VERSION, AntigravityAdapter};
-pub use claude::{CLAUDE_TESTED_VERSION, ClaudeAdapter};
+pub use claude::{CLAUDE_TESTED_VERSION, ClaudeAdapter, ClaudeConversation, claude_conversation};
+pub use claude_guard::{CLAUDE_READ_GUARD_EVENT, claude_read_guard};
 pub use codex::{CODEX_TESTED_VERSION, CodexAdapter};
 pub use detect::{Deduping, ScreenSignal, StateDetector};
 pub use error::AdapterError;

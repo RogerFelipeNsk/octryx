@@ -660,12 +660,12 @@ grace_seconds = 5
 [agents.lead_fake]
 command = "{}"
 adapter = "claude-code"
-env_allow = ["PATH", "LEAD_TOK_OUT", "LEAD_INPUT_LOG", "LEAD_AUTO_HANDOFF", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"]
+env_allow = ["PATH", "LEAD_TOK_OUT", "LEAD_ARGV_OUT", "LEAD_INPUT_LOG", "LEAD_AUTO_HANDOFF", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"]
 
 [agents.worker_fake]
 command = "{}"
 adapter = "claude-code"
-env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"]
+env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"]
 "#,
             lead_script.display(),
             worker_script.display()
@@ -689,6 +689,8 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
         let lead_input_log = data_dir.path().join("lead.log");
         let worker_tok_file = out_tmp.path().join("worker.tok");
         let worker_input_log = out_tmp.path().join("worker.log");
+        let lead_argv_file = data_dir.path().join("lead.argv");
+        let worker_argv_file = out_tmp.path().join("worker.argv");
         let path_env = std::env::var("PATH").unwrap_or_default();
 
         let env_map = serde_json::json!({
@@ -699,6 +701,8 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
             "WORKER_TOK_OUT": worker_tok_file.display().to_string(),
             "WORKER_INPUT_LOG": worker_input_log.display().to_string(),
             "WORKER_AUTO_HANDOFF": "1",
+            "LEAD_ARGV_OUT": lead_argv_file.display().to_string(),
+            "WORKER_ARGV_OUT": worker_argv_file.display().to_string(),
         });
 
         rpc.call(
@@ -794,6 +798,21 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
             .await;
         assert!(pause_resp.get("error").is_none(), "pause: {pause_resp:?}");
 
+        // Sessão nova sobe com `--session-id`; é esse id que a retomada tem de manter.
+        let argv = |raw: String| serde_json::from_str::<Vec<String>>(&raw).unwrap();
+        let value_of = |args: &[String], flag: &str| {
+            args.windows(2)
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1].clone())
+        };
+        let mut native_ids = Vec::new();
+        for file in [&lead_argv_file, &worker_argv_file] {
+            let args = argv(wait_for_file(file).await);
+            assert!(!args.iter().any(|arg| arg == "--resume"), "{args:?}");
+            native_ids.push(value_of(&args, "--session-id").expect("--session-id"));
+            fs::write(file, "").unwrap();
+        }
+
         // Limpa arquivos de token/log antes da retomada para capturar os novos.
         fs::write(&lead_tok_file, "").unwrap();
         fs::write(&worker_tok_file, "").unwrap();
@@ -820,6 +839,20 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
         let new_lead_tok = wait_for_file(&lead_tok_file).await;
         let new_worker_tok = wait_for_file(&worker_tok_file).await;
         assert_ne!(new_worker_tok, worker_tok);
+
+        // Lead e worker Claude retomam só com `--resume <id>`, mantendo o id nativo.
+        for ((file, native), session) in [&lead_argv_file, &worker_argv_file]
+            .into_iter()
+            .zip(&native_ids)
+            .zip(&resumed.sessions)
+        {
+            let args = argv(wait_for_file(file).await);
+            assert_eq!(value_of(&args, "--resume").as_ref(), Some(native));
+            assert!(!args.iter().any(|arg| arg == "--session-id"), "{args:?}");
+            assert!(!args.iter().any(|arg| arg == "--fork-session"), "{args:?}");
+            let info = daemon.sessions().get(session).await.unwrap();
+            assert_eq!(info.native_session_id.as_ref(), Some(native));
+        }
 
         // Worktree intacto.
         assert_eq!(

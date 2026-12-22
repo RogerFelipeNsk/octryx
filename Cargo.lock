@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-adapters"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "octryx-core",
  "regex",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-bus"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "futures",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-checks"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "globset",
  "octryx-core",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "globset",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-pty"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nix 0.32.0",
  "octryx-core",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "octryxd"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",

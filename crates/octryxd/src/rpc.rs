@@ -71,6 +71,7 @@ struct RpcNotification {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateTaskParams {
+    #[serde(deserialize_with = "Task::deserialize_request")]
     task: Task,
 }
 

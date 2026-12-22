@@ -597,6 +597,7 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
             assignee: None,
             repo: repo.display().to_string(),
             base_ref: "main".to_string(),
+            base_ref_explicit: false,
             goal: "continue after a guardrail".to_string(),
             context: None,
             acceptance: vec!["preserve both files".to_string()],
@@ -785,6 +786,7 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
             assignee: None,
             repo: repo.display().to_string(),
             base_ref: "main".to_string(),
+            base_ref_explicit: false,
             goal: "continue in a new worktree if the previous one disappeared".to_string(),
             context: None,
             acceptance: vec!["reassignment succeeds".to_string()],
@@ -1187,4 +1189,148 @@ async fn profile_model_and_effort_reach_the_harness_command() {
     let message = refused["error"]["message"].as_str().unwrap();
     assert!(message.contains("não aceita `model`"), "{message}");
     daemon.shutdown().await.unwrap();
+}
+
+/// `base_ref` explícito decide de onde o worktree parte; omitido, vale o HEAD do lead.
+#[tokio::test]
+async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let data_dir = TempDir::new().unwrap();
+        let repo_tmp = TempDir::new().unwrap();
+        let repo = repo_tmp.path();
+        init_git_repo_with_commit(repo);
+        let script = repo.join("agent_fake.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\n[ -n \"$LEAD_TOK_OUT\" ] && printf %s \"$OCTRYX_SESSION_TOKEN\" > \"$LEAD_TOK_OUT\"\nsleep 30\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            repo.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[agents.lead]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "--quiet", "-m", "config"]);
+        let main_commit = git_in(repo, &["rev-parse", "HEAD"]);
+        git_in(repo, &["tag", "-a", "v1", "-m", "v1"]);
+        git_in(repo, &["checkout", "--quiet", "-b", "feature"]);
+        git_in(
+            repo,
+            &["commit", "--quiet", "--allow-empty", "-m", "feature"],
+        );
+        let lead_head = git_in(repo, &["rev-parse", "HEAD"]);
+        assert_ne!(main_commit, lead_head);
+
+        let daemon = start_daemon(DaemonConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            rebuild_projections: false,
+        })
+        .await
+        .unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let token_path = data_dir.path().join("lead.token");
+        let lead = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "lead", "role": "lead", "workdir": repo,
+                    "session_id": "lead-base",
+                    "env": {"PATH": std::env::var("PATH").unwrap_or_default(),
+                            "LEAD_TOK_OUT": token_path},
+                    "cols": 80, "rows": 24,
+                }),
+            )
+            .await;
+        assert!(lead.get("error").is_none(), "{lead:?}");
+        let token = wait_for_file(&token_path).await;
+
+        let cases = [
+            ("TASK-OMITTED", None, &lead_head),
+            ("TASK-MAIN", Some("main"), &main_commit),
+            ("TASK-TAG", Some("v1"), &main_commit),
+            ("TASK-SHA", Some(main_commit.as_str()), &main_commit),
+            ("TASK-FEATURE", Some("feature"), &lead_head),
+        ];
+        for (id, base_ref, expected) in cases {
+            let mut task = serde_json::json!({
+                "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
+            });
+            if let Some(base_ref) = base_ref {
+                task["base_ref"] = base_ref.into();
+            }
+            let created = rpc
+                .call(
+                    METHOD_AGENT_TASK_CREATE,
+                    serde_json::json!({"token": token, "task": task}),
+                )
+                .await;
+            assert!(created.get("error").is_none(), "{id}: {created:?}");
+            // A diferença entre omitido e explícito vem do log de eventos, não da memória.
+            daemon.bus().recover_task_projections(true).await.unwrap();
+            let spawned = rpc
+                .call(
+                    METHOD_AGENT_SPAWN,
+                    serde_json::json!({"token": token, "profile": "worker", "task_id": id}),
+                )
+                .await;
+            assert!(spawned.get("error").is_none(), "{id}: {spawned:?}");
+            let spawned: AgentSpawnResult =
+                serde_json::from_value(spawned["result"].clone()).unwrap();
+            assert_eq!(
+                &git_in(&spawned.worktree, &["rev-parse", "HEAD"]),
+                expected,
+                "{id}"
+            );
+            daemon
+                .sessions()
+                .kill(&spawned.session_id, Some(100))
+                .await
+                .unwrap();
+        }
+
+        let refs = |repo: &Path| git_in(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let worktrees = |repo: &Path| git_in(repo, &["worktree", "list", "--porcelain"]);
+        let (refs_before, worktrees_before) = (refs(repo), worktrees(repo));
+        let folders = || {
+            fs::read_dir(data_dir.path().join("worktrees"))
+                .unwrap()
+                .count()
+        };
+        let folders_before = folders();
+        for (id, base_ref) in [
+            ("TASK-MISSING", "nao-existe"),
+            ("TASK-OPTION", "--detach"),
+            ("TASK-SPACE-OPTION", " -f"),
+            ("TASK-EMPTY", ""),
+            ("TASK-RANGE", "main..feature"),
+        ] {
+            rpc.call(
+                METHOD_AGENT_TASK_CREATE,
+                serde_json::json!({"token": token, "task": {
+                    "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
+                    "base_ref": base_ref,
+                }}),
+            )
+            .await;
+            let failed = rpc
+                .call(
+                    METHOD_AGENT_SPAWN,
+                    serde_json::json!({"token": token, "profile": "worker", "task_id": id}),
+                )
+                .await;
+            let message = failed["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("base_ref"), "{id}: {failed:?}");
+            assert_eq!(refs(repo), refs_before, "{id}");
+            assert_eq!(worktrees(repo), worktrees_before, "{id}");
+            assert_eq!(folders(), folders_before, "{id}");
+        }
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }

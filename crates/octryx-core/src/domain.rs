@@ -54,6 +54,12 @@ pub struct Task {
     pub repo: String,
     #[serde(default = "default_base_ref")]
     pub base_ref: String,
+    /// Quem criou a task informou `base_ref`. Sem isso, `base_ref` é só o padrão dos diffs e o
+    /// worktree parte do `HEAD` do lead. Quem preenche é [`Task::deserialize_request`]; contratos
+    /// gravados antes deste campo carregam como omitido.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(skip)]
+    pub base_ref_explicit: bool,
     pub goal: String,
     #[serde(default)]
     pub context: Option<String>,
@@ -66,6 +72,25 @@ pub struct Task {
 }
 
 impl Task {
+    /// Lê o contrato de um pedido de criação, registrando se `base_ref` veio preenchido.
+    /// Para usar com `#[serde(deserialize_with)]` nos parâmetros da API.
+    pub fn deserialize_request<'de, D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let explicit = value.get("base_ref").is_some();
+        let mut task: Self = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        task.base_ref_explicit = explicit;
+        Ok(task)
+    }
+
+    /// Referência de onde o worktree deve partir, só quando informada na criação.
+    #[must_use]
+    pub fn requested_base_ref(&self) -> Option<&str> {
+        self.base_ref_explicit.then_some(self.base_ref.as_str())
+    }
+
     /// Valida todas as regras do contrato e retorna todos os problemas encontrados.
     pub fn validate(&self) -> Result<(), TaskValidationError> {
         let mut errors = Vec::new();

@@ -15,6 +15,7 @@ fn valid_task() -> Task {
         assignee: Some(Participant::agent("codex-1").unwrap()),
         repo: ".".to_string(),
         base_ref: "main".to_string(),
+        base_ref_explicit: false,
         goal: "Adicionar retry exponencial no client HTTP".to_string(),
         context: Some("Timeouts intermitentes".to_string()),
         acceptance: vec!["retry com backoff exponencial".to_string()],
@@ -167,6 +168,7 @@ fn task_validation_checks_every_rule_and_accumulates_errors() {
         assignee: None,
         repo: ".".to_string(),
         base_ref: "main".to_string(),
+        base_ref_explicit: false,
         goal: "   ".to_string(),
         context: None,
         acceptance: vec!["".to_string()],
@@ -376,4 +378,44 @@ fn versioned_schemas_are_up_to_date() {
             filename
         );
     }
+}
+
+#[test]
+fn base_ref_presence_is_kept_from_request_to_stored_contract() {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        #[serde(deserialize_with = "Task::deserialize_request")]
+        task: Task,
+    }
+    let request = |extra: serde_json::Value| -> Result<Task, serde_json::Error> {
+        let mut task = serde_json::json!({
+            "id": "TASK-1", "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
+        });
+        task.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value::<Request>(serde_json::json!({ "task": task })).map(|r| r.task)
+    };
+
+    let omitted = request(serde_json::json!({})).unwrap();
+    assert_eq!(omitted.base_ref, "main");
+    assert_eq!(omitted.requested_base_ref(), None);
+    let explicit = request(serde_json::json!({"base_ref": "main"})).unwrap();
+    assert_eq!(explicit.requested_base_ref(), Some("main"));
+    // Quem pede não controla a marca.
+    let forged = request(serde_json::json!({"base_ref_explicit": true})).unwrap();
+    assert_eq!(forged.requested_base_ref(), None);
+    assert!(request(serde_json::json!({"base_ref": null})).is_err());
+    assert!(request(serde_json::json!({"desconhecido": 1})).is_err());
+
+    for task in [&omitted, &explicit] {
+        let stored: Task = serde_json::from_value(serde_json::to_value(task).unwrap()).unwrap();
+        assert_eq!(&stored, task);
+    }
+    // O contrato gravado pela 0.1.3 trazia sempre `base_ref`, mesmo omitido no pedido.
+    let mut legacy = serde_json::to_value(&omitted).unwrap();
+    assert!(legacy.get("base_ref_explicit").is_none());
+    legacy["base_ref"] = "main".into();
+    let legacy: Task = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.requested_base_ref(), None);
 }

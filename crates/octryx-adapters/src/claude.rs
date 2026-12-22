@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::sandbox::{SandboxPath, claude_json_state_regex};
 
 use crate::adapter::{Adapter, HookOutput, TrustEntry, VersionCheck};
+use crate::claude_guard::{CLAUDE_READ_GUARD_EVENT, READ_GUARD_MATCHER, memory_project_slug};
 use crate::commands::{COMMANDS, claude_command_markdown};
 use crate::detect::{Deduping, StateDetector};
 use crate::error::AdapterError;
@@ -42,7 +43,18 @@ const HOOK_EVENTS: &[&str] = &[
 
 const PRETOOL_MATCHER: &str = "Bash|Edit|Write|MultiEdit";
 
+/// Prazo, em segundos, do guarda de leitura: roda local, sem daemon.
+const READ_GUARD_TIMEOUT_SECS: u64 = 10;
+
+/// Faz o Claude ler `@arquivo` com a tool Read. Sem isto a menção entra no contexto sem passar
+/// por hook nenhum, inclusive em texto injetado na sessão.
+const DISABLE_FILE_MENTIONS_ENV: &str = "CLAUDE_CODE_DISABLE_FILE_MENTIONS";
+
 /// Padrões destrutivos de `[policy]` expressáveis na sintaxe `permissions.deny`.
+///
+/// Não há `Read(~/.claude/**)`: deny vence allow e bloquearia também a memória do projeto e os
+/// `tool-results` da sessão. Os itens conhecidos são negados aqui (vale também para `cat` e afins
+/// no Bash); o resto de `~/.claude` fica com o guarda de leitura (`claude_guard`).
 const CLAUDE_DENY_RULES: &[&str] = &[
     "Bash(git push *)",
     "Bash(git reset --hard *)",
@@ -51,7 +63,37 @@ const CLAUDE_DENY_RULES: &[&str] = &[
     "Bash(git filter-branch *)",
     "Bash(git filter-repo *)",
     "Bash(sudo *)",
-    "Read(~/.claude/**)",
+    "Read(~/.claude/.*)",
+    "Read(~/.claude/*.json)",
+    "Read(~/.claude/*.json.*)",
+    "Read(~/.claude/*.jsonl)",
+    "Read(~/.claude/*.md)",
+    "Read(~/.claude/agents/**)",
+    "Read(~/.claude/backups/**)",
+    "Read(~/.claude/cache/**)",
+    "Read(~/.claude/commands/**)",
+    "Read(~/.claude/debug/**)",
+    "Read(~/.claude/downloads/**)",
+    "Read(~/.claude/file-history/**)",
+    "Read(~/.claude/hooks/**)",
+    "Read(~/.claude/ide/**)",
+    "Read(~/.claude/image-cache/**)",
+    "Read(~/.claude/paste-cache/**)",
+    "Read(~/.claude/plans/**)",
+    "Read(~/.claude/plugins/**)",
+    "Read(~/.claude/rules/**)",
+    "Read(~/.claude/session-env/**)",
+    "Read(~/.claude/sessions/**)",
+    "Read(~/.claude/shell-snapshots/**)",
+    "Read(~/.claude/skills/**)",
+    "Read(~/.claude/state/**)",
+    "Read(~/.claude/statsig/**)",
+    "Read(~/.claude/tasks/**)",
+    "Read(~/.claude/teams/**)",
+    "Read(~/.claude/telemetry/**)",
+    "Read(~/.claude/todos/**)",
+    "Read(~/.claude/projects/*/*.jsonl)",
+    "Read(~/.claude/projects/*/*/subagents/**)",
     "Edit(~/.claude/**)",
     "Read(~/.codex/**)",
     "Edit(~/.codex/**)",
@@ -111,6 +153,10 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn prepare(&self, spec: &SessionSpec) -> Result<SpawnPlan, AdapterError> {
+        let resuming = matches!(
+            claude_conversation(&spec.extra_args),
+            ClaudeConversation::Resumed(_)
+        );
         let native = spec
             .native_session_id
             .clone()
@@ -118,6 +164,7 @@ impl Adapter for ClaudeAdapter {
         debug!(
             session = %spec.session_id,
             native = %native,
+            resuming,
             role = ?spec.role,
             "plano claude-code"
         );
@@ -125,7 +172,12 @@ impl Adapter for ClaudeAdapter {
         let session = spec.session_id.as_str();
         let hook_timeout =
             crate::spec::pre_exec_hook_timeout_secs(crate::spec::approval_timeout_seconds(spec));
-        let settings = settings_json(session, &spec.octryx_bin, hook_timeout)?;
+        let settings = settings_json(
+            session,
+            &spec.octryx_bin,
+            hook_timeout,
+            memory_project_slug(&spec.workdir).as_deref(),
+        )?;
         let mcp = mcp_json(session, &bin, spec.mcp_timeout_secs);
         let plugin = plugin_json(session);
         let mut files = vec![
@@ -150,9 +202,11 @@ impl Adapter for ClaudeAdapter {
             "--strict-mcp-config".to_string(),
             "--plugin-dir".to_string(),
             spec.session_dir.join("plugin").display().to_string(),
-            "--session-id".to_string(),
-            native,
         ];
+        if !resuming {
+            args.push("--session-id".to_string());
+            args.push(native);
+        }
         let own_prompt = spec.extra_args.iter().any(|arg| {
             arg == "--system-prompt"
                 || arg == "--append-system-prompt"
@@ -167,10 +221,12 @@ impl Adapter for ClaudeAdapter {
         }
         debug!(session = %spec.session_id, token_env = %spec.token_env, "token de sessão será inserido pelo launcher");
         args.extend(spec.extra_args.iter().cloned());
+        let mut env = crate::plan::token_and_shell_env(&spec.token_env);
+        env.insert(DISABLE_FILE_MENTIONS_ENV.to_string(), "1".to_string());
         Ok(SpawnPlan {
             program: "claude".to_string(),
             args,
-            env: crate::plan::token_and_shell_env(&spec.token_env),
+            env,
             files,
             git_exclude: Vec::new(),
             warnings: Vec::new(),
@@ -253,6 +309,54 @@ impl Adapter for ClaudeAdapter {
     }
 }
 
+/// Conversa que os argumentos do Claude pedem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeConversation {
+    /// Conversa nova (ou cópia com `--fork-session`): o Octryx escolhe o id com `--session-id`.
+    New,
+    /// `--resume`/`--continue`: o Claude recusa `--session-id`. Traz o id quando é conhecido
+    /// (`--continue` e `--resume` sem valor deixam a escolha para o Claude).
+    Resumed(Option<String>),
+}
+
+/// Lê `--resume`/`-r` e `--continue`/`-c` nos argumentos passados ao Claude, até um `--`.
+#[must_use]
+pub fn claude_conversation(args: &[String]) -> ClaudeConversation {
+    let options: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--")
+        .collect();
+    if options.contains(&"--fork-session") {
+        return ClaudeConversation::New;
+    }
+    let mut continued = false;
+    for (index, arg) in options.iter().enumerate() {
+        let inline = arg
+            .strip_prefix("--resume=")
+            .or_else(|| arg.strip_prefix("-r").filter(|value| !value.is_empty()));
+        if let Some(id) = inline {
+            return ClaudeConversation::Resumed(session_uuid(id));
+        }
+        if matches!(*arg, "--resume" | "-r") {
+            return ClaudeConversation::Resumed(
+                options.get(index + 1).and_then(|v| session_uuid(v)),
+            );
+        }
+        continued |= matches!(*arg, "--continue" | "-c");
+    }
+    if continued {
+        ClaudeConversation::Resumed(None)
+    } else {
+        ClaudeConversation::New
+    }
+}
+
+/// `--resume` também aceita um termo de busca; só um UUID é id de conversa.
+fn session_uuid(value: &str) -> Option<String> {
+    Uuid::parse_str(value).ok().map(|_| value.to_string())
+}
+
 fn session_file(path: &str, contents: String) -> PlannedFile {
     PlannedFile {
         location: FileLocation::SessionDir,
@@ -266,6 +370,7 @@ fn settings_json(
     session_id: &str,
     bin: &Path,
     pre_exec_timeout_secs: u64,
+    memory_project: Option<&str>,
 ) -> Result<String, AdapterError> {
     let mut hooks = serde_json::Map::new();
     for event in HOOK_EVENTS {
@@ -286,10 +391,25 @@ fn settings_json(
             hook_cmd.insert("timeout".to_string(), json!(pre_exec_timeout_secs));
         }
         group.insert("hooks".to_string(), json!([Value::Object(hook_cmd)]));
-        hooks.insert(
-            (*event).to_string(),
-            Value::Array(vec![Value::Object(group)]),
-        );
+        let mut groups = vec![Value::Object(group)];
+        if *event == "PreToolUse" {
+            // O slug só tem letras, dígitos e `-`: não precisa de aspas.
+            let guard = format!(
+                "{} hook claude-code {CLAUDE_READ_GUARD_EVENT} {}",
+                shell_quote(&bin.display().to_string()),
+                memory_project.unwrap_or_default()
+            );
+            groups.push(json!({
+                "matcher": READ_GUARD_MATCHER,
+                "hooks": [{
+                    "type": "command",
+                    "command": guard.trim_end(),
+                    "timeout": READ_GUARD_TIMEOUT_SECS,
+                    "onFailure": "block",
+                }],
+            }));
+        }
+        hooks.insert((*event).to_string(), Value::Array(groups));
     }
     let mut root = serde_json::Map::new();
     root.insert("_octryx".to_string(), Value::String(session_id.to_string()));

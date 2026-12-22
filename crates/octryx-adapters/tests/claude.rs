@@ -71,7 +71,13 @@ fn spawn_plan_writes_only_session_dir() {
         plan.env.get("SHELL").map(String::as_str),
         Some(octryx_adapters::explicit_shell().as_str())
     );
-    assert_eq!(plan.env.len(), 2);
+    assert_eq!(
+        plan.env
+            .get("CLAUDE_CODE_DISABLE_FILE_MENTIONS")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(plan.env.len(), 3);
     assert_eq!(
         &plan.args[plan.args.len() - 2..],
         ["--permission-mode".to_string(), "manual".to_string()]
@@ -578,4 +584,124 @@ fn role_briefing_goes_to_append_system_prompt_unless_profile_sets_one() {
     own.extra_args = vec!["--append-system-prompt=meu".into()];
     let plan = adapter.prepare(&own).unwrap();
     assert!(!plan.args.iter().any(|a| a == "--append-system-prompt"));
+}
+
+fn claude_command_line(extra: &[&str]) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut spec = spec(tmp.path(), &tmp.path().join("session"));
+    spec.extra_args = extra.iter().map(ToString::to_string).collect();
+    ClaudeAdapter::new().prepare(&spec).unwrap().args
+}
+
+/// O Claude Code recusa `--session-id` junto de `--resume` ou `--continue`: vale a linha de
+/// comando final, com `resume_args` nos `extra_args` como o daemon faz na retomada.
+#[test]
+fn resumed_command_line_has_only_the_resume_flag() {
+    for role in [SessionRole::Lead, SessionRole::Worker] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = spec(tmp.path(), &tmp.path().join("session"));
+        spec.role = role;
+        let adapter = ClaudeAdapter::new();
+        spec.extra_args = adapter.resume_args("session-1").unwrap();
+        let args = adapter.prepare(&spec).unwrap().args;
+        assert!(!args.iter().any(|a| a == "--session-id"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--fork-session"), "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--resume").count(), 1);
+        assert_eq!(&args[args.len() - 2..], ["--resume", "session-1"]);
+    }
+}
+
+#[test]
+fn user_resume_and_continue_flags_drop_session_id() {
+    for extra in [
+        &["--resume", "abc"][..],
+        &["--resume=abc"],
+        &["--resume"],
+        &["-r", "abc"],
+        &["-rabc"],
+        &["--continue"],
+        &["-c"],
+        &["--model", "opus", "-c"],
+    ] {
+        let args = claude_command_line(extra);
+        assert!(
+            !args.iter().any(|a| a == "--session-id"),
+            "{extra:?}: {args:?}"
+        );
+        assert!(args.ends_with(&extra.iter().map(ToString::to_string).collect::<Vec<_>>()));
+    }
+}
+
+#[test]
+fn new_or_forked_session_keeps_session_id() {
+    for extra in [
+        &[][..],
+        &["--model", "opus"],
+        // Depois de `--` é prompt, não opção.
+        &["--", "--resume"],
+        // Com `--fork-session` o Claude aceita (e usa) o id informado.
+        &["--resume", "abc", "--fork-session"],
+    ] {
+        let args = claude_command_line(extra);
+        assert!(
+            args.windows(2).any(|w| w == ["--session-id", "session-1"]),
+            "{extra:?}: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn settings_open_no_broad_claude_read_and_install_fail_closed_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workdir = tmp.path().join("meu_repo.x");
+    fs::create_dir_all(workdir.join(".git")).unwrap();
+    let plan = ClaudeAdapter::new()
+        .prepare(&spec(&workdir, &tmp.path().join("session")))
+        .unwrap();
+    let settings = plan
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("claude-settings.json"))
+        .unwrap();
+    let settings: Value = serde_json::from_str(&settings.contents).unwrap();
+
+    let deny: Vec<&str> = settings["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    // Deny vence allow: estas duas formas fechariam também a memória e os tool-results.
+    assert!(!deny.contains(&"Read(~/.claude/**)"));
+    assert!(!deny.contains(&"Read(~/.claude/projects/**)"));
+    for rule in [
+        "Edit(~/.claude/**)",
+        "Read(~/.claude/.*)",
+        "Read(~/.claude/*.json)",
+        "Read(~/.claude/*.jsonl)",
+        "Read(~/.claude/projects/*/*.jsonl)",
+        "Read(~/.codex/**)",
+        "Read(~/.gemini/**)",
+        "Read(~/.cursor/**)",
+    ] {
+        assert!(deny.contains(&rule), "{rule}");
+    }
+
+    let guard = &settings["hooks"]["PreToolUse"][1];
+    let tools: Vec<&str> = guard["matcher"].as_str().unwrap().split('|').collect();
+    for tool in ["Read", "Grep", "Glob", "Bash"] {
+        assert!(tools.contains(&tool), "{tool}");
+    }
+    assert_eq!(guard["hooks"][0]["onFailure"], "block");
+    let slug: String = fs::canonicalize(&workdir)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    assert_eq!(
+        guard["hooks"][0]["command"],
+        format!("'/opt/octryx bin' hook claude-code ReadGuard {slug}")
+    );
 }

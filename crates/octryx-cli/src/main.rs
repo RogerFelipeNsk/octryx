@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use octryx_adapters::{HookOutput, adapter_for_harness};
+use octryx_adapters::{
+    CLAUDE_READ_GUARD_EVENT, HookOutput, adapter_for_harness, claude_read_guard,
+};
 use octryx_core::api::{
     ApprovalDecideParams, ApprovalListResult, ApprovalRequest, HookReportParams, HookReportResult,
     METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_HOOK_REPORT, METHOD_RUN_END,
@@ -353,8 +355,12 @@ async fn main() -> Result<()> {
                 let raw = fs::read_to_string(&file).with_context(|| {
                     format!("falha ao ler arquivo de task '{}'", file.display())
                 })?;
-                let task: Task = serde_json::from_str(&raw)
+                let task: Value = serde_json::from_str(&raw)
                     .with_context(|| format!("JSON inválido em '{}'", file.display()))?;
+                // Só confere o contrato: o daemon recebe o JSON como está no arquivo, porque
+                // `base_ref` omitido e `"main"` explícito têm efeitos diferentes.
+                serde_json::from_value::<Task>(task.clone())
+                    .with_context(|| format!("contrato inválido em '{}'", file.display()))?;
                 let res = client
                     .call("task.create", serde_json::json!({ "task": task }))
                     .await?;
@@ -1162,6 +1168,14 @@ async fn run_hook(
     event: String,
     rest: Vec<String>,
 ) -> Result<()> {
+    if event == CLAUDE_READ_GUARD_EVENT {
+        // Local e fechado: qualquer erro nega. Exit 2 bloqueia a tool no Claude Code.
+        if let Err(reason) = run_read_guard(&harness, &event, &rest) {
+            eprintln!("{reason}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     match run_hook_inner(data_dir, json, harness, event, rest).await {
         Ok(output) => {
             emit_hook_output(&output);
@@ -1175,6 +1189,12 @@ async fn run_hook(
             Ok(())
         }
     }
+}
+
+fn run_read_guard(harness: &str, event: &str, rest: &[String]) -> Result<(), String> {
+    let payload = hook_payload(harness, event, &[]).map_err(|err| format!("{err:#}"))?;
+    let home = std::env::var_os("HOME").ok_or("octryx hook: HOME ausente")?;
+    claude_read_guard(&payload, Path::new(&home), rest.first().map(String::as_str))
 }
 
 async fn run_hook_inner(

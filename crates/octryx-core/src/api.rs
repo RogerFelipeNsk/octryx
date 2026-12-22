@@ -564,6 +564,7 @@ pub struct AgentTaskCreateParams {
     /// Token do lead.
     pub token: String,
     /// Contrato da task.
+    #[serde(deserialize_with = "Task::deserialize_request")]
     pub task: Task,
 }
 
