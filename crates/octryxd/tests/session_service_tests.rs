@@ -174,6 +174,7 @@ env_allow = ["PATH", "ENV_DUMP", "TOKEN_DUMP", "ALLOWED_VAR"]
             cols: 80,
             rows: 24,
             managed_worktree: false,
+            no_sandbox: false,
         })
         .await
         .unwrap();
@@ -400,6 +401,7 @@ env_allow = ["PATH"]
             cols: 80,
             rows: 24,
             managed_worktree: false,
+            no_sandbox: false,
         })
         .await
         .unwrap();

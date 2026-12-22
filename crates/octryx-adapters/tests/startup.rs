@@ -90,6 +90,19 @@ fn claude_recognizes_repository_trust() {
 }
 
 #[test]
+fn claude_recognizes_folder_wording_of_the_repository_trust() {
+    // O 2.1.356 pergunta "Trust this folder?" com o mesmo layout e "No, exit" como padrão.
+    let mut screen = load_screen("claude-repository-trust.txt");
+    for row in &mut screen.rows {
+        *row = row.replace("Trust this repository?", "Trust this folder?");
+    }
+    let mut detector = ClaudeAdapter::new().detector(&spec());
+    let dialog = detector.on_startup_screen(&screen).expect("modal");
+    assert_eq!(dialog.kind, StartupDialogKind::FolderTrust);
+    assert_eq!(dialog.response, b"\x1b[B\r");
+}
+
+#[test]
 fn codex_recognizes_update_then_folder_trust_and_ignores_idle() {
     let spec = spec();
     let mut detector = CodexAdapter::new().detector(&spec);

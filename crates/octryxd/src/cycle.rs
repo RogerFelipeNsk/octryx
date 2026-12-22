@@ -159,6 +159,7 @@ fn prepare_cycle_sandbox(
         kind,
         workdir: &params.workdir,
         git: None,
+        lead_git: None,
         home: &home,
         tmpdir,
         adapter,
@@ -169,6 +170,7 @@ fn prepare_cycle_sandbox(
         data_dir: &params.data_dir,
     });
     let profile_tag = match kind {
+        SandboxKind::Lead => "lead",
         SandboxKind::Worker => "worker",
         SandboxKind::Reviewer => "reviewer",
         SandboxKind::Checks => "checks",
@@ -2158,10 +2160,10 @@ mod sandbox_tests {
             &[],
             false,
         ) {
-            Ok(_) => panic!("checks_network=deny deveria falhar quando sandbox está ausente"),
+            Ok(_) => panic!("checks deveria falhar quando sandbox está ausente"),
             Err(err) => err,
         };
-        assert!(err.contains("checks_network=deny"), "{err}");
+        assert!(err.contains("worker_sandbox=auto"), "{err}");
     }
 
     /// `kiro-cli` falso para o revisor: confere os args medidos e o agente só leitura gerado

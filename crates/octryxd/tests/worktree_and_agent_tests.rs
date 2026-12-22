@@ -1080,6 +1080,7 @@ with open(path, "w") as f:
                 cols: 80,
                 rows: 24,
                 managed_worktree: true,
+                no_sandbox: false,
             },
             adapter,
         )

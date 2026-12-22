@@ -701,6 +701,7 @@ env_allow = ["PATH", "LEAD_TOK_OUT"]
                             profile: "lead_fake".to_string(),
                             workdir: repo.to_path_buf(),
                             managed_worktree: false,
+                            lead_no_sandbox: false,
                         })
                         .unwrap(),
                     )

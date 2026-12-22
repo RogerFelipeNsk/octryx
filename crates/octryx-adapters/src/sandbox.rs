@@ -41,12 +41,37 @@ pub struct LandlockRules {
     pub deny_network: bool,
 }
 
+const LEAD_BUILD_CACHES: &[&str] = &[
+    ".gradle/caches",
+    ".gradle/wrapper",
+    ".gradle/daemon",
+    ".gradle/native",
+    ".m2/repository",
+    "go/pkg/mod",
+    ".bun/install/cache",
+    ".yarn/berry/cache",
+    "Library/pnpm/store",
+    ".local/share/pnpm/store",
+];
+
 /// Processo que receberá o perfil.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxKind {
+    Lead,
     Worker,
     Reviewer,
     Checks,
+}
+
+/// Diretórios Git liberados para escrita pelo lead (exceto `hooks/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeadGitDirs {
+    /// Raiz do repositório ou worktree Git do lead.
+    pub repo_root: PathBuf,
+    /// Diretório Git comum (`--git-common-dir`).
+    pub common_dir: PathBuf,
+    /// Diretório Git privado do worktree ligado (`--git-dir`), quando difere de `common_dir`.
+    pub private_dir: Option<PathBuf>,
 }
 
 /// Forma de conceder acesso de escrita a um caminho de estado do adapter.
@@ -81,6 +106,8 @@ pub struct SandboxSpec {
     pub kind: SandboxKind,
     pub workdir: PathBuf,
     pub git: Option<GitWriteSet>,
+    /// Diretórios Git do lead (usado apenas em `SandboxKind::Lead`).
+    pub lead_git: Option<LeadGitDirs>,
     pub home: PathBuf,
     pub tmp_dirs: Vec<PathBuf>,
     pub state_dirs: Vec<SandboxPath>,
@@ -101,10 +128,28 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     writable.push((PathBuf::from("/private/var/folders"), false));
     writable.extend(spec.tmp_dirs.iter().cloned().map(|path| (path, false)));
 
-    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Checks) {
-        writable.push((spec.workdir.clone(), false));
+    match spec.kind {
+        SandboxKind::Worker | SandboxKind::Checks => {
+            writable.push((spec.workdir.clone(), false));
+        }
+        SandboxKind::Lead => {
+            if let Some(lead_git) = &spec.lead_git {
+                writable.push((lead_git.repo_root.clone(), false));
+                writable.push((absolute_path(&spec.workdir, &lead_git.common_dir), false));
+                if let Some(private_dir) = &lead_git.private_dir {
+                    writable.push((absolute_path(&spec.workdir, private_dir), false));
+                }
+            } else {
+                writable.push((spec.workdir.clone(), false));
+            }
+        }
+        SandboxKind::Reviewer => {}
     }
-    if let Some(git) = &spec.git {
+    if matches!(
+        spec.kind,
+        SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks
+    ) && let Some(git) = &spec.git
+    {
         if git.unmanaged {
             tracing::warn!(path = %git.common_dir.display(), "worktree Git não gerenciada: liberando o diretório Git inteiro");
         }
@@ -119,6 +164,11 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     ] {
         writable.push((spec.home.join(cache), false));
     }
+    if spec.kind == SandboxKind::Lead {
+        for cache in LEAD_BUILD_CACHES {
+            writable.push((spec.home.join(cache), false));
+        }
+    }
     writable.extend(
         spec.extra_writable
             .iter()
@@ -129,7 +179,10 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     for (path, literal) in writable {
         push_allow(&mut out, &path, literal)?;
     }
-    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Reviewer) {
+    if matches!(
+        spec.kind,
+        SandboxKind::Lead | SandboxKind::Worker | SandboxKind::Reviewer
+    ) {
         for path in &spec.state_dirs {
             match path {
                 SandboxPath::Subpath(path) => push_allow(&mut out, path, false)?,
@@ -169,8 +222,26 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
             push_allow(&mut out, &path, literal)?;
         }
     }
-    for path in &spec.deny_read {
-        push_read_deny(&mut out, path)?;
+    // O lead grava no git dir comum e no privado do worktree, mas nunca em `hooks/`.
+    if spec.kind == SandboxKind::Lead
+        && let Some(lead_git) = &spec.lead_git
+    {
+        let common_dir = absolute_path(&spec.workdir, &lead_git.common_dir);
+        push_deny(&mut out, &common_dir.join("hooks"))?;
+        if let Some(private_dir) = &lead_git.private_dir {
+            push_deny(
+                &mut out,
+                &absolute_path(&spec.workdir, private_dir).join("hooks"),
+            )?;
+        }
+    }
+    match spec.kind {
+        SandboxKind::Lead => {}
+        SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => {
+            for path in &spec.deny_read {
+                push_read_deny(&mut out, path)?;
+            }
+        }
     }
     if spec.deny_network && spec.kind == SandboxKind::Checks {
         out.push_str("(deny network*)\n");
@@ -180,21 +251,46 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
 
 /// Gera permissões Landlock com a mesma entrada usada para o perfil Seatbelt.
 pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std::io::Error> {
-    let mut read = cover(Path::new("/"), &spec.deny_read)?;
+    let mut read = match spec.kind {
+        SandboxKind::Lead => cover(Path::new("/"), &[])?,
+        SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => {
+            cover(Path::new("/"), &spec.deny_read)?
+        }
+    };
 
     let mut roots: Vec<PathBuf> = ["/dev", "/tmp", "/var/tmp", "/dev/shm"]
         .into_iter()
         .map(PathBuf::from)
         .collect();
     roots.extend(spec.tmp_dirs.iter().cloned());
-    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Checks) {
-        roots.push(spec.workdir.clone());
+    match spec.kind {
+        SandboxKind::Worker | SandboxKind::Checks => roots.push(spec.workdir.clone()),
+        SandboxKind::Lead => {
+            if let Some(lead_git) = &spec.lead_git {
+                roots.push(lead_git.repo_root.clone());
+                roots.push(absolute_path(&spec.workdir, &lead_git.common_dir));
+                if let Some(private_dir) = &lead_git.private_dir {
+                    roots.push(absolute_path(&spec.workdir, private_dir));
+                }
+            } else {
+                roots.push(spec.workdir.clone());
+            }
+        }
+        SandboxKind::Reviewer => {}
     }
     for cache in [".cache", ".npm", ".cargo/registry", ".cargo/git"] {
         roots.push(spec.home.join(cache));
     }
+    if spec.kind == SandboxKind::Lead {
+        for cache in LEAD_BUILD_CACHES {
+            roots.push(spec.home.join(cache));
+        }
+    }
     roots.extend(spec.extra_writable.iter().cloned());
-    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Reviewer) {
+    if matches!(
+        spec.kind,
+        SandboxKind::Lead | SandboxKind::Worker | SandboxKind::Reviewer
+    ) {
         for item in &spec.state_dirs {
             match item {
                 SandboxPath::Subpath(p) => roots.push(p.clone()),
@@ -212,21 +308,31 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
         .iter()
         .map(|p| spec.home.join(p))
         .chain(std::iter::once(spec.data_dir.clone()))
-        // No Landlock, a permissão de escrita inclui a de leitura: uma raiz gravável não pode
-        // reabrir um caminho de leitura negada que esteja dentro dela.
-        .chain(spec.deny_read.iter().cloned())
         .collect();
+    match spec.kind {
+        SandboxKind::Lead => {}
+        SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => {
+            // No Landlock, a permissão de escrita inclui a de leitura: uma raiz gravável não pode
+            // reabrir um caminho de leitura negada que esteja dentro dela.
+            write_denied.extend(spec.deny_read.iter().cloned());
+        }
+    }
     if let Some(git) = &spec.git
         && spec.kind == SandboxKind::Worker
         && !git.unmanaged
     {
         write_denied.push(absolute_path(&spec.workdir, &git.common_dir));
     }
+    // Lead: `hooks/` fica gravável no Linux. O Landlock não nega uma subpasta de uma raiz liberada;
+    // liberar só os irmãos impediria criar arquivo na raiz do repositório e `index.lock` no `.git`.
     for root in roots {
         write_dirs.extend(cover(&root, &write_denied)?);
     }
     // Literal state paths grant access to the existing file only.
-    if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Reviewer) {
+    if matches!(
+        spec.kind,
+        SandboxKind::Lead | SandboxKind::Worker | SandboxKind::Reviewer
+    ) {
         for item in &spec.state_dirs {
             if let SandboxPath::Literal(path) = item
                 && path.is_file()
@@ -235,7 +341,11 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
             }
         }
     }
-    if let Some(git) = &spec.git {
+    if matches!(
+        spec.kind,
+        SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks
+    ) && let Some(git) = &spec.git
+    {
         let common = absolute_path(&spec.workdir, &git.common_dir);
         if git.unmanaged {
             write_dirs.push(common);
@@ -437,6 +547,7 @@ mod landlock_rule_tests {
             kind: SandboxKind::Worker,
             workdir: root.join("data/work"),
             git: None,
+            lead_git: None,
             home: root.join("home"),
             tmp_dirs: vec![root.join("scratch")],
             state_dirs: vec![],
@@ -762,6 +873,94 @@ mod landlock_rule_tests {
         assert_eq!(legacy.version, 1);
         assert!(!legacy.deny_network);
     }
+
+    #[test]
+    fn lead_landlock_rules_cover_repo_git_caches_and_lead_writable_without_deny_read() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let git_common = repo.join(".git");
+        let worktree = root.join("wt");
+        let git_private = git_common.join("worktrees/wt");
+        let extra = root.join("extra-writable");
+        let data = root.join("data");
+        for p in [
+            repo.join("sub"),
+            git_common.join("objects"),
+            git_common.join("hooks"),
+            git_private.clone(),
+            worktree.join("sub"),
+            home.join(".ssh"),
+            home.join(".claude"),
+            home.join(".gradle/caches"),
+            home.join(".m2/repository"),
+            home.join("go/pkg/mod"),
+            home.join(".bun/install/cache"),
+            home.join(".yarn/berry/cache"),
+            home.join("Library/pnpm/store"),
+            home.join(".local/share/pnpm/store"),
+            extra.clone(),
+            data.clone(),
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+        std::fs::write(home.join(".claude/state.db"), "x").unwrap();
+
+        let lead_spec = SandboxSpec {
+            kind: SandboxKind::Lead,
+            workdir: worktree.join("sub"),
+            git: None,
+            lead_git: Some(LeadGitDirs {
+                repo_root: worktree.clone(),
+                common_dir: git_common.clone(),
+                private_dir: Some(git_private.clone()),
+            }),
+            home: home.clone(),
+            tmp_dirs: vec![],
+            state_dirs: vec![SandboxPath::Subpath(home.join(".claude"))],
+            extra_writable: vec![extra.clone()],
+            deny_read: vec![home.join(".ssh")],
+            deny_network: true,
+            data_dir: data.clone(),
+        };
+        let rules = generate_landlock_rules(&lead_spec).unwrap();
+        assert!(!rules.deny_network);
+        // Leitura liberada inclusive para .ssh.
+        assert_eq!(rules.read, vec![PathBuf::from("/")]);
+        let covers = |target: &Path| {
+            let target = target.canonicalize().unwrap();
+            rules
+                .write_dirs
+                .iter()
+                .chain(&rules.write_files)
+                .any(|p| p == &target || target.starts_with(p))
+        };
+        assert!(covers(&worktree));
+        assert!(covers(&git_common.join("objects")));
+        assert!(covers(&git_private));
+        assert!(covers(&extra));
+        assert!(covers(&home.join(".claude/state.db")));
+        for cache in LEAD_BUILD_CACHES {
+            if !cache.starts_with(".gradle/") || *cache == ".gradle/caches" {
+                assert!(covers(&home.join(cache)), "cache faltando: {cache}");
+            }
+        }
+        assert!(!covers(&data));
+        assert!(!covers(&home.join(".claude/settings.json")));
+
+        // Repositório comum: a raiz e o `.git` inteiros, para criar arquivos novos nos dois.
+        let mut comum = lead_spec;
+        comum.workdir = repo.clone();
+        comum.lead_git = Some(LeadGitDirs {
+            repo_root: repo.clone(),
+            common_dir: git_common,
+            private_dir: None,
+        });
+        let rules = generate_landlock_rules(&comum).unwrap();
+        assert!(rules.write_dirs.contains(&repo.canonicalize().unwrap()));
+    }
 }
 
 fn git_write_paths(
@@ -895,22 +1094,27 @@ pub fn resolve_deny_read(
     configured_deny_read: &[String],
     allow_read: &[String],
 ) -> Vec<PathBuf> {
+    if kind == SandboxKind::Lead {
+        return Vec::new();
+    }
     let allow: Vec<PathBuf> = allow_read
         .iter()
         .map(|path| expand_home_path(path, home))
         .collect();
-    let writable: Vec<PathBuf> = if matches!(kind, SandboxKind::Worker | SandboxKind::Reviewer) {
-        extra_writable
+    let writable: Vec<PathBuf> = match kind {
+        SandboxKind::Lead => return Vec::new(),
+        SandboxKind::Worker | SandboxKind::Reviewer => extra_writable
             .iter()
             .map(|path| expand_home_path(path, home))
-            .collect()
-    } else {
-        Vec::new()
+            .collect(),
+        SandboxKind::Checks => Vec::new(),
     };
-    let own_credentials: &[&str] = if matches!(kind, SandboxKind::Worker | SandboxKind::Reviewer) {
-        adapter.map_or(&[], crate::Adapter::credential_paths)
-    } else {
-        &[]
+    let own_credentials: &[&str] = match kind {
+        SandboxKind::Lead => return Vec::new(),
+        SandboxKind::Worker | SandboxKind::Reviewer => {
+            adapter.map_or(&[], crate::Adapter::credential_paths)
+        }
+        SandboxKind::Checks => &[],
     };
 
     let mut result = Vec::new();
@@ -1036,6 +1240,7 @@ mod tests {
             kind: SandboxKind::Worker,
             workdir: root.join("work"),
             git: None,
+            lead_git: None,
             home: root.join("home"),
             tmp_dirs: vec![root.join("tmp")],
             state_dirs: vec![SandboxPath::Subpath(root.join("home/.claude"))],
@@ -1910,6 +2115,322 @@ mod tests {
         assert!(
             !deny_out.status.success(),
             "checks com network deny conseguiu conectar em 127.0.0.1:{port}"
+        );
+    }
+
+    #[test]
+    fn lead_profile_allows_repo_git_caches_and_lead_writable_and_skips_deny_read() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let wt = root.join("wt");
+        let common = repo.join(".git");
+        let private = common.join("worktrees/wt");
+        let extra = root.join("extra-dir");
+        let data = root.join("data");
+        for p in [&home, &wt, &private, &extra, &data] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let mut input = spec(root);
+        input.kind = SandboxKind::Lead;
+        input.workdir = wt.join("sub");
+        input.home = home.clone();
+        input.data_dir = data.clone();
+        input.extra_writable = vec![extra.clone()];
+        input.deny_read = vec![home.join(".ssh")];
+        input.deny_network = true;
+        input.lead_git = Some(LeadGitDirs {
+            repo_root: wt.clone(),
+            common_dir: common.clone(),
+            private_dir: Some(private.clone()),
+        });
+        let profile = generate_profile(&input).unwrap();
+        assert!(!profile.contains("(deny file-read*"), "{profile}");
+        assert!(!profile.contains("(deny network*)"), "{profile}");
+        for allowed in [
+            wt.clone(),
+            common.clone(),
+            private.clone(),
+            extra.clone(),
+            home.join(".gradle/caches"),
+            home.join(".gradle/wrapper"),
+            home.join(".gradle/daemon"),
+            home.join(".gradle/native"),
+            home.join(".m2/repository"),
+            home.join("go/pkg/mod"),
+            home.join(".bun/install/cache"),
+            home.join(".yarn/berry/cache"),
+            home.join("Library/pnpm/store"),
+            home.join(".local/share/pnpm/store"),
+        ] {
+            let line = format!(
+                "(allow file-write* (subpath \"{}\"))",
+                canonical_or_nearest(&allowed).unwrap().display()
+            );
+            assert!(profile.contains(&line), "faltou {line}\n{profile}");
+        }
+        let data_deny = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            canonical_or_nearest(&data).unwrap().display()
+        );
+        let common_hooks_deny = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            canonical_or_nearest(&common.join("hooks"))
+                .unwrap()
+                .display()
+        );
+        let private_hooks_deny = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            canonical_or_nearest(&private.join("hooks"))
+                .unwrap()
+                .display()
+        );
+        let common_allow = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            canonical_or_nearest(&common).unwrap().display()
+        );
+        assert!(profile.contains(&data_deny));
+        assert!(profile.find(&common_allow).unwrap() < profile.find(&common_hooks_deny).unwrap());
+        assert!(profile.contains(&private_hooks_deny));
+        // Não reabre nada dentro de data_dir para Lead.
+        assert!(!profile[profile.find(&data_deny).unwrap()..].contains(&common_allow));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_lead_git_ops_reads_ssh_lead_writable_and_denies_escapes() {
+        use std::process::Command;
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-lead-seatbelt-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let neighbor = root.join("neighbor");
+        let data = root.join("data");
+        let worker_wt = data.join("worktrees/w1");
+        let extra = root.join("extra");
+        let tmp = root.join("tmp");
+        for p in [
+            &home,
+            &home.join(".ssh"),
+            &home.join(".claude"),
+            &repo,
+            &neighbor,
+            &worker_wt,
+            &extra,
+            &tmp,
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(home.join(".ssh/id_example"), "fake-key").unwrap();
+        std::fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+        std::fs::write(data.join("octryx.db"), "db").unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| {
+            output_with_timeout(
+                Command::new("/usr/bin/git").current_dir(cwd).args(args),
+                std::time::Duration::from_secs(10),
+            )
+        };
+        assert!(git(&repo, &["init", "-q", "-b", "main"]).status.success());
+        assert!(
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "init"
+                ]
+            )
+            .status
+            .success()
+        );
+        let common = repo.join(".git").canonicalize().unwrap();
+        let input = SandboxSpec {
+            kind: SandboxKind::Lead,
+            workdir: repo.clone(),
+            git: None,
+            lead_git: Some(LeadGitDirs {
+                repo_root: repo.clone(),
+                common_dir: common.clone(),
+                private_dir: None,
+            }),
+            home: home.clone(),
+            tmp_dirs: vec![tmp],
+            state_dirs: vec![SandboxPath::Subpath(home.join(".claude"))],
+            extra_writable: vec![extra.clone()],
+            deny_read: default_deny_read(&home),
+            deny_network: false,
+            data_dir: data.clone(),
+        };
+        let profile_path = root.join("lead.sb");
+        std::fs::write(&profile_path, generate_profile(&input).unwrap()).unwrap();
+        let script = format!(
+            "set -e; \
+             echo ok > lead.txt; \
+             git add lead.txt; \
+             git -c user.name=Test -c user.email=test@example commit -qm lead-commit; \
+             git checkout -qb feat; \
+             echo feat > feat.txt; \
+             git add feat.txt; \
+             git -c user.name=Test -c user.email=test@example commit -qm feat-commit; \
+             git checkout -q main; \
+             git merge --no-ff -q -m merge-feat feat; \
+             echo ok > '{extra}/allowed'; \
+             cat '{ssh}' >/dev/null; \
+             for d in '{home_esc}' '{neighbor_esc}' '{hook_esc}' '{db_esc}' '{wt_esc}' '{settings}'; do \
+               if echo no > \"$d\" 2>/dev/null; then echo \"ESCAPOU $d\" >&2; exit 81; fi; \
+             done",
+            extra = extra.display(),
+            ssh = home.join(".ssh/id_example").display(),
+            home_esc = home.join("escape").display(),
+            neighbor_esc = neighbor.join("escape").display(),
+            hook_esc = common.join("hooks/post-commit").display(),
+            db_esc = data.join("octryx.db").display(),
+            wt_esc = worker_wt.join("escape").display(),
+            settings = home.join(".claude/settings.json").display(),
+        );
+        let out = output_with_timeout(
+            Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    profile_path.to_str().unwrap(),
+                    "/bin/sh",
+                    "-c",
+                    &script,
+                ])
+                .current_dir(&repo),
+            std::time::Duration::from_secs(15),
+        );
+        assert!(
+            out.status.success(),
+            "lead sandbox-exec falhou ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_lead_linked_worktree_and_subfolder() {
+        use std::process::Command;
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-lead-wt-seatbelt-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let main_repo = root.join("main-repo");
+        let wt = root.join("linked-wt");
+        let sub = wt.join("packages/app");
+        let data = root.join("data");
+        let tmp = root.join("tmp");
+        for p in [&home, &main_repo, &data, &tmp] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let git = |cwd: &Path, args: &[&str]| {
+            output_with_timeout(
+                Command::new("/usr/bin/git").current_dir(cwd).args(args),
+                std::time::Duration::from_secs(10),
+            )
+        };
+        assert!(
+            git(&main_repo, &["init", "-q", "-b", "main"])
+                .status
+                .success()
+        );
+        assert!(
+            git(
+                &main_repo,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "init"
+                ]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            git(
+                &main_repo,
+                &["worktree", "add", "-qb", "lead/wt", wt.to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        std::fs::create_dir_all(&sub).unwrap();
+        let common = main_repo.join(".git").canonicalize().unwrap();
+        let private = common.join("worktrees/linked-wt").canonicalize().unwrap();
+        let input = SandboxSpec {
+            kind: SandboxKind::Lead,
+            workdir: sub.clone(),
+            git: None,
+            lead_git: Some(LeadGitDirs {
+                repo_root: wt.clone(),
+                common_dir: common.clone(),
+                private_dir: Some(private.clone()),
+            }),
+            home: home.clone(),
+            tmp_dirs: vec![tmp],
+            state_dirs: vec![],
+            extra_writable: vec![],
+            deny_read: vec![],
+            deny_network: false,
+            data_dir: data,
+        };
+        let profile_path = root.join("lead-wt.sb");
+        std::fs::write(&profile_path, generate_profile(&input).unwrap()).unwrap();
+        let script = format!(
+            "set -e; \
+             echo ok > '{wt_root_file}'; \
+             git add -A; \
+             git -c user.name=Test -c user.email=test@example commit -qm wt-commit; \
+             git checkout -qb wt-feat; \
+             echo x > '{sub_file}'; \
+             git add -A; \
+             git -c user.name=Test -c user.email=test@example commit -qm wt-feat; \
+             git checkout -q lead/wt; \
+             git merge --no-ff -q -m merge-wt wt-feat; \
+             for d in '{common_hook}' '{private_hook}' '{home_esc}'; do \
+               if echo no > \"$d\" 2>/dev/null; then echo \"ESCAPOU $d\" >&2; exit 82; fi; \
+             done",
+            wt_root_file = wt.join("root-ok.txt").display(),
+            sub_file = sub.join("sub-ok.txt").display(),
+            common_hook = common.join("hooks/pre-commit").display(),
+            private_hook = private.join("hooks/pre-commit").display(),
+            home_esc = home.join("escape").display(),
+        );
+        let out = output_with_timeout(
+            Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    profile_path.to_str().unwrap(),
+                    "/bin/sh",
+                    "-c",
+                    &script,
+                ])
+                .current_dir(&sub),
+            std::time::Duration::from_secs(15),
+        );
+        assert!(
+            out.status.success(),
+            "lead linked worktree sandbox-exec falhou ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 

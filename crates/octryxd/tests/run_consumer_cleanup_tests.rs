@@ -358,6 +358,7 @@ async fn seed_ended_and_paused_runs(
             profile: "lead".to_string(),
             workdir: wd_ended.clone(),
             managed_worktree: false,
+            lead_no_sandbox: false,
         })
         .unwrap(),
     )
@@ -409,6 +410,7 @@ async fn seed_ended_and_paused_runs(
             profile: "lead".to_string(),
             workdir: wd_paused.clone(),
             managed_worktree: false,
+            lead_no_sandbox: false,
         })
         .unwrap(),
     )

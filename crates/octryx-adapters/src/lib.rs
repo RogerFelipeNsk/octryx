@@ -28,7 +28,7 @@ pub use adapter::{Adapter, HookOutput, TrustEntry, VersionCheck};
 pub use antigravity::{AGY_TESTED_VERSION, AntigravityAdapter};
 pub use claude::{CLAUDE_TESTED_VERSION, ClaudeAdapter, ClaudeConversation, claude_conversation};
 pub use claude_guard::{CLAUDE_READ_GUARD_EVENT, claude_read_guard};
-pub use codex::{CODEX_TESTED_VERSION, CodexAdapter};
+pub use codex::{CODEX_TESTED_VERSION, CodexAdapter, codex_lead_uses_octryx_sandbox};
 pub use detect::{Deduping, ScreenSignal, StateDetector};
 pub use error::AdapterError;
 pub use fixture::{replay, replay_path};
@@ -40,9 +40,9 @@ pub use model::{EffortOption, ModelOptions, profile_model_args};
 pub use oneshot::{reviewer_error_message, reviewer_temporarily_unavailable};
 pub use plan::{FileLocation, PlannedFile, SpawnPlan, cleanup, explicit_shell, materialize};
 pub use sandbox::{
-    GitWriteSet, LandlockRules, SandboxKind, SandboxPath, SandboxSpec, claude_json_state_regex,
-    default_deny_read, expand_home_path, generate_landlock_rules, generate_profile,
-    resolve_deny_read,
+    GitWriteSet, LandlockRules, LeadGitDirs, SandboxKind, SandboxPath, SandboxSpec,
+    claude_json_state_regex, default_deny_read, expand_home_path, generate_landlock_rules,
+    generate_profile, resolve_deny_read,
 };
 pub use spec::{
     DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MCP_TIMEOUT_SECS, PRE_EXEC_HOOK_TIMEOUT_SLACK_SECS,

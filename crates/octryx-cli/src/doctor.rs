@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use nix::unistd::{AccessFlags, access};
 use octryx_adapters::{Adapter, adapter_for_harness};
 use octryx_core::api::{METHOD_RUN_LIST, SystemPingResult};
-use octryx_core::{OctryxConfig, WorkerSandboxMode};
+use octryx_core::{LeadSandboxMode, OctryxConfig, WorkerSandboxMode};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::process::Command;
@@ -138,11 +138,92 @@ pub async fn run(data_dir: Option<PathBuf>, json: bool, verbose: bool) -> Result
     ))
 }
 
+enum SandboxProbeOutcome {
+    Available(String),
+    Unavailable(String),
+    Error(String),
+}
+
+fn evaluate_sandbox_checks(
+    lead_sandbox: LeadSandboxMode,
+    worker_sandbox: WorkerSandboxMode,
+    probe: SandboxProbeOutcome,
+) -> Vec<DoctorCheck> {
+    let lead_mode = match lead_sandbox {
+        LeadSandboxMode::Os => "os",
+        LeadSandboxMode::None => "none",
+    };
+    let worker_mode = match worker_sandbox {
+        WorkerSandboxMode::Auto => "auto",
+        WorkerSandboxMode::Os => "os",
+        WorkerSandboxMode::None => "none",
+    };
+    let lead_needs_os = lead_sandbox == LeadSandboxMode::Os;
+    let worker_needs_os = worker_sandbox != WorkerSandboxMode::None;
+    let any_needs_os = lead_needs_os || worker_needs_os;
+
+    let mut out = Vec::new();
+    match probe {
+        SandboxProbeOutcome::Available(detail) => out.push(DoctorCheck::new(
+            "sandbox",
+            CheckStatus::Ok,
+            format!("{detail} (lead={lead_mode}, worker={worker_mode})"),
+        )),
+        SandboxProbeOutcome::Unavailable(detail) if any_needs_os => {
+            let mut blocked = Vec::new();
+            let mut hints = Vec::new();
+            if lead_needs_os {
+                blocked.push(format!("lead (lead_sandbox={lead_mode})"));
+                hints.push("use --no-sandbox ou lead_sandbox = \"none\"");
+            }
+            if worker_needs_os {
+                blocked.push(format!(
+                    "workers/revisor/checks (worker_sandbox={worker_mode})"
+                ));
+                hints.push("defina worker_sandbox = \"none\"");
+            }
+            out.push(DoctorCheck::new(
+                "sandbox",
+                CheckStatus::Erro,
+                format!(
+                    "{detail}; spawn recusado para {} ({})",
+                    blocked.join(" e "),
+                    hints.join("; ")
+                ),
+            ));
+        }
+        SandboxProbeOutcome::Unavailable(detail) => out.push(DoctorCheck::new(
+            "sandbox",
+            CheckStatus::Aviso,
+            format!("{detail}; lead e workers estão com sandbox=none"),
+        )),
+        SandboxProbeOutcome::Error(detail) => {
+            out.push(DoctorCheck::new("sandbox", CheckStatus::Erro, detail));
+        }
+    }
+
+    if lead_sandbox == LeadSandboxMode::None {
+        out.push(DoctorCheck::new(
+            "sandbox.lead",
+            CheckStatus::Aviso,
+            "lead_sandbox = \"none\": lead roda sem sandbox do Octryx",
+        ));
+    }
+    if worker_sandbox == WorkerSandboxMode::None {
+        out.push(DoctorCheck::new(
+            "sandbox.worker",
+            CheckStatus::Aviso,
+            "worker_sandbox = \"none\": workers, revisor e checks rodam sem sandbox do Octryx",
+        ));
+    }
+    out
+}
+
 async fn check_sandbox(checks: &mut Vec<DoctorCheck>) {
     let config_path = PathBuf::from("octryx.toml");
-    let worker_sandbox = match fs::read_to_string(&config_path) {
+    let (lead_sandbox, worker_sandbox) = match fs::read_to_string(&config_path) {
         Ok(raw) => match OctryxConfig::from_toml_str(&raw) {
-            Ok(config) => config.policy.worker_sandbox,
+            Ok(config) => (config.policy.lead_sandbox, config.policy.worker_sandbox),
             Err(error) => {
                 checks.push(DoctorCheck::new(
                     "sandbox",
@@ -152,7 +233,9 @@ async fn check_sandbox(checks: &mut Vec<DoctorCheck>) {
                 return;
             }
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => WorkerSandboxMode::default(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            (LeadSandboxMode::default(), WorkerSandboxMode::default())
+        }
         Err(error) => {
             checks.push(DoctorCheck::new(
                 "sandbox",
@@ -162,131 +245,85 @@ async fn check_sandbox(checks: &mut Vec<DoctorCheck>) {
             return;
         }
     };
-    let mode = match worker_sandbox {
-        WorkerSandboxMode::Auto => "auto",
-        WorkerSandboxMode::Os => "os",
-        WorkerSandboxMode::None => "none",
-    };
-    if cfg!(target_os = "linux") {
+
+    let probe = if cfg!(target_os = "linux") {
         let daemon = crate::launcher::find_octryxd().ok();
         let launcher = daemon
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.join("octryx-sandbox")));
-        let Some(launcher) = launcher.filter(|p| p.is_file()) else {
-            checks.push(DoctorCheck::new(
-                "sandbox",
-                CheckStatus::Aviso,
-                "octryx-sandbox ausente ao lado de octryxd; worker_sandbox=auto segue sem sandbox",
-            ));
-            return;
-        };
-        match tokio::time::timeout(
-            COMMAND_TIMEOUT,
-            Command::new(&launcher).arg("--probe").output(),
-        )
-        .await
-        {
-            Ok(Ok(output))
-                if output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .trim()
-                        .starts_with("landlock abi>=2") =>
+        match launcher.filter(|p| p.is_file()) {
+            None => SandboxProbeOutcome::Unavailable(
+                "octryx-sandbox ausente ao lado de octryxd".to_string(),
+            ),
+            Some(launcher) => match tokio::time::timeout(
+                COMMAND_TIMEOUT,
+                Command::new(&launcher).arg("--probe").output(),
+            )
+            .await
             {
-                checks.push(DoctorCheck::new(
-                    "sandbox",
-                    CheckStatus::Ok,
-                    format!(
+                Ok(Ok(output))
+                    if output.status.success()
+                        && String::from_utf8_lossy(&output.stdout)
+                            .trim()
+                            .starts_with("landlock abi>=2") =>
+                {
+                    SandboxProbeOutcome::Available(format!(
                         "{}: {}",
                         launcher.display(),
                         String::from_utf8_lossy(&output.stdout).trim()
-                    ),
-                ))
-            }
-            Ok(Ok(output)) if worker_sandbox == WorkerSandboxMode::Os => {
-                checks.push(DoctorCheck::new(
-                    "sandbox",
-                    CheckStatus::Erro,
-                    format!(
-                        "Landlock ABI indisponível: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ),
-                ))
-            }
-            Ok(Ok(output)) => checks.push(DoctorCheck::new(
-                "sandbox",
-                CheckStatus::Aviso,
-                format!(
-                    "Landlock indisponível; worker_sandbox=auto segue sem sandbox: {}",
+                    ))
+                }
+                Ok(Ok(output)) => SandboxProbeOutcome::Unavailable(format!(
+                    "Landlock ABI >= 2 indisponível: {}",
                     String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            )),
-            Ok(Err(error)) => checks.push(DoctorCheck::new(
-                "sandbox",
-                CheckStatus::Erro,
-                format!("falha ao executar {} --probe: {error}", launcher.display()),
-            )),
-            Err(_) => checks.push(DoctorCheck::new(
-                "sandbox",
-                CheckStatus::Erro,
-                format!("{} --probe excedeu timeout", launcher.display()),
-            )),
+                )),
+                Ok(Err(error)) => SandboxProbeOutcome::Error(format!(
+                    "falha ao executar {} --probe: {error}",
+                    launcher.display()
+                )),
+                Err(_) => SandboxProbeOutcome::Error(format!(
+                    "{} --probe excedeu timeout",
+                    launcher.display()
+                )),
+            },
         }
-        return;
-    }
-    if !cfg!(target_os = "macos") {
-        checks.push(DoctorCheck::new(
-            "sandbox",
-            CheckStatus::Aviso,
-            format!("sandbox-exec é específico do macOS; worker_sandbox={mode}"),
-        ));
-        return;
-    }
+    } else if !cfg!(target_os = "macos") {
+        SandboxProbeOutcome::Unavailable(
+            "sandbox de sistema indisponível nesta plataforma".to_string(),
+        )
+    } else {
+        let path = Path::new("/usr/bin/sandbox-exec");
+        if !path.is_file() {
+            SandboxProbeOutcome::Unavailable(format!("sandbox-exec ausente em {}", path.display()))
+        } else {
+            match tokio::time::timeout(
+                COMMAND_TIMEOUT,
+                Command::new(path)
+                    .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+                    .output(),
+            )
+            .await
+            {
+                Ok(Ok(output)) if output.status.success() => SandboxProbeOutcome::Available(
+                    "sandbox-exec funcional em /usr/bin/sandbox-exec".to_string(),
+                ),
+                Ok(Ok(output)) => SandboxProbeOutcome::Unavailable(format!(
+                    "sandbox-exec terminou com {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )),
+                Ok(Err(error)) => {
+                    SandboxProbeOutcome::Error(format!("falha ao executar sandbox-exec: {error}"))
+                }
+                Err(_) => SandboxProbeOutcome::Error(format!(
+                    "sandbox-exec excedeu timeout de {}s",
+                    COMMAND_TIMEOUT.as_secs()
+                )),
+            }
+        }
+    };
 
-    let path = Path::new("/usr/bin/sandbox-exec");
-    if !path.is_file() {
-        checks.push(DoctorCheck::new(
-            "sandbox",
-            CheckStatus::Erro,
-            format!("sandbox-exec ausente em {}", path.display()),
-        ));
-        return;
-    }
-    match tokio::time::timeout(
-        COMMAND_TIMEOUT,
-        Command::new(path)
-            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) if output.status.success() => checks.push(DoctorCheck::new(
-            "sandbox",
-            CheckStatus::Ok,
-            "sandbox-exec funcional em /usr/bin/sandbox-exec",
-        )),
-        Ok(Ok(output)) => checks.push(DoctorCheck::new(
-            "sandbox",
-            CheckStatus::Erro,
-            format!(
-                "sandbox-exec terminou com {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        )),
-        Ok(Err(error)) => checks.push(DoctorCheck::new(
-            "sandbox",
-            CheckStatus::Erro,
-            format!("falha ao executar sandbox-exec: {error}"),
-        )),
-        Err(_) => checks.push(DoctorCheck::new(
-            "sandbox",
-            CheckStatus::Erro,
-            format!(
-                "sandbox-exec excedeu timeout de {}s",
-                COMMAND_TIMEOUT.as_secs()
-            ),
-        )),
-    }
+    checks.extend(evaluate_sandbox_checks(lead_sandbox, worker_sandbox, probe));
 }
 
 async fn check_harnesses(path: &std::ffi::OsStr, checks: &mut Vec<DoctorCheck>) {
@@ -1041,6 +1078,69 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&CheckStatus::Aviso).unwrap(),
             "\"aviso\""
+        );
+    }
+
+    #[test]
+    fn sandbox_checks_cover_lead_worker_refusal_and_none_warnings() {
+        use super::{
+            LeadSandboxMode, SandboxProbeOutcome, WorkerSandboxMode, evaluate_sandbox_checks,
+        };
+
+        let ok = evaluate_sandbox_checks(
+            LeadSandboxMode::Os,
+            WorkerSandboxMode::Auto,
+            SandboxProbeOutcome::Available("sandbox-exec ok".to_string()),
+        );
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].check, "sandbox");
+        assert_eq!(ok[0].status, CheckStatus::Ok);
+        assert!(ok[0].detail.contains("lead=os"));
+        assert!(ok[0].detail.contains("worker=auto"));
+
+        let auto_refused = evaluate_sandbox_checks(
+            LeadSandboxMode::None,
+            WorkerSandboxMode::Auto,
+            SandboxProbeOutcome::Unavailable("Landlock ABI >= 2 indisponível".to_string()),
+        );
+        assert_eq!(auto_refused[0].status, CheckStatus::Erro);
+        assert!(auto_refused[0].detail.contains("worker_sandbox=auto"));
+        assert!(auto_refused[0].detail.contains("spawn recusado"));
+        assert!(
+            auto_refused
+                .iter()
+                .any(|c| { c.check == "sandbox.lead" && c.status == CheckStatus::Aviso })
+        );
+
+        let lead_refused = evaluate_sandbox_checks(
+            LeadSandboxMode::Os,
+            WorkerSandboxMode::None,
+            SandboxProbeOutcome::Unavailable("indisponível".to_string()),
+        );
+        assert_eq!(lead_refused[0].status, CheckStatus::Erro);
+        assert!(lead_refused[0].detail.contains("lead_sandbox=os"));
+        assert!(lead_refused[0].detail.contains("--no-sandbox"));
+        assert!(
+            lead_refused
+                .iter()
+                .any(|c| { c.check == "sandbox.worker" && c.status == CheckStatus::Aviso })
+        );
+
+        let both_none = evaluate_sandbox_checks(
+            LeadSandboxMode::None,
+            WorkerSandboxMode::None,
+            SandboxProbeOutcome::Unavailable("indisponível".to_string()),
+        );
+        assert_eq!(both_none[0].status, CheckStatus::Aviso);
+        assert!(
+            both_none
+                .iter()
+                .any(|c| c.check == "sandbox.lead" && c.status == CheckStatus::Aviso)
+        );
+        assert!(
+            both_none
+                .iter()
+                .any(|c| c.check == "sandbox.worker" && c.status == CheckStatus::Aviso)
         );
     }
 }

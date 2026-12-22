@@ -338,6 +338,10 @@ fn cli_init_creates_octryx_toml_and_refuses_overwrite_without_force() {
     assert_eq!(parsed.agents["agy"].command, "agy");
     assert_eq!(parsed.agents["cursor"].command, "agent");
     assert_eq!(parsed.agents["cursor"].sandbox_writable, ["~/.cursor"]);
+    assert_eq!(parsed.policy.lead_sandbox, octryx_core::LeadSandboxMode::Os);
+    assert!(parsed.policy.lead_writable.is_empty());
+    assert!(raw.contains("lead_sandbox = \"os\" #"));
+    assert!(raw.contains("lead_writable = [] #"));
     assert!(raw.contains("Add the real agent state directory here if it differs."));
 
     // 2. Recusa sobrescrever sem --force e preserva conteúdo existente

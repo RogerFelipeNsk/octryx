@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The lead now runs inside an OS sandbox by default. It can write in the project, its Git directory, temporary folders, build caches and the harness state, but not in the rest of your home or in other projects. Reads and network stay open. Use `--no-sandbox` for one run, `[policy] lead_writable` for extra folders or `lead_sandbox = "none"` to turn it off. Codex leads keep Codex's own sandbox.
+- `worker_sandbox = "auto"` now refuses to start workers, the reviewer and checks when the OS sandbox is unavailable, instead of continuing unsandboxed. To go back to running without the OS sandbox, set `worker_sandbox = "none"` in `octryx.toml`.
 - `[policy]`, `[notify]`, `[agents]` and `[roles]` are fixed when a run starts. If you edit them during a run, the run keeps the previous values and you and the lead are told once per change. The other sections are still read live.
 - When a worker is replaced, the new one gets the full round time (`max_minutes`). The total task time does not change.
 - Submitting a commit that is already being checked or reviewed answers "already received" instead of an error. Submitting the commit the worktree started from is refused and does not use a round.
@@ -48,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Claude Code workers no longer stop at the "Trust this folder?" question of Claude 2.1.356.
+- agy sessions in the sandbox start with `--no-server`, so commands never run in agy's shared server, outside the sandbox.
 - A reviewer that hits a usage limit or is temporarily unavailable no longer counts as an invalid verdict and no longer ends the worker. Octryx retries every 5 minutes for up to 6 hours, and that time does not count toward the task limits. After that the task is escalated as `reviewer_unavailable`.
 - A worker that goes idle before committing no longer has its starting commit delivered as its own work. This happened when that commit existed only in a remote branch, such as a merge made on GitHub, and it used up a review round.
 - When the reviewer process fails, the escalation reason includes its exit code and the message it printed.

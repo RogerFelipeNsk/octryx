@@ -67,6 +67,8 @@ impl Adapter for CodexAdapter {
             arg == "-a"
                 || arg == "--ask-for-approval"
                 || arg.starts_with("--ask-for-approval=")
+                || arg == "--yolo"
+                || arg == "--dangerously-bypass-approvals-and-sandbox"
                 || (arg == "-c"
                     && plan
                         .args
@@ -74,26 +76,72 @@ impl Adapter for CodexAdapter {
                         .is_some_and(|v| v.starts_with("approval_policy=")))
                 || arg.starts_with("-capproval_policy=")
         });
-        let mut args = Vec::with_capacity(plan.args.len() + 2);
+        let mut has_bypass_or_full = false;
+        let mut args = Vec::with_capacity(plan.args.len() + 4);
         let mut iter = std::mem::take(&mut plan.args).into_iter().peekable();
         while let Some(arg) = iter.next() {
-            if arg == "-s" && iter.peek().is_some_and(|value| value == "workspace-write") {
+            if matches!(arg.as_str(), "-s" | "--sandbox")
+                && iter.peek().is_some_and(|value| value == "workspace-write")
+            {
                 iter.next();
                 args.push("-s".to_string());
                 args.push("danger-full-access".to_string());
-            } else if arg == "-c"
+                has_bypass_or_full = true;
+            } else if matches!(
+                arg.as_str(),
+                "-s=workspace-write" | "-sworkspace-write" | "--sandbox=workspace-write"
+            ) {
+                args.push("-s".to_string());
+                args.push("danger-full-access".to_string());
+                has_bypass_or_full = true;
+            } else if matches!(
+                arg.as_str(),
+                "--yolo"
+                    | "--dangerously-bypass-approvals-and-sandbox"
+                    | "-s=danger-full-access"
+                    | "-sdanger-full-access"
+                    | "--sandbox=danger-full-access"
+            ) || (matches!(arg.as_str(), "-s" | "--sandbox")
+                && iter
+                    .peek()
+                    .is_some_and(|value| value == "danger-full-access"))
+            {
+                has_bypass_or_full = true;
+                args.push(arg);
+            } else if matches!(arg.as_str(), "-c" | "--config")
                 && iter
                     .peek()
                     .is_some_and(|value| value.starts_with("sandbox_workspace_write."))
             {
                 iter.next();
             } else {
+                let is_full_override = (matches!(arg.as_str(), "-c" | "--config")
+                    && iter
+                        .peek()
+                        .and_then(|v| parse_sandbox_mode_override(v))
+                        .is_some_and(|v| v == "danger-full-access"))
+                    || arg
+                        .strip_prefix("--config=")
+                        .or_else(|| {
+                            (!arg.starts_with("--"))
+                                .then(|| arg.strip_prefix("-c"))
+                                .flatten()
+                        })
+                        .and_then(parse_sandbox_mode_override)
+                        .is_some_and(|v| v == "danger-full-access");
+                if is_full_override {
+                    has_bypass_or_full = true;
+                }
                 args.push(arg);
             }
         }
         plan.args = args;
         // No início: `codex [OPTIONS] [PROMPT]`, e os `extra_args` do usuário (que podem ter
         // `--` ou um prompt) ficam no fim.
+        if !has_bypass_or_full {
+            plan.args
+                .splice(0..0, ["-s".to_string(), "danger-full-access".to_string()]);
+        }
         if !explicit_approval {
             plan.args.splice(
                 0..0,
@@ -192,12 +240,12 @@ impl Adapter for CodexAdapter {
                 args.push("--dangerously-bypass-hook-trust".into());
             }
         }
-        if let Some(briefing) = crate::commands::role_briefing(spec.role)
+        if let Some(briefing) = crate::commands::role_briefing_for_spec(spec)
             && config_override_for(&spec.extra_args, "developer_instructions").is_none()
         {
             push_config(
                 &mut args,
-                &format!("developer_instructions={}", toml_basic_string(briefing)),
+                &format!("developer_instructions={}", toml_basic_string(&briefing)),
             );
         }
         match spec.role {
@@ -352,19 +400,126 @@ impl Adapter for CodexAdapter {
 
 /// Flags do Codex que já escolhem o sandbox (ou o desligam). Se o usuário passou uma delas em
 /// `extra_args`, o Octryx não acrescenta `-s`.
-const SANDBOX_FLAGS: [&str; 4] = [
+const SANDBOX_FLAGS: [&str; 5] = [
     "-s",
     "--sandbox",
     "--full-auto",
+    "--yolo",
     "--dangerously-bypass-approvals-and-sandbox",
 ];
+
+fn parse_sandbox_mode_override(expr: &str) -> Option<&str> {
+    let (key, value) = expr.split_once('=')?;
+    if key.trim() != "sandbox_mode" {
+        return None;
+    }
+    Some(value.trim().trim_matches(|c| c == '"' || c == '\''))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CodexExplicitSandbox {
+    DangerFullAccess(String),
+    HarnessManaged(String),
+}
+
+fn codex_explicit_sandbox(extra_args: &[String]) -> Option<CodexExplicitSandbox> {
+    let mut found = None;
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if matches!(arg, "--yolo" | "--dangerously-bypass-approvals-and-sandbox") {
+            found = Some(CodexExplicitSandbox::DangerFullAccess(arg.to_string()));
+        } else if arg == "--full-auto" {
+            found = Some(CodexExplicitSandbox::HarnessManaged(arg.to_string()));
+        } else if matches!(arg, "-s" | "--sandbox") {
+            if let Some(val) = extra_args.get(i + 1) {
+                found = Some(if val == "danger-full-access" {
+                    CodexExplicitSandbox::DangerFullAccess(format!("{arg} {val}"))
+                } else {
+                    CodexExplicitSandbox::HarnessManaged(format!("{arg} {val}"))
+                });
+                i += 1;
+            } else {
+                found = Some(CodexExplicitSandbox::HarnessManaged(arg.to_string()));
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--sandbox=")
+            .or_else(|| arg.strip_prefix("-s="))
+            .or_else(|| {
+                (!arg.starts_with("--"))
+                    .then(|| arg.strip_prefix("-s"))
+                    .flatten()
+            })
+        {
+            found = Some(if val == "danger-full-access" {
+                CodexExplicitSandbox::DangerFullAccess(arg.to_string())
+            } else {
+                CodexExplicitSandbox::HarnessManaged(arg.to_string())
+            });
+        } else if matches!(arg, "-c" | "--config") {
+            if let Some(expr) = extra_args.get(i + 1)
+                && let Some(val) = parse_sandbox_mode_override(expr)
+            {
+                found = Some(if val == "danger-full-access" {
+                    CodexExplicitSandbox::DangerFullAccess(format!("{arg} {expr}"))
+                } else {
+                    CodexExplicitSandbox::HarnessManaged(format!("{arg} {expr}"))
+                });
+                i += 1;
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--config=")
+            .or_else(|| {
+                (!arg.starts_with("--"))
+                    .then(|| arg.strip_prefix("-c"))
+                    .flatten()
+            })
+            .and_then(parse_sandbox_mode_override)
+        {
+            found = Some(if val == "danger-full-access" {
+                CodexExplicitSandbox::DangerFullAccess(arg.to_string())
+            } else {
+                CodexExplicitSandbox::HarnessManaged(arg.to_string())
+            });
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Decide se o lead Codex deve rodar sob o sandbox de SO do Octryx (`Ok(())`) ou manter o
+/// sandbox nativo do próprio Codex (`Err(motivo)`).
+pub fn codex_lead_uses_octryx_sandbox(
+    mode: octryx_core::CodexSandboxMode,
+    extra_args: &[String],
+) -> Result<(), String> {
+    match codex_explicit_sandbox(extra_args) {
+        Some(CodexExplicitSandbox::DangerFullAccess(_)) => Ok(()),
+        Some(CodexExplicitSandbox::HarnessManaged(flag)) => {
+            Err(format!("sandbox nativo do Codex ({flag})"))
+        }
+        None => match mode {
+            octryx_core::CodexSandboxMode::None => Ok(()),
+            octryx_core::CodexSandboxMode::WorkspaceWrite => {
+                Err("sandbox nativo do Codex (codex_lead_sandbox=workspace-write)".to_string())
+            }
+            octryx_core::CodexSandboxMode::ReadOnly => {
+                Err("sandbox nativo do Codex (codex_lead_sandbox=read-only)".to_string())
+            }
+        },
+    }
+}
 
 fn config_override_for<'a>(extra_args: &'a [String], key: &str) -> Option<&'a str> {
     extra_args.iter().enumerate().find_map(|(index, arg)| {
         let config = if arg == "-c" || arg == "--config" {
             extra_args.get(index + 1).map(String::as_str)
         } else {
-            arg.strip_prefix("--config=")
+            arg.strip_prefix("--config=").or_else(|| {
+                (!arg.starts_with("--"))
+                    .then(|| arg.strip_prefix("-c"))
+                    .flatten()
+            })
         };
         config
             .and_then(|config| config.split_once('='))

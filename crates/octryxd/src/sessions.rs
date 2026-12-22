@@ -67,8 +67,9 @@ use crate::policy::CommandPolicy;
 use crate::runs::{RunRuntimeState, RunStartedPayload, derive_run_id_for_lead, publish_run_event};
 use crate::sandbox::{
     DEFAULT_SANDBOX_EXEC, WorkerSandboxSpecInput, apply_sandbox_exec, default_launcher_path,
-    effective_home, git_sandbox_env, platform, remove_profile, resolve_program_for_wrapper,
-    resolve_worker_sandbox, sandbox_spec_for_worker, write_profile, write_rules,
+    effective_home, git_sandbox_env, lead_git_dirs, platform, remove_profile, resolve_lead_sandbox,
+    resolve_program_for_wrapper, resolve_worker_sandbox, sandbox_spec_for_worker,
+    validate_lead_sandbox_workdir, write_profile, write_rules,
 };
 use crate::service::CoreService;
 
@@ -948,6 +949,11 @@ impl SessionService {
                 params.workdir.display()
             )));
         }
+        if params.no_sandbox && params.role != SessionRole::Lead {
+            return Err(SessionError::InvalidParams(
+                "no_sandbox só é permitido para sessões lead".to_string(),
+            ));
+        }
 
         let session_id = match params.session_id {
             Some(id) => id,
@@ -1006,6 +1012,80 @@ impl SessionService {
             octryx_adapters::profile_model_args(&*adapter, profile, &params.extra_args)
                 .map_err(map_adapter_err)?;
         extra_args.extend(params.extra_args.iter().cloned());
+
+        let pre_inherited_env = build_inherited_env(&params.env);
+        let pre_home = effective_home(&pre_inherited_env, &params.workdir);
+        let sandbox_exec = self
+            .inner
+            .sandbox_exec_override
+            .read()
+            .expect("sandbox_exec_override rwlock poisoned")
+            .clone()
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "linux") {
+                    default_launcher_path()
+                } else {
+                    PathBuf::from(DEFAULT_SANDBOX_EXEC)
+                }
+            });
+        let (sandbox_plan, sandbox_exec_path, lead_git) = match params.role {
+            SessionRole::Lead => {
+                if params.no_sandbox
+                    || config.policy.lead_sandbox == octryx_core::LeadSandboxMode::None
+                {
+                    let selected = resolve_lead_sandbox(
+                        config.policy.lead_sandbox,
+                        params.no_sandbox,
+                        platform(),
+                        &sandbox_exec,
+                    )
+                    .map_err(SessionError::SpawnFailed)?;
+                    (selected.info, selected.exec_path, None)
+                } else if adapter.id() == "codex"
+                    && let Err(reason) = octryx_adapters::codex_lead_uses_octryx_sandbox(
+                        config.policy.codex_lead_sandbox,
+                        &extra_args,
+                    )
+                {
+                    (
+                        SessionSandbox {
+                            kind: SessionSandboxKind::Harness,
+                            reason: Some(reason),
+                        },
+                        None,
+                        None,
+                    )
+                } else {
+                    let selected = resolve_lead_sandbox(
+                        config.policy.lead_sandbox,
+                        params.no_sandbox,
+                        platform(),
+                        &sandbox_exec,
+                    )
+                    .map_err(SessionError::SpawnFailed)?;
+                    let lead_git = lead_git_dirs(&params.workdir);
+                    validate_lead_sandbox_workdir(&params.workdir, &pre_home, lead_git.as_ref())
+                        .map_err(SessionError::SpawnFailed)?;
+                    (selected.info, selected.exec_path, lead_git)
+                }
+            }
+            SessionRole::Worker => {
+                let selected =
+                    resolve_worker_sandbox(config.policy.worker_sandbox, platform(), &sandbox_exec)
+                        .map_err(SessionError::SpawnFailed)?;
+                (selected.info, selected.exec_path, None)
+            }
+            SessionRole::Reviewer => (
+                SessionSandbox {
+                    kind: SessionSandboxKind::None,
+                    reason: None,
+                },
+                None,
+                None,
+            ),
+        };
+        let lead_sandbox_active = params.role == SessionRole::Lead && sandbox_exec_path.is_some();
+
         let session_dir = self
             .inner
             .data_dir
@@ -1053,6 +1133,7 @@ impl SessionService {
         spec.extra_args = extra_args;
         spec.managed_worktree = params.managed_worktree;
         spec.codex_lead_sandbox = config.policy.codex_lead_sandbox;
+        spec.lead_sandbox_active = lead_sandbox_active;
 
         let mut plan = match adapter.prepare(&spec) {
             Ok(plan) => plan,
@@ -1063,6 +1144,11 @@ impl SessionService {
         };
         if !profile.command.is_empty() && adapter.id() != "pty-generic" {
             plan.program = profile.command.clone();
+        }
+        if sandbox_exec_path.is_some()
+            && matches!(params.role, SessionRole::Lead | SessionRole::Worker)
+        {
+            adapter.adapt_plan_for_os_sandbox(&mut plan);
         }
 
         if let Err(err) = materialize(&plan, &spec) {
@@ -1117,123 +1203,117 @@ impl SessionService {
         let mut inherited_env = build_inherited_env(&params.env);
         let env_keys: Vec<String> = env_map.keys().cloned().collect();
 
-        let mut sandbox_plan = SessionSandbox {
-            kind: SessionSandboxKind::None,
-            reason: None,
-        };
         let mut sandbox_profile_path = None;
-        if params.role == SessionRole::Worker {
-            let sandbox_exec = self
-                .inner
-                .sandbox_exec_override
-                .read()
-                .expect("sandbox_exec_override rwlock poisoned")
-                .clone()
-                .unwrap_or_else(|| {
-                    if cfg!(target_os = "linux") {
-                        default_launcher_path()
-                    } else {
-                        PathBuf::from(DEFAULT_SANDBOX_EXEC)
+        if let Some(exec_path) = sandbox_exec_path.as_deref()
+            && matches!(params.role, SessionRole::Lead | SessionRole::Worker)
+        {
+            let sandbox_kind = match params.role {
+                SessionRole::Lead => SandboxKind::Lead,
+                SessionRole::Worker => SandboxKind::Worker,
+                SessionRole::Reviewer => SandboxKind::Reviewer,
+            };
+            if sandbox_kind == SandboxKind::Worker {
+                let git_env = git_sandbox_env(&env_map);
+                env_map.extend(git_env.clone());
+                inherited_env.extend(git_env);
+            }
+            // O HOME vem do ambiente pedido para a sessão; sem ele, do ambiente herdado do
+            // daemon (o mesmo que o PTY recebe). Só sem nenhum dos dois cai no workdir.
+            let mut home_env = inherited_env.clone();
+            home_env.extend(env_map.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let home = effective_home(&home_env, &params.workdir);
+            if !home_env.contains_key("HOME") {
+                warn!(session = %session_id, workdir = %params.workdir.display(), "HOME ausente no ambiente efetivo da sessão; usando workdir como base sem permissões adicionais");
+            }
+            let git = (sandbox_kind == SandboxKind::Worker)
+                .then(|| worker_git_write_set(&params.workdir, allowed_ref.as_deref()))
+                .flatten();
+            #[cfg(target_os = "linux")]
+            if sandbox_kind == SandboxKind::Worker
+                && let Some(git) = git.as_ref().filter(|g| !g.unmanaged)
+            {
+                let parent = git.branch.rsplit_once('/').map_or("", |(parent, _)| parent);
+                let common = if git.common_dir.is_absolute() {
+                    git.common_dir.clone()
+                } else {
+                    params.workdir.join(&git.common_dir)
+                };
+                for path in [
+                    common.join("refs/heads").join(parent),
+                    common.join("logs/refs/heads").join(parent),
+                ] {
+                    if let Err(error) = fs::create_dir_all(&path) {
+                        let _ = cleanup(&plan, &spec);
+                        let _ = fs::remove_dir_all(&session_dir);
+                        return Err(SessionError::SpawnFailed(format!(
+                            "falha ao criar pasta de ref Git '{}': {error}",
+                            path.display()
+                        )));
                     }
-                });
-            let selected = match resolve_worker_sandbox(
-                config.policy.worker_sandbox,
-                platform(),
-                &sandbox_exec,
-            ) {
-                Ok(plan) => plan,
+                }
+            }
+            let mut extra_writable = profile.sandbox_writable.clone();
+            if sandbox_kind == SandboxKind::Lead {
+                extra_writable.extend(config.policy.lead_writable.iter().cloned());
+            }
+            let sandbox_spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
+                kind: sandbox_kind,
+                workdir: &params.workdir,
+                git,
+                lead_git,
+                home: &home,
+                tmpdir: home_env.get("TMPDIR").map(Path::new),
+                adapter: Some(&*adapter),
+                extra_writable: &extra_writable,
+                deny_read: match sandbox_kind {
+                    SandboxKind::Lead => &[],
+                    SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => {
+                        &config.policy.sandbox_deny_read
+                    }
+                },
+                allow_read: match sandbox_kind {
+                    SandboxKind::Lead => &[],
+                    SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => {
+                        &config.policy.sandbox_allow_read
+                    }
+                },
+                deny_network: false,
+                data_dir: &self.inner.data_dir,
+            });
+            let profile_path = match if sandbox_plan.kind == SessionSandboxKind::LinuxLandlock {
+                write_rules(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
+            } else {
+                write_profile(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
+            } {
+                Ok(path) => path,
                 Err(error) => {
                     let _ = cleanup(&plan, &spec);
                     let _ = fs::remove_dir_all(&session_dir);
                     return Err(SessionError::SpawnFailed(error));
                 }
             };
-            if let Some(exec_path) = selected.exec_path.as_deref() {
-                let git_env = git_sandbox_env(&env_map);
-                env_map.extend(git_env.clone());
-                inherited_env.extend(git_env);
-                // O HOME do worker vem do ambiente pedido para a sessão; sem ele, do ambiente
-                // herdado do daemon (o mesmo que o PTY recebe). Só sem nenhum dos dois cai no workdir.
-                let mut home_env = inherited_env.clone();
-                home_env.extend(env_map.iter().map(|(k, v)| (k.clone(), v.clone())));
-                let home = effective_home(&home_env, &params.workdir);
-                if !home_env.contains_key("HOME") {
-                    warn!(session = %session_id, workdir = %params.workdir.display(), "HOME ausente no ambiente efetivo do worker; usando workdir como base sem permissões adicionais");
-                }
-                let git = worker_git_write_set(&params.workdir, allowed_ref.as_deref());
-                #[cfg(target_os = "linux")]
-                if let Some(git) = git.as_ref().filter(|g| !g.unmanaged) {
-                    let parent = git.branch.rsplit_once('/').map_or("", |(parent, _)| parent);
-                    let common = if git.common_dir.is_absolute() {
-                        git.common_dir.clone()
-                    } else {
-                        params.workdir.join(&git.common_dir)
-                    };
-                    for path in [
-                        common.join("refs/heads").join(parent),
-                        common.join("logs/refs/heads").join(parent),
-                    ] {
-                        if let Err(error) = fs::create_dir_all(&path) {
-                            let _ = cleanup(&plan, &spec);
-                            let _ = fs::remove_dir_all(&session_dir);
-                            return Err(SessionError::SpawnFailed(format!(
-                                "falha ao criar pasta de ref Git '{}': {error}",
-                                path.display()
-                            )));
-                        }
-                    }
-                }
-                let sandbox_spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
-                    kind: SandboxKind::Worker,
-                    workdir: &params.workdir,
-                    git,
-                    home: &home,
-                    tmpdir: home_env.get("TMPDIR").map(Path::new),
-                    adapter: Some(&*adapter),
-                    extra_writable: &profile.sandbox_writable,
-                    deny_read: &config.policy.sandbox_deny_read,
-                    allow_read: &config.policy.sandbox_allow_read,
-                    deny_network: false,
-                    data_dir: &self.inner.data_dir,
-                });
-                let profile_path = match if selected.info.kind == SessionSandboxKind::LinuxLandlock
-                {
-                    write_rules(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
-                } else {
-                    write_profile(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
-                } {
-                    Ok(path) => path,
-                    Err(error) => {
-                        let _ = cleanup(&plan, &spec);
-                        let _ = fs::remove_dir_all(&session_dir);
-                        return Err(SessionError::SpawnFailed(error));
-                    }
-                };
-                adapter.adapt_plan_for_os_sandbox(&mut plan);
-                let resolved = resolve_program_for_wrapper(
-                    &plan.program,
-                    plan.env
-                        .get("PATH")
-                        .or_else(|| home_env.get("PATH"))
-                        .map(String::as_str),
-                );
-                let (program, args) = if selected.info.kind == SessionSandboxKind::LinuxLandlock {
-                    let mut args = vec![
-                        "--rules".to_string(),
-                        profile_path.display().to_string(),
-                        "--".to_string(),
-                        resolved,
-                    ];
-                    args.extend(plan.args.iter().cloned());
-                    (exec_path.display().to_string(), args)
-                } else {
-                    apply_sandbox_exec(exec_path, &profile_path, &resolved, &plan.args)
-                };
-                plan.program = program;
-                plan.args = args;
-                sandbox_profile_path = Some(profile_path);
-            }
-            sandbox_plan = selected.info;
+            let resolved = resolve_program_for_wrapper(
+                &plan.program,
+                plan.env
+                    .get("PATH")
+                    .or_else(|| home_env.get("PATH"))
+                    .map(String::as_str),
+            );
+            let (program, args) = if sandbox_plan.kind == SessionSandboxKind::LinuxLandlock {
+                let mut args = vec![
+                    "--rules".to_string(),
+                    profile_path.display().to_string(),
+                    "--".to_string(),
+                    resolved,
+                ];
+                args.extend(plan.args.iter().cloned());
+                (exec_path.display().to_string(), args)
+            } else {
+                apply_sandbox_exec(exec_path, &profile_path, &resolved, &plan.args)
+            };
+            plan.program = program;
+            plan.args = args;
+            sandbox_profile_path = Some(profile_path);
         }
         let sanitized_args: Vec<String> = plan
             .args
@@ -1480,6 +1560,7 @@ impl SessionService {
                         lead_profile: params.profile.clone(),
                         workdir: params.workdir.clone(),
                         managed_worktree: params.managed_worktree,
+                        lead_no_sandbox: params.no_sandbox,
                         worker_sessions: Vec::new(),
                         all_sessions: vec![session_id.clone()],
                         manifest: None,
@@ -1559,6 +1640,7 @@ impl SessionService {
                 profile: params.profile.clone(),
                 workdir: params.workdir.clone(),
                 managed_worktree: params.managed_worktree,
+                lead_no_sandbox: params.no_sandbox,
             };
             if let Err(err) = publish_run_event(
                 &*self.inner.bus,
@@ -2939,6 +3021,7 @@ impl SessionService {
             cols,
             rows,
             managed_worktree: true,
+            no_sandbox: false,
         };
 
         if let Err(err) = self
@@ -6735,6 +6818,7 @@ mod tests {
                         lead_profile: "fake".to_string(),
                         workdir: config_dir.path().to_path_buf(),
                         managed_worktree: false,
+                        lead_no_sandbox: false,
                         worker_sessions: Vec::new(),
                         all_sessions: Vec::new(),
                         manifest: None,
@@ -6881,6 +6965,7 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 managed_worktree: true,
+                no_sandbox: false,
             })
             .await
             .unwrap();
@@ -6931,6 +7016,7 @@ mod tests {
             cols: 80,
             rows: 24,
             managed_worktree: false,
+            no_sandbox: false,
         };
         // A retomada (`run.resume`) usa o mesmo `spawn_inner`, com o id nativo e o run existentes.
         let res = if resume {
@@ -7074,6 +7160,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     managed_worktree: false,
+                    no_sandbox: false,
                 },
                 Box::new(TrustOnlyDetector),
             )

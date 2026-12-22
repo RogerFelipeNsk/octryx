@@ -1575,6 +1575,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT"]
                 cols: 80,
                 rows: 24,
                 managed_worktree: false,
+                no_sandbox: false,
             })
             .await
             .unwrap();
@@ -1633,6 +1634,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT"]
                 env,
                 cols: 80,
                 rows: 24,
+                no_sandbox: None,
             })
             .await
             .unwrap();

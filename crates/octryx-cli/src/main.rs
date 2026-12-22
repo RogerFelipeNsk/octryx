@@ -29,9 +29,9 @@ use octryx_core::api::{
     METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_SESSION_GET, METHOD_SESSION_KILL,
     METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_SIGNAL,
     PauseReason, RunInfo, RunPauseParams, RunRef, RunStatus, SESSION_TOKEN_ENV, SessionInfo,
-    SessionKillParams, SessionListParams, SessionRef, SessionSandboxKind, SessionSpawnParams,
-    SessionSpawnResult, SystemPingResult, TaskChecksPayload, TaskSignal, TaskSignalParams,
-    TaskSignalResult, TaskVerdictPayload,
+    SessionKillParams, SessionListParams, SessionRef, SessionSpawnParams, SessionSpawnResult,
+    SystemPingResult, TaskChecksPayload, TaskSignal, TaskSignalParams, TaskSignalResult,
+    TaskVerdictPayload,
 };
 use octryx_core::{
     Event, OctryxConfig, RunId, SessionId, SessionRole, Task, TaskId, TaskState, TaskStatus,
@@ -57,6 +57,10 @@ struct Cli {
     /// Emite saída estruturada em JSON (ou NDJSON no `events tail`).
     #[arg(long, global = true)]
     json: bool,
+
+    /// Abre o lead sem o sandbox de sistema do Octryx.
+    #[arg(long)]
+    no_sandbox: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -103,6 +107,9 @@ enum Commands {
         /// Worktree gerenciado pelo Octryx (D27 / H2).
         #[arg(long)]
         managed_worktree: bool,
+        /// Abre o lead sem o sandbox de sistema do Octryx (só com `--role lead`).
+        #[arg(long)]
+        no_sandbox: bool,
         /// Argumentos extras repassados ao harness (depois de `--`).
         #[arg(last = true)]
         extra_args: Vec<String>,
@@ -323,6 +330,11 @@ enum PolicyAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.no_sandbox && !matches!(cli.command, Commands::Launch(_) | Commands::Spawn { .. }) {
+        bail!(
+            "--no-sandbox só pode ser usado ao abrir um lead (octryx <perfil> ou octryx spawn --role lead)"
+        );
+    }
     match cli.command {
         Commands::Init { force } => return run_init(force, cli.json),
         Commands::Hook {
@@ -343,7 +355,14 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Commands::Launch(args) => return crate::launcher::run(cli.data_dir, args).await,
+        Commands::Launch(args) => {
+            return crate::launcher::run(cli.data_dir, args, cli.no_sandbox).await;
+        }
+        Commands::Spawn {
+            role, no_sandbox, ..
+        } if (cli.no_sandbox || no_sandbox) && role != SessionRole::Lead => {
+            bail!("--no-sandbox só é permitido com --role lead");
+        }
         _ => {}
     }
 
@@ -603,8 +622,16 @@ async fn main() -> Result<()> {
             workdir,
             task,
             managed_worktree,
+            no_sandbox,
             extra_args,
         } => {
+            let no_sandbox = cli.no_sandbox || no_sandbox;
+            if no_sandbox && role != SessionRole::Lead {
+                bail!("--no-sandbox só é permitido com --role lead");
+            }
+            if no_sandbox {
+                eprintln!("aviso: abrindo o lead sem o sandbox do Octryx (--no-sandbox)");
+            }
             let workdir = match workdir {
                 Some(dir) => dir,
                 None => std::env::current_dir().context("falha ao obter diretório atual")?,
@@ -622,6 +649,7 @@ async fn main() -> Result<()> {
                 cols,
                 rows,
                 managed_worktree,
+                no_sandbox,
             };
             let res = client
                 .call(METHOD_SESSION_SPAWN, serde_json::to_value(&params)?)
@@ -1154,11 +1182,7 @@ fn format_session_line(info: &SessionInfo) -> String {
         .warning
         .as_deref()
         .map_or_else(String::new, |warning| format!("  warning={warning}"));
-    let sandbox = match info.sandbox.kind {
-        SessionSandboxKind::MacosSeatbelt => "macos-seatbelt",
-        SessionSandboxKind::LinuxLandlock => "linux-landlock",
-        SessionSandboxKind::None => "none",
-    };
+    let sandbox = crate::launcher::sandbox_kind_label(info.sandbox.kind);
     format!(
         "{}  {}  {}  {}  sandbox={sandbox}  pid={pid}  attached={}{}",
         info.session_id,
@@ -1184,11 +1208,7 @@ fn print_session_details(info: &SessionInfo) {
         .map_or_else(|| "-".to_string(), |ts| ts.to_rfc3339());
     let reason = info.end_reason.as_deref().unwrap_or("-");
     let warning = info.warning.as_deref().unwrap_or("-");
-    let sandbox_kind = match info.sandbox.kind {
-        SessionSandboxKind::MacosSeatbelt => "macos-seatbelt",
-        SessionSandboxKind::LinuxLandlock => "linux-landlock",
-        SessionSandboxKind::None => "none",
-    };
+    let sandbox_kind = crate::launcher::sandbox_kind_label(info.sandbox.kind);
     let sandbox_reason = info.sandbox.reason.as_deref().unwrap_or("-");
     println!(
         "id: {}\nprofile: {}\nadapter: {}\nrole: {}\nstate: {}\nsandbox: {sandbox_kind}\nsandbox_reason: {sandbox_reason}\npid: {pid}\nworkdir: {}\ntask: {task}\nnative: {native}\nstarted: {}\nended: {ended}\nend_reason: {reason}\nwarning: {warning}\nattached: {}",
@@ -1466,9 +1486,125 @@ mod tests {
     #[test]
     fn profile_args_go_to_the_launcher() {
         let cli = Cli::try_parse_from(["octryx", "claude", "--version"]).unwrap();
+        assert!(!cli.no_sandbox);
         match cli.command {
             Commands::Launch(args) => assert_eq!(args, ["claude", "--version"]),
             other => panic!("esperado Launch, obtido {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_sandbox_parses_in_both_positions_and_respects_double_dash() {
+        // Antes do perfil
+        let cli =
+            Cli::try_parse_from(["octryx", "--no-sandbox", "claude", "--model", "opus"]).unwrap();
+        assert!(cli.no_sandbox);
+        match cli.command {
+            Commands::Launch(args) => assert_eq!(args, ["claude", "--model", "opus"]),
+            other => panic!("esperado Launch, obtido {other:?}"),
+        }
+
+        // Depois do perfil (consumida pelo launcher)
+        let cli =
+            Cli::try_parse_from(["octryx", "claude", "--no-sandbox", "--model", "opus"]).unwrap();
+        assert!(!cli.no_sandbox);
+        match cli.command {
+            Commands::Launch(args) => {
+                let (_, _, no_sb, rest) = crate::launcher::take_launcher_flags(args[1..].to_vec());
+                assert!(no_sb);
+                assert_eq!(rest, ["--model", "opus"]);
+            }
+            other => panic!("esperado Launch, obtido {other:?}"),
+        }
+
+        // Depois de `--` no launcher (não interpretada)
+        let cli = Cli::try_parse_from(["octryx", "claude", "--", "--no-sandbox"]).unwrap();
+        assert!(!cli.no_sandbox);
+        match cli.command {
+            Commands::Launch(args) => {
+                let (_, _, no_sb, rest) = crate::launcher::take_launcher_flags(args[1..].to_vec());
+                assert!(!no_sb);
+                assert_eq!(rest, ["--", "--no-sandbox"]);
+            }
+            other => panic!("esperado Launch, obtido {other:?}"),
+        }
+
+        // Antes do perfil e repetida depois de `--`
+        let cli = Cli::try_parse_from(["octryx", "--no-sandbox", "claude", "--", "--no-sandbox"])
+            .unwrap();
+        assert!(cli.no_sandbox);
+        match cli.command {
+            Commands::Launch(args) => {
+                let (_, _, no_sb, rest) = crate::launcher::take_launcher_flags(args[1..].to_vec());
+                assert!(!no_sb);
+                assert_eq!(rest, ["--", "--no-sandbox"]);
+            }
+            other => panic!("esperado Launch, obtido {other:?}"),
+        }
+
+        // Em `spawn --role lead`
+        let cli = Cli::try_parse_from([
+            "octryx",
+            "spawn",
+            "claude",
+            "--role",
+            "lead",
+            "--no-sandbox",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Spawn {
+                role,
+                no_sandbox,
+                extra_args,
+                ..
+            } => {
+                assert_eq!(role, SessionRole::Lead);
+                assert!(no_sandbox);
+                assert!(extra_args.is_empty());
+            }
+            other => panic!("esperado Spawn, obtido {other:?}"),
+        }
+
+        // Em `spawn --role lead -- --no-sandbox`
+        let cli = Cli::try_parse_from([
+            "octryx",
+            "spawn",
+            "claude",
+            "--role",
+            "lead",
+            "--",
+            "--no-sandbox",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Spawn {
+                role,
+                no_sandbox,
+                extra_args,
+                ..
+            } => {
+                assert_eq!(role, SessionRole::Lead);
+                assert!(!no_sandbox);
+                assert_eq!(extra_args, ["--no-sandbox"]);
+            }
+            other => panic!("esperado Spawn, obtido {other:?}"),
+        }
+
+        // `octryx --no-sandbox spawn claude --role lead`
+        let cli = Cli::try_parse_from([
+            "octryx",
+            "--no-sandbox",
+            "spawn",
+            "claude",
+            "--role",
+            "lead",
+        ])
+        .unwrap();
+        assert!(cli.no_sandbox);
+        match cli.command {
+            Commands::Spawn { role, .. } => assert_eq!(role, SessionRole::Lead),
+            other => panic!("esperado Spawn, obtido {other:?}"),
         }
     }
 
