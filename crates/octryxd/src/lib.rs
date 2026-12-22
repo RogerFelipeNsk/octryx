@@ -1,6 +1,7 @@
 //! Daemon `octryxd`: serviço do Core, Control API e recuperação de projeções.
 
 pub mod approvals;
+pub mod clean;
 pub mod cycle;
 pub mod daemon;
 pub mod error;
