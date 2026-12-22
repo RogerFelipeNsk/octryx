@@ -333,23 +333,38 @@ fn signal_submitted_sends_task_signal() {
 }
 
 #[test]
-fn stop_all_calls_system_stop_all() {
-    let daemon = FakeDaemon::start(|method, params| {
-        assert_eq!(method, METHOD_SYSTEM_STOP_ALL);
-        assert!(params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty));
-        json!({ "killed": 3 })
+fn stop_all_stops_sessions_and_then_terminates_the_daemon_process() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // Processo descartável no papel do daemon, para conferir o sinal recebido.
+    let mut victim = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = victim.id();
+    let daemon = FakeDaemon::start(move |method, params| match method {
+        METHOD_SYSTEM_STOP_ALL => {
+            assert!(params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty));
+            json!({ "stopped_sessions": ["s1", "s2", "s3"], "blocked_tasks": [] })
+        }
+        "system.ping" => {
+            json!({ "version": "0.1.0", "pid": pid, "uptime_ms": 1, "data_dir": "/tmp/example" })
+        }
+        other => panic!("método inesperado: {other}"),
     });
     let out = run_octryx(daemon.data_dir(), &["stop", "--all"]);
+    let still_running = victim.try_wait().unwrap().is_none();
+    if still_running && !out.status.success() {
+        let _ = victim.kill();
+    }
+    let status = victim.wait().unwrap();
     assert!(
         out.status.success(),
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(status.signal(), Some(15));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("3"), "{stdout}");
-    let calls = daemon.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0, METHOD_SYSTEM_STOP_ALL);
+    assert!(stdout.contains("3 sessão"), "{stdout}");
+    let methods: Vec<String> = daemon.calls().into_iter().map(|call| call.0).collect();
+    assert_eq!(methods, [METHOD_SYSTEM_STOP_ALL, "system.ping"]);
 }
 
 #[test]

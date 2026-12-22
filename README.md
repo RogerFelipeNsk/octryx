@@ -90,7 +90,7 @@ Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and arm6
 curl -fsSL https://raw.githubusercontent.com/RogerFelipeNsk/octryx/main/scripts/install.sh | sh
 ```
 
-The script picks your platform, downloads the latest release, checks its SHA-256 and installs `octryx`, `octryxd` and, on Linux, `octryx-sandbox` into `~/.local/bin` (no `sudo`). `OCTRYX_VERSION=0.1.0` pins a version and `OCTRYX_INSTALL_DIR` changes the folder. Keep the binaries together: the CLI and the daemon look for each other in their own folder. After an upgrade, run `octryx stop --all` so a running daemon restarts on the new binary.
+The script picks your platform, downloads the latest release, checks its SHA-256 and installs `octryx`, `octryxd` and, on Linux, `octryx-sandbox` into `~/.local/bin` (no `sudo`). `OCTRYX_VERSION=0.1.0` pins a version and `OCTRYX_INSTALL_DIR` changes the folder. Keep the binaries together: the CLI and the daemon look for each other in their own folder. After an upgrade, run `octryx stop --all` to end live sessions and the running daemon; the next session starts the new binary. The 0.1.0 and 0.1.1 CLIs leave the daemon running, so use the command from the new version.
 
 The macOS binaries are not signed. `curl` does not set the quarantine flag, so they run as installed; a tarball downloaded with a browser needs `xattr -d com.apple.quarantine` on each binary.
 
@@ -202,7 +202,7 @@ A run can stop in the middle of a round without losing the worktree or pending i
 
 Pause asks each agent for a handoff, snapshots worktrees onto `refs/octryx/checkpoints/…` without touching the working tree, and records a manifest. Resume prefers native harness resume (`claude --resume`, `codex resume`, `agy --conversation`, `kiro-cli chat --resume-id`) and falls back to a briefing file. You can resume with a different lead harness than the one that paused (`octryx codex --resume`). After a daemon crash the run is recovered as paused (`daemon_crash`) and can be resumed the same way.
 
-`octryx runs` lists active runs; `octryx runs --all` includes ended ones. `octryx stop --all` is the kill switch for every live session.
+`octryx runs` lists active runs; `octryx runs --all` includes ended ones. `octryx stop --all` is the kill switch: it ends every live session and then the daemon, which starts again on demand.
 
 ## Prefix shortcuts
 

@@ -8,6 +8,7 @@ mod mcp;
 mod prefix;
 mod raw;
 mod shell_init;
+mod stop;
 mod term;
 
 use std::collections::BTreeMap;
@@ -155,7 +156,7 @@ enum Commands {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Kill switch: encerra todas as sessões do daemon.
+    /// Kill switch: encerra todas as sessões e o daemon, que sobe de novo sob demanda.
     Stop {
         /// Encerra todas as sessões (obrigatório).
         #[arg(long)]
@@ -600,15 +601,23 @@ async fn main() -> Result<()> {
             if !all {
                 bail!("octryx stop exige --all (kill switch de todas as sessões)");
             }
-            let res = client.call(METHOD_SYSTEM_STOP_ALL, Value::Null).await?;
+            let mut res = client.call(METHOD_SYSTEM_STOP_ALL, Value::Null).await?;
+            // Só depois do `stop_all` aceito: numa sessão de agente ele é recusado e nada muda.
+            let ping: SystemPingResult =
+                serde_json::from_value(client.call("system.ping", Value::Null).await?)?;
+            drop(client);
+            stop::terminate_daemon(&data_dir, ping.pid).await?;
             if cli.json {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("daemon_stopped".to_string(), Value::Bool(true));
+                }
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
-                let n = res.get("killed").and_then(Value::as_u64);
-                match n {
-                    Some(count) => println!("{count} sessão(ões) encerrada(s)"),
-                    None => println!("todas as sessões encerradas"),
-                }
+                let count = res
+                    .get("stopped_sessions")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                println!("{count} sessão(ões) encerrada(s); daemon parado");
             }
         }
         Commands::Runs { all } => {
