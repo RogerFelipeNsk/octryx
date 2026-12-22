@@ -42,7 +42,8 @@ const HOOK_EVENTS: &[&str] = &[
     "SessionEnd",
 ];
 
-const PRETOOL_MATCHER: &str = "Bash|Edit|Write|MultiEdit";
+/// Escrita, comando e toda ferramenta MCP. `Read`, `Grep` e afins ficam só com o guarda de leitura.
+const PRETOOL_MATCHER: &str = "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*";
 
 /// Prazo, em segundos, do guarda de leitura: roda local, sem daemon.
 const READ_GUARD_TIMEOUT_SECS: u64 = 10;

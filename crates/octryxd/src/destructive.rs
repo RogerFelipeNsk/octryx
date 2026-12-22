@@ -330,6 +330,56 @@ pub fn evaluate_command(
     evaluator.best
 }
 
+/// Avalia um caminho que uma ferramenta de escrita (não shell) vai alterar, sem consultar o git:
+/// credenciais, `.git` e a raiz do projeto são negados; fora do projeto e dos temporários pede
+/// aprovação; dentro do projeto passa.
+#[must_use]
+pub fn evaluate_write_path(
+    path: &str,
+    ctx: &DestructiveContext<'_>,
+    git: &dyn GitProbe,
+) -> DestructiveResult {
+    let norm_home = ctx.home.map(normalize_with_symlinks);
+    let mut evaluator = Evaluator {
+        ctx,
+        git,
+        project_root: normalize_with_symlinks(ctx.project_root),
+        home: norm_home.clone(),
+        temp_dirs: ctx
+            .temp_dirs
+            .iter()
+            .map(|p| normalize_with_symlinks(p))
+            .collect(),
+        best: DestructiveResult::allow(),
+        git_error: std::cell::RefCell::new(None),
+        started: Instant::now(),
+    };
+    let expanded = match (path.strip_prefix("~/"), &norm_home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ if path == "~" => match &norm_home {
+            Some(home) => home.clone(),
+            None => return unparseable_result(ctx, "HOME desconhecido", Some("escrita")),
+        },
+        _ => PathBuf::from(path),
+    };
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        ctx.cwd.join(expanded)
+    };
+    let resolved = normalize_with_symlinks(&absolute);
+    let shown = vec![resolved.display().to_string()];
+    // Dentro do projeto o git não decide: criar ou editar arquivo é o uso normal.
+    if let Some(why) = evaluator.deny_reason_for_path(&resolved) {
+        evaluator.record_deny("escrita", why, shown);
+    } else if !evaluator.is_inside_project(&resolved)
+        && !evaluator.is_strictly_inside_temp(&resolved)
+    {
+        evaluator.record_ask("escrita", "alvo fora do projeto e dos temporários", shown);
+    }
+    evaluator.best
+}
+
 fn unparseable_result(
     ctx: &DestructiveContext<'_>,
     detail: &str,

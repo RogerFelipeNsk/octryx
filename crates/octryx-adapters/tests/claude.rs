@@ -131,8 +131,19 @@ fn spawn_plan_writes_only_session_dir() {
     assert_eq!(settings["hooks"]["PermissionRequest"][0]["matcher"], "*");
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["matcher"],
-        "Bash|Edit|Write|MultiEdit"
+        "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*"
     );
+    // O matcher é uma regex ancorada: cobre MCP e NotebookEdit, mas não as ferramentas de leitura.
+    let matcher = settings["hooks"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap();
+    let re = regex::Regex::new(&format!("^(?:{matcher})$")).unwrap();
+    for tool in ["NotebookEdit", "mcp__outro__criar", "mcp__octryx__status"] {
+        assert!(re.is_match(tool), "{tool}");
+    }
+    for tool in ["Read", "Grep", "Glob", "NotebookRead", "WebFetch"] {
+        assert!(!re.is_match(tool), "{tool}");
+    }
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
         140
@@ -748,6 +759,11 @@ fn settings_open_no_broad_claude_read_and_install_fail_closed_guard() {
         assert!(tools.contains(&tool), "{tool}");
     }
     assert_eq!(guard["hooks"][0]["onFailure"], "block");
+    // O guarda de leitura não ganhou NotebookEdit nem MCP.
+    assert_eq!(
+        guard["matcher"],
+        "Read|Grep|Glob|LSP|NotebookRead|Bash|Monitor"
+    );
     let slug: String = fs::canonicalize(&workdir)
         .unwrap()
         .to_str()
