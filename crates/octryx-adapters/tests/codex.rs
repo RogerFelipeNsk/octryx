@@ -1009,3 +1009,87 @@ fn role_briefing_goes_to_developer_instructions_unless_profile_sets_them() {
         1
     );
 }
+
+#[test]
+fn codex_lead_sandbox_matrix_and_os_adaptation() {
+    use octryx_adapters::codex_lead_uses_octryx_sandbox;
+
+    let cases: &[(CodexSandboxMode, &[&str], bool)] = &[
+        (CodexSandboxMode::WorkspaceWrite, &[], false),
+        (CodexSandboxMode::ReadOnly, &[], false),
+        (CodexSandboxMode::None, &[], true),
+        (CodexSandboxMode::None, &["-s", "read-only"], false),
+        (CodexSandboxMode::None, &["-s=read-only"], false),
+        (CodexSandboxMode::None, &["--sandbox=read-only"], false),
+        (CodexSandboxMode::None, &["-s", "workspace-write"], false),
+        (CodexSandboxMode::None, &["-s=workspace-write"], false),
+        (
+            CodexSandboxMode::None,
+            &["--sandbox=workspace-write"],
+            false,
+        ),
+        (CodexSandboxMode::None, &["--full-auto"], false),
+        (
+            CodexSandboxMode::None,
+            &["-c", "sandbox_mode=read-only"],
+            false,
+        ),
+        (
+            CodexSandboxMode::None,
+            &["-c", "sandbox_mode=workspace-write"],
+            false,
+        ),
+        (CodexSandboxMode::WorkspaceWrite, &["--yolo"], true),
+        (CodexSandboxMode::ReadOnly, &["--yolo"], true),
+        (
+            CodexSandboxMode::WorkspaceWrite,
+            &["--dangerously-bypass-approvals-and-sandbox"],
+            true,
+        ),
+        (
+            CodexSandboxMode::WorkspaceWrite,
+            &["-s", "danger-full-access"],
+            true,
+        ),
+        (CodexSandboxMode::ReadOnly, &["-s=danger-full-access"], true),
+        (
+            CodexSandboxMode::WorkspaceWrite,
+            &["--sandbox=danger-full-access"],
+            true,
+        ),
+        (
+            CodexSandboxMode::WorkspaceWrite,
+            &["-c", "sandbox_mode=danger-full-access"],
+            true,
+        ),
+    ];
+
+    for (mode, extra, expected_octryx) in cases {
+        let extra_vec: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+        let res = codex_lead_uses_octryx_sandbox(*mode, &extra_vec);
+        assert_eq!(
+            res.is_ok(),
+            *expected_octryx,
+            "mode={mode:?} extra={extra:?} got={res:?}"
+        );
+    }
+
+    // Com codex_lead_sandbox = "none", adapt_plan_for_os_sandbox deve acrescentar danger-full-access.
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_repo(tmp.path());
+    let mut sp = lead_spec(&repo, &tmp.path().join("s-none"));
+    sp.codex_lead_sandbox = CodexSandboxMode::None;
+    let mut plan = CodexAdapter::new().prepare(&sp).unwrap();
+    assert!(sandbox_values(&plan.args).is_empty());
+    CodexAdapter.adapt_plan_for_os_sandbox(&mut plan);
+    assert_eq!(sandbox_values(&plan.args), ["danger-full-access"]);
+
+    // Com --yolo, prepare não acrescenta -s e adapt_plan_for_os_sandbox não duplica -s nem -a.
+    let mut yolo_sp = lead_spec(&repo, &tmp.path().join("s-yolo"));
+    yolo_sp.extra_args = vec!["--yolo".to_string()];
+    let mut yolo_plan = CodexAdapter::new().prepare(&yolo_sp).unwrap();
+    assert!(sandbox_values(&yolo_plan.args).is_empty());
+    CodexAdapter.adapt_plan_for_os_sandbox(&mut yolo_plan);
+    assert!(sandbox_values(&yolo_plan.args).is_empty());
+    assert!(!yolo_plan.args.iter().any(|a| a == "--ask-for-approval"));
+}

@@ -151,7 +151,10 @@ time.sleep(30)
     fs::write(
         repo.join("octryx.toml"),
         format!(
-            r#"[agents.custom]
+            r#"[policy]
+lead_sandbox = "none"
+
+[agents.custom]
 command = "{}"
 adapter = "pty-generic"
 env_allow = ["PATH", "LEAD_TOK_OUT"]
@@ -555,7 +558,7 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
         fs::write(
             repo.join("octryx.toml"),
             format!(
-                "[notify]\ncommand = []\n\n[policy]\nworker_sandbox = \"none\"\n\n[agents.lead]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
+                "[notify]\ncommand = []\n\n[policy]\nlead_sandbox = \"none\"\nworker_sandbox = \"none\"\n\n[agents.lead]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
                 lead_script.display(),
                 worker_script.display()
             ),
@@ -1080,6 +1083,7 @@ with open(path, "w") as f:
                 cols: 80,
                 rows: 24,
                 managed_worktree: true,
+                no_sandbox: false,
             },
             adapter,
         )
@@ -1235,7 +1239,7 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
         fs::write(
             repo.join("octryx.toml"),
             format!(
-                "[notify]\ncommand = []\n\n[agents.lead]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
+                "[policy]\nlead_sandbox = \"none\"\n\n[notify]\ncommand = []\n\n[agents.lead]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
                 script.display()
             ),
         )

@@ -64,6 +64,8 @@ pub struct SessionSpec {
     /// `[policy] codex_lead_sandbox`: sandbox do Codex quando o papel é `Lead`. Preenchido pelo
     /// daemon a partir da config, no spawn e na retomada.
     pub codex_lead_sandbox: CodexSandboxMode,
+    /// `true` quando o sandbox de SO do Octryx está ativo para esta sessão de lead.
+    pub lead_sandbox_active: bool,
 }
 
 impl SessionSpec {
@@ -90,6 +92,7 @@ impl SessionSpec {
             managed_worktree: false,
             approval_timeout_seconds: DEFAULT_APPROVAL_TIMEOUT_SECS,
             codex_lead_sandbox: CodexSandboxMode::default(),
+            lead_sandbox_active: false,
         }
     }
 }

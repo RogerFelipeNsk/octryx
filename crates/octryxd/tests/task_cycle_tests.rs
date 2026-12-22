@@ -246,7 +246,7 @@ time.sleep(30)
     fs::write(
         repo.join("octryx.toml"),
         format!(
-            "[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\"]\n",
+            "[policy]\nlead_sandbox = \"none\"\n\n[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\"]\n",
             fake_script.display()
         ),
     )
@@ -554,7 +554,10 @@ time.sleep(30)
     fs::write(
         repo.join("octryx.toml"),
         format!(
-            r#"[agents.lead_fake]
+            r#"[policy]
+lead_sandbox = "none"
+
+[agents.lead_fake]
 command = "{}"
 adapter = "pty-generic"
 env_allow = ["PATH", "LEAD_TOK_OUT"]
@@ -1218,7 +1221,7 @@ async fn entrega_repetida_em(status: TaskStatus, diferente: bool) {
     let agent = repo.join("agent.sh");
     fs::write(&agent, "#!/bin/sh\nprintf %s \"$OCTRYX_SESSION_TOKEN\" > \"${TOK_OUT:-.octryx/token}\"\nsleep 60\n").unwrap();
     fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(repo.join("octryx.toml"), format!("[notify]\ncommand = []\n[policy]\nworker_sandbox = \"none\"\n[agents.fake]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\", \"HOME\"]\n", agent.display())).unwrap();
+    fs::write(repo.join("octryx.toml"), format!("[notify]\ncommand = []\n[policy]\nlead_sandbox = \"none\"\nworker_sandbox = \"none\"\n[agents.fake]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\", \"HOME\"]\n", agent.display())).unwrap();
     let reviewer = data.path().join("reviewer.sh");
     fs::write(
         &reviewer,

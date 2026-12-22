@@ -157,7 +157,7 @@ async fn worker_sandbox_none_is_visible_in_session_and_spawned_event() {
 }
 
 #[tokio::test]
-async fn lead_is_not_wrapped_even_when_worker_sandbox_os_is_required() {
+async fn lead_follows_lead_sandbox_setting_independently_of_worker_sandbox() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let root = TempDir::new().unwrap();
         let data_dir = root.path().join("data");
@@ -166,7 +166,14 @@ async fn lead_is_not_wrapped_even_when_worker_sandbox_os_is_required() {
         fs::create_dir_all(&workdir).unwrap();
         let script = workdir.join("fake-lead.sh");
         write_exec(&script, "#!/bin/sh\nsleep 30\n");
-        write_fake_config(&workdir, &script, "os", "[\"PATH\"]");
+        fs::write(
+            workdir.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[policy]\nworker_sandbox = \"os\"\nlead_sandbox = \"none\"\n\n[agents.fake]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
+                script.display()
+            ),
+        )
+        .unwrap();
 
         let daemon = start_daemon(DaemonConfig {
             data_dir: data_dir.clone(),

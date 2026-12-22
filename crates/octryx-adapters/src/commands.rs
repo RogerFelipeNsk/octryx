@@ -113,6 +113,19 @@ pub fn role_briefing(role: SessionRole) -> Option<&'static str> {
     }
 }
 
+/// Orientação de papel ajustada ao estado do sandbox do lead na sessão.
+#[must_use]
+pub fn role_briefing_for_spec(spec: &crate::SessionSpec) -> Option<String> {
+    let base = role_briefing(spec.role)?;
+    if spec.role == SessionRole::Lead && spec.lead_sandbox_active {
+        Some(format!("{base}\n{LEAD_SANDBOX_BRIEFING_LINE}"))
+    } else {
+        Some(base.to_string())
+    }
+}
+
+const LEAD_SANDBOX_BRIEFING_LINE: &str = "- Escrita fora do projeto é negada de propósito pelo sandbox do Octryx; não contorne; peça ao humano para reabrir com `--no-sandbox` ou incluir a pasta em `lead_writable`.";
+
 const LEAD_BRIEFING: &str = "\
 Você é o LEAD de uma run do Octryx: planeja, delega e acompanha. Workers do Octryx executam as tasks; você não executa o trabalho delegado.
 
@@ -173,5 +186,27 @@ mod briefing_tests {
         assert!(start.body.contains("get_playbook"));
         assert!(start.body.contains("max_concurrent"));
         assert!(start.body.contains("allowed_paths"));
+
+        let mut spec = crate::SessionSpec::new(
+            octryx_core::SessionId::new("sess-lead-sb").unwrap(),
+            SessionRole::Lead,
+            "/tmp/p",
+            "/tmp/s",
+            "/usr/bin/octryx",
+            "OCTRYX_SESSION_TOKEN",
+        );
+        let sem_sandbox = super::role_briefing_for_spec(&spec).unwrap();
+        assert!(!sem_sandbox.contains("lead_writable"));
+        spec.lead_sandbox_active = true;
+        let com_sandbox = super::role_briefing_for_spec(&spec).unwrap();
+        assert!(
+            com_sandbox.contains("escrita fora do projeto")
+                || com_sandbox.contains("Escrita fora do projeto")
+        );
+        assert!(com_sandbox.contains("--no-sandbox"));
+        assert!(com_sandbox.contains("lead_writable"));
+        spec.role = SessionRole::Worker;
+        let worker_sb = super::role_briefing_for_spec(&spec).unwrap();
+        assert!(!worker_sb.contains("lead_writable"));
     }
 }

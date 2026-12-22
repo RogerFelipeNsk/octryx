@@ -46,6 +46,8 @@ pub enum SessionSandboxKind {
     MacosSeatbelt,
     /// Sandbox Landlock do Linux.
     LinuxLandlock,
+    /// Sandbox nativo do próprio harness (ex.: Codex com `workspace-write` ou `read-only`).
+    Harness,
     /// Nenhum sandbox de sistema aplicado.
     #[default]
     None,
@@ -93,6 +95,9 @@ pub struct SessionSpawnParams {
     /// só nesse caso o modal "confiar nesta pasta?" é aceito automaticamente.
     #[serde(default)]
     pub managed_worktree: bool,
+    /// Desliga o sandbox de SO para o lead desta run (aceito só para lead em chamada humana).
+    #[serde(default)]
+    pub no_sandbox: bool,
 }
 
 /// Resultado de `session.spawn`.
@@ -981,6 +986,9 @@ pub struct RunInfo {
     pub sessions: Vec<SessionId>,
     /// Manifesto, quando pausada.
     pub manifest: Option<CheckpointManifest>,
+    /// `true` quando a run foi aberta com `--no-sandbox`.
+    #[serde(default)]
+    pub lead_no_sandbox: bool,
 }
 
 /// Parâmetros de `run.get`, `run.end` e afins.
@@ -1035,6 +1043,9 @@ pub struct RunResumeParams {
     pub cols: u16,
     /// Tamanho do terminal do lead.
     pub rows: u16,
+    /// Escolha de `--no-sandbox` na retomada (`None` mantém a escolha da run).
+    #[serde(default)]
+    pub no_sandbox: Option<bool>,
 }
 
 /// Resultado de `run.resume`.
@@ -1289,6 +1300,17 @@ mod tests {
         }))
         .unwrap();
         assert!(ok.env.is_empty() && ok.session_id.is_none() && ok.extra_args.is_empty());
+        assert!(!ok.no_sandbox);
+        let with_no_sb: SessionSpawnParams = serde_json::from_value(serde_json::json!({
+            "profile": "claude", "role": "lead", "workdir": "/w", "cols": 120, "rows": 40,
+            "no_sandbox": true
+        }))
+        .unwrap();
+        assert!(with_no_sb.no_sandbox);
+        assert_eq!(
+            serde_json::to_value(SessionSandboxKind::Harness).unwrap(),
+            serde_json::json!("harness")
+        );
         let bad = serde_json::from_value::<SessionSpawnParams>(serde_json::json!({
             "profile": "claude", "role": "lead", "workdir": "/w", "cols": 1, "rows": 1, "x": 1
         }));

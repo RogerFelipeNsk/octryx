@@ -387,4 +387,117 @@ fn resume_with_explicit_id_skips_list() {
         .find(|(m, _)| m == METHOD_RUN_RESUME)
         .expect("run.resume");
     assert_eq!(resume.1["run_id"], "run-chosen");
+    assert_eq!(resume.1["no_sandbox"], false);
+}
+
+#[test]
+fn launcher_no_sandbox_both_positions_double_dash_and_resume_flag() {
+    let cwd = TempDir::new().unwrap();
+
+    // `octryx claude --no-sandbox`
+    let daemon = FakeDaemon::start(|method, _params| match method {
+        "session.spawn" => json!({
+            "session_id": "sess-lead",
+            "pid": 7,
+            "native_session_id": null,
+            "warnings": []
+        }),
+        "session.attach" => sample_session("sess-lead"),
+        _ => json!({}),
+    });
+    let out = run_octryx_in(
+        daemon.data_dir(),
+        &["claude", "--no-sandbox", "--model", "opus"],
+        Some(cwd.path()),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("sem o sandbox do Octryx"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    let spawn = daemon
+        .calls()
+        .into_iter()
+        .find(|(m, _)| m == "session.spawn")
+        .expect("session.spawn");
+    assert_eq!(spawn.1["no_sandbox"], true);
+    assert_eq!(spawn.1["extra_args"], json!(["--model", "opus"]));
+    drop(daemon);
+
+    // `octryx --no-sandbox claude`
+    let daemon = FakeDaemon::start(|method, _params| match method {
+        "session.spawn" => json!({
+            "session_id": "sess-lead",
+            "pid": 7,
+            "native_session_id": null,
+            "warnings": []
+        }),
+        "session.attach" => sample_session("sess-lead"),
+        _ => json!({}),
+    });
+    let out = run_octryx_in(
+        daemon.data_dir(),
+        &["--no-sandbox", "claude", "--model", "opus"],
+        Some(cwd.path()),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("sem o sandbox do Octryx"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    let spawn = daemon
+        .calls()
+        .into_iter()
+        .find(|(m, _)| m == "session.spawn")
+        .expect("session.spawn");
+    assert_eq!(spawn.1["no_sandbox"], true);
+    assert_eq!(spawn.1["extra_args"], json!(["--model", "opus"]));
+    drop(daemon);
+
+    // `octryx claude -- --no-sandbox`
+    let daemon = FakeDaemon::start(|method, _params| match method {
+        "session.spawn" => json!({
+            "session_id": "sess-lead",
+            "pid": 7,
+            "native_session_id": null,
+            "warnings": []
+        }),
+        "session.attach" => sample_session("sess-lead"),
+        _ => json!({}),
+    });
+    let out = run_octryx_in(
+        daemon.data_dir(),
+        &["claude", "--", "--no-sandbox"],
+        Some(cwd.path()),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("sem o sandbox"), "{stderr}");
+    let spawn = daemon
+        .calls()
+        .into_iter()
+        .find(|(m, _)| m == "session.spawn")
+        .expect("session.spawn");
+    assert_eq!(spawn.1["no_sandbox"], false);
+    assert_eq!(spawn.1["extra_args"], json!(["--", "--no-sandbox"]));
+    drop(daemon);
+
+    // `octryx claude --resume run-chosen --no-sandbox`
+    let daemon = FakeDaemon::start(|method, params| match method {
+        METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap_or("")),
+        "session.attach" => sample_session("sess-lead-new"),
+        _ => json!({}),
+    });
+    let out = run_octryx_in(
+        daemon.data_dir(),
+        &["claude", "--resume", "run-chosen", "--no-sandbox"],
+        Some(cwd.path()),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("retomando o lead sem o sandbox"),
+        "{stderr}"
+    );
+    let resume = daemon
+        .calls()
+        .into_iter()
+        .find(|(m, _)| m == METHOD_RUN_RESUME)
+        .expect("run.resume");
+    assert_eq!(resume.1["run_id"], "run-chosen");
+    assert_eq!(resume.1["no_sandbox"], true);
 }

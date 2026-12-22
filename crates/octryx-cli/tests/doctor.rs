@@ -574,6 +574,39 @@ fn doctor_reports_live_daemon_pid_version_and_ended_run_trust() {
     );
 }
 
+#[test]
+fn doctor_warns_when_lead_or_worker_sandbox_is_none() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    let project = tmp.path().join("project");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        project.join("octryx.toml"),
+        "[notify]\ncommand = []\n[policy]\nlead_sandbox = \"none\"\nworker_sandbox = \"none\"\n",
+    )
+    .unwrap();
+
+    let output = run_doctor(&data_dir, &home, bin.as_os_str(), &project);
+    let output_checks = checks(&output);
+    let lead = check(&output_checks, "sandbox.lead");
+    assert_eq!(lead["status"], "aviso");
+    assert!(lead["detail"].as_str().unwrap().contains("lead_sandbox"));
+
+    let worker = check(&output_checks, "sandbox.worker");
+    assert_eq!(worker["status"], "aviso");
+    assert!(
+        worker["detail"]
+            .as_str()
+            .unwrap()
+            .contains("worker_sandbox")
+    );
+}
+
 struct FakeRpcDaemon {
     data_dir: PathBuf,
     stop: Arc<AtomicBool>,

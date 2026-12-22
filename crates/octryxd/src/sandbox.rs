@@ -7,11 +7,11 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use octryx_adapters::{
-    Adapter, GitWriteSet, SandboxKind, SandboxSpec, expand_home_path, generate_landlock_rules,
-    generate_profile, resolve_deny_read,
+    Adapter, GitWriteSet, LeadGitDirs, SandboxKind, SandboxSpec, expand_home_path,
+    generate_landlock_rules, generate_profile, resolve_deny_read,
 };
-use octryx_core::WorkerSandboxMode;
 use octryx_core::api::{SessionSandbox, SessionSandboxKind};
+use octryx_core::{LeadSandboxMode, WorkerSandboxMode};
 use tracing::warn;
 
 pub(crate) const DEFAULT_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -29,77 +29,160 @@ pub(crate) struct WorkerSandboxPlan {
     pub exec_path: Option<PathBuf>,
 }
 
-/// Resolve o modo de sandbox para um worker. `is_macos` e `exec_path` são parâmetros para teste.
+/// Resolve o modo de sandbox para um worker, revisor ou checks.
+/// `platform` e `exec_path` são parâmetros para teste.
 pub(crate) fn resolve_worker_sandbox(
     mode: WorkerSandboxMode,
     platform: SandboxPlatform,
     exec_path: &Path,
 ) -> Result<WorkerSandboxPlan, String> {
-    match mode {
+    let label = match mode {
         WorkerSandboxMode::None => {
             let reason = "desativado por policy.worker_sandbox=none".to_string();
             warn!(%reason, "worker sem sandbox de sistema");
+            return Ok(none_plan(reason));
+        }
+        WorkerSandboxMode::Auto => "auto",
+        WorkerSandboxMode::Os => "os",
+    };
+    resolve_required_os_sandbox(
+        platform,
+        exec_path,
+        &format!("worker_sandbox={label}"),
+        "defina worker_sandbox = \"none\" no octryx.toml se quiser seguir sem sandbox",
+    )
+}
+
+/// Resolve o modo de sandbox para uma sessão de lead.
+pub(crate) fn resolve_lead_sandbox(
+    mode: LeadSandboxMode,
+    no_sandbox: bool,
+    platform: SandboxPlatform,
+    exec_path: &Path,
+) -> Result<WorkerSandboxPlan, String> {
+    if no_sandbox {
+        let reason = "desativado por --no-sandbox".to_string();
+        warn!(%reason, "lead sem sandbox de sistema");
+        return Ok(none_plan(reason));
+    }
+    match mode {
+        LeadSandboxMode::None => {
+            let reason = "desativado por policy.lead_sandbox=none".to_string();
+            warn!(%reason, "lead sem sandbox de sistema");
             Ok(none_plan(reason))
         }
-        WorkerSandboxMode::Auto
-            if matches!(
-                platform,
-                SandboxPlatform::Other | SandboxPlatform::Linux { abi2: false }
-            ) =>
-        {
-            let reason =
-                "sandbox de sistema indisponível neste sistema (worker_sandbox=auto)".to_string();
-            warn!(%reason, "worker sem sandbox de sistema");
-            Ok(none_plan(reason))
-        }
-        WorkerSandboxMode::Os if matches!(platform, SandboxPlatform::Other) => {
-            Err("worker_sandbox=os não é suportado nesta plataforma".to_string())
-        }
-        WorkerSandboxMode::Os if matches!(platform, SandboxPlatform::Linux { abi2: false }) => {
-            Err("worker_sandbox=os exige Landlock ABI 2 ou superior".to_string())
-        }
-        WorkerSandboxMode::Auto | WorkerSandboxMode::Os
-            if matches!(platform, SandboxPlatform::Linux { abi2: true })
-                && !exec_path.is_file() =>
-        {
-            if mode == WorkerSandboxMode::Os {
-                Err(format!(
-                    "worker_sandbox=os exige octryx-sandbox ao lado do daemon: {}",
-                    exec_path.display()
-                ))
-            } else {
-                let reason = format!(
-                    "octryx-sandbox ausente ao lado do daemon: {}; worker_sandbox=auto seguiu sem sandbox",
-                    exec_path.display()
-                );
-                warn!(%reason, "worker sem sandbox de sistema");
-                Ok(none_plan(reason))
-            }
-        }
-        WorkerSandboxMode::Auto if platform == SandboxPlatform::Macos && !exec_path.is_file() => {
-            let reason =
-                format!("{DEFAULT_SANDBOX_EXEC} ausente; worker_sandbox=auto seguiu sem sandbox");
-            warn!(%reason, "worker sem sandbox de sistema");
-            Ok(none_plan(reason))
-        }
-        WorkerSandboxMode::Os if platform == SandboxPlatform::Macos && !exec_path.is_file() => {
-            Err(format!(
-                "worker_sandbox=os exige sandbox-exec executável em {}",
-                exec_path.display()
-            ))
-        }
-        WorkerSandboxMode::Auto | WorkerSandboxMode::Os => Ok(WorkerSandboxPlan {
+        LeadSandboxMode::Os => resolve_required_os_sandbox(
+            platform,
+            exec_path,
+            "lead_sandbox=os",
+            "use --no-sandbox ou defina lead_sandbox = \"none\" no octryx.toml",
+        ),
+    }
+}
+
+fn resolve_required_os_sandbox(
+    platform: SandboxPlatform,
+    exec_path: &Path,
+    setting: &str,
+    hint: &str,
+) -> Result<WorkerSandboxPlan, String> {
+    match platform {
+        SandboxPlatform::Other => Err(format!(
+            "{setting}: sandbox de sistema não é suportado nesta plataforma; {hint}"
+        )),
+        SandboxPlatform::Linux { abi2: false } => Err(format!(
+            "{setting} exige Landlock ABI 2 ou superior; {hint}"
+        )),
+        SandboxPlatform::Linux { abi2: true } if !exec_path.is_file() => Err(format!(
+            "{setting} exige octryx-sandbox ao lado do daemon ({}); {hint}",
+            exec_path.display()
+        )),
+        SandboxPlatform::Macos if !exec_path.is_file() => Err(format!(
+            "{setting} exige sandbox-exec executável em {}; {hint}",
+            exec_path.display()
+        )),
+        SandboxPlatform::Linux { abi2: true } => Ok(WorkerSandboxPlan {
             info: SessionSandbox {
-                kind: if matches!(platform, SandboxPlatform::Linux { .. }) {
-                    SessionSandboxKind::LinuxLandlock
-                } else {
-                    SessionSandboxKind::MacosSeatbelt
-                },
+                kind: SessionSandboxKind::LinuxLandlock,
+                reason: None,
+            },
+            exec_path: Some(exec_path.to_path_buf()),
+        }),
+        SandboxPlatform::Macos => Ok(WorkerSandboxPlan {
+            info: SessionSandbox {
+                kind: SessionSandboxKind::MacosSeatbelt,
                 reason: None,
             },
             exec_path: Some(exec_path.to_path_buf()),
         }),
     }
+}
+
+/// Resolve a raiz, o git dir comum e o git dir privado do worktree para o perfil `Lead`.
+/// Retorna `None` quando `workdir` não está dentro de um repositório Git.
+pub(crate) fn lead_git_dirs(workdir: &Path) -> Option<LeadGitDirs> {
+    let git_out = |arg: &str| -> Option<PathBuf> {
+        let out = crate::runs::git_cmd_clean(workdir)
+            .args(["rev-parse", arg])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            workdir.join(path)
+        };
+        Some(abs.canonicalize().unwrap_or(abs))
+    };
+    let repo_root = git_out("--show-toplevel")?;
+    let common_dir = git_out("--git-common-dir")?;
+    let git_dir = git_out("--git-dir")?;
+    let private_dir = (git_dir != common_dir).then_some(git_dir);
+    Some(LeadGitDirs {
+        repo_root,
+        common_dir,
+        private_dir,
+    })
+}
+
+/// Recusa abrir o lead com sandbox quando o workdir ou a raiz Git é o HOME, `/` ou um ancestral
+/// do HOME (comparando caminhos canônicos).
+pub(crate) fn validate_lead_sandbox_workdir(
+    workdir: &Path,
+    home: &Path,
+    lead_git: Option<&LeadGitDirs>,
+) -> Result<(), String> {
+    let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let workdir_canon = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    let is_forbidden = |path: &Path| path == Path::new("/") || home_canon.starts_with(path);
+    if is_forbidden(&workdir_canon) {
+        return Err(format!(
+            "workdir '{}' não pode ser usado com sandbox do lead porque é o HOME, '/' ou um ancestral do HOME; abra num projeto ou use --no-sandbox",
+            workdir_canon.display()
+        ));
+    }
+    if let Some(git) = lead_git {
+        let root_canon = git
+            .repo_root
+            .canonicalize()
+            .unwrap_or_else(|_| git.repo_root.clone());
+        if is_forbidden(&root_canon) {
+            return Err(format!(
+                "raiz do repositório Git '{}' não pode ser usada com sandbox do lead porque é o HOME, '/' ou um ancestral do HOME; abra num projeto ou use --no-sandbox",
+                root_canon.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn none_plan(reason: String) -> WorkerSandboxPlan {
@@ -254,6 +337,7 @@ pub(crate) struct WorkerSandboxSpecInput<'a> {
     pub kind: SandboxKind,
     pub workdir: &'a Path,
     pub git: Option<GitWriteSet>,
+    pub lead_git: Option<LeadGitDirs>,
     pub home: &'a Path,
     pub tmpdir: Option<&'a Path>,
     pub adapter: Option<&'a dyn Adapter>,
@@ -269,28 +353,32 @@ pub(crate) fn sandbox_spec_for_worker(input: WorkerSandboxSpecInput<'_>) -> Sand
         .adapter
         .map(|adapter| adapter.sandbox_state_dirs(input.home))
         .unwrap_or_default();
-    // `sandbox_writable` libera escrita só ao worker; para o revisor conta apenas na leitura.
-    let extra_writable = if input.kind == SandboxKind::Worker {
-        input
+    // `sandbox_writable` libera escrita ao worker (e ao lead, junto de `lead_writable`);
+    // para o revisor conta apenas na leitura.
+    let extra_writable = match input.kind {
+        SandboxKind::Lead | SandboxKind::Worker => input
             .extra_writable
             .iter()
             .map(|path| expand_home_path(path, input.home))
-            .collect()
-    } else {
-        Vec::new()
+            .collect(),
+        SandboxKind::Reviewer | SandboxKind::Checks => Vec::new(),
     };
-    let deny_read = resolve_deny_read(
-        input.kind,
-        input.home,
-        input.adapter,
-        input.extra_writable,
-        input.deny_read,
-        input.allow_read,
-    );
+    let deny_read = match input.kind {
+        SandboxKind::Lead => Vec::new(),
+        SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => resolve_deny_read(
+            input.kind,
+            input.home,
+            input.adapter,
+            input.extra_writable,
+            input.deny_read,
+            input.allow_read,
+        ),
+    };
     SandboxSpec {
         kind: input.kind,
         workdir: input.workdir.to_path_buf(),
         git: input.git,
+        lead_git: input.lead_git,
         home: input.home.to_path_buf(),
         tmp_dirs: input.tmpdir.map(Path::to_path_buf).into_iter().collect(),
         state_dirs,
@@ -341,12 +429,10 @@ mod tests {
     fn worker_sandbox_policy_handles_auto_os_and_none() {
         let existing = Path::new("/usr/bin/true");
         let missing = Path::new("/tmp/example-missing-sandbox-exec");
-        assert_eq!(
+        assert!(
             resolve_worker_sandbox(WorkerSandboxMode::Auto, SandboxPlatform::Other, missing)
-                .unwrap()
-                .info
-                .kind,
-            SessionSandboxKind::None
+                .unwrap_err()
+                .contains("worker_sandbox = \"none\"")
         );
         assert!(
             resolve_worker_sandbox(WorkerSandboxMode::Os, SandboxPlatform::Other, existing)
@@ -354,6 +440,10 @@ mod tests {
         );
         assert!(
             resolve_worker_sandbox(WorkerSandboxMode::Os, SandboxPlatform::Macos, missing).is_err()
+        );
+        assert!(
+            resolve_worker_sandbox(WorkerSandboxMode::Auto, SandboxPlatform::Macos, missing)
+                .is_err()
         );
         assert_eq!(
             resolve_worker_sandbox(WorkerSandboxMode::None, SandboxPlatform::Macos, missing)
@@ -386,16 +476,13 @@ mod tests {
             .kind,
             SessionSandboxKind::LinuxLandlock
         );
-        assert_eq!(
+        assert!(
             resolve_worker_sandbox(
                 WorkerSandboxMode::Auto,
                 SandboxPlatform::Linux { abi2: false },
                 launcher
             )
-            .unwrap()
-            .info
-            .kind,
-            SessionSandboxKind::None
+            .is_err()
         );
         assert!(
             resolve_worker_sandbox(
@@ -405,16 +492,13 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(
+        assert!(
             resolve_worker_sandbox(
                 WorkerSandboxMode::Auto,
                 SandboxPlatform::Linux { abi2: true },
                 absent
             )
-            .unwrap()
-            .info
-            .kind,
-            SessionSandboxKind::None
+            .is_err()
         );
         assert!(
             resolve_worker_sandbox(
@@ -424,6 +508,89 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn lead_sandbox_policy_handles_os_none_no_sandbox_and_unavailable() {
+        let existing = Path::new("/usr/bin/true");
+        let missing = Path::new("/tmp/example-missing-sandbox-exec");
+        assert_eq!(
+            resolve_lead_sandbox(LeadSandboxMode::Os, false, SandboxPlatform::Macos, existing)
+                .unwrap()
+                .info
+                .kind,
+            SessionSandboxKind::MacosSeatbelt
+        );
+        assert_eq!(
+            resolve_lead_sandbox(
+                LeadSandboxMode::Os,
+                false,
+                SandboxPlatform::Linux { abi2: true },
+                existing
+            )
+            .unwrap()
+            .info
+            .kind,
+            SessionSandboxKind::LinuxLandlock
+        );
+        let no_sb =
+            resolve_lead_sandbox(LeadSandboxMode::Os, true, SandboxPlatform::Other, missing)
+                .unwrap();
+        assert_eq!(no_sb.info.kind, SessionSandboxKind::None);
+        assert!(no_sb.info.reason.unwrap().contains("--no-sandbox"));
+
+        let cfg_none = resolve_lead_sandbox(
+            LeadSandboxMode::None,
+            false,
+            SandboxPlatform::Other,
+            missing,
+        )
+        .unwrap();
+        assert_eq!(cfg_none.info.kind, SessionSandboxKind::None);
+        assert!(cfg_none.info.reason.unwrap().contains("lead_sandbox=none"));
+
+        for (plat, exec, cause) in [
+            (SandboxPlatform::Other, existing, "não é suportado"),
+            (
+                SandboxPlatform::Linux { abi2: false },
+                existing,
+                "Landlock ABI 2",
+            ),
+            (
+                SandboxPlatform::Linux { abi2: true },
+                missing,
+                "octryx-sandbox",
+            ),
+            (SandboxPlatform::Macos, missing, "sandbox-exec"),
+        ] {
+            let err = resolve_lead_sandbox(LeadSandboxMode::Os, false, plat, exec).unwrap_err();
+            assert!(err.contains(cause), "{err}");
+            assert!(err.contains("--no-sandbox"), "{err}");
+            assert!(err.contains("lead_sandbox = \"none\""), "{err}");
+        }
+    }
+
+    #[test]
+    fn validate_lead_sandbox_workdir_rejects_home_root_ancestor_and_git_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project = home.join("project");
+        let sub = project.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        assert!(validate_lead_sandbox_workdir(&home, &home, None).is_err());
+        assert!(validate_lead_sandbox_workdir(Path::new("/"), &home, None).is_err());
+        assert!(validate_lead_sandbox_workdir(tmp.path(), &home, None).is_err());
+        assert!(validate_lead_sandbox_workdir(&project, &home, None).is_ok());
+        assert!(validate_lead_sandbox_workdir(&sub, &home, None).is_ok());
+
+        let git_at_home = LeadGitDirs {
+            repo_root: home.clone(),
+            common_dir: home.join(".git"),
+            private_dir: None,
+        };
+        let err = validate_lead_sandbox_workdir(&sub, &home, Some(&git_at_home)).unwrap_err();
+        assert!(err.contains("--no-sandbox"), "{err}");
     }
 
     #[test]
@@ -531,10 +698,11 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_writable_grants_writes_only_to_the_worker() {
+    fn sandbox_writable_grants_writes_only_to_the_worker_and_lead() {
         let home = Path::new("/tmp/example-home");
         let writable = vec!["~/.grok".to_string()];
         for (kind, expected) in [
+            (SandboxKind::Lead, vec![home.join(".grok")]),
             (SandboxKind::Worker, vec![home.join(".grok")]),
             (SandboxKind::Reviewer, Vec::new()),
             (SandboxKind::Checks, Vec::new()),
@@ -543,11 +711,12 @@ mod tests {
                 kind,
                 workdir: Path::new("/tmp/example-work"),
                 git: None,
+                lead_git: None,
                 home,
                 tmpdir: None,
                 adapter: None,
                 extra_writable: &writable,
-                deny_read: &[],
+                deny_read: &["~/.ssh".to_string()],
                 allow_read: &[],
                 deny_network: true,
                 data_dir: Path::new("/tmp/example-data"),
@@ -559,6 +728,7 @@ mod tests {
                 kind == SandboxKind::Checks,
                 "{kind:?}"
             );
+            assert_eq!(spec.deny_read.is_empty(), kind == SandboxKind::Lead);
         }
     }
 }

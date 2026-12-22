@@ -303,7 +303,10 @@ async fn pause_graceful_creates_checkpoints_handoffs_manifest_and_kills_without_
         write_fake_worker_script(&worker_script);
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 5
 
 [agents.lead_fake]
@@ -610,7 +613,10 @@ async fn pause_skips_injection_for_needs_attention_and_sets_handoff_null() {
         write_fake_worker_script(&worker_script);
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 3
 
 [agents.lead_fake]
@@ -754,7 +760,10 @@ async fn lead_exited_triggers_graceful_pause_of_workers() {
         write_fake_worker_script(&worker_script);
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 5
 
 [agents.lead_fake]
@@ -888,7 +897,10 @@ async fn pause_cancels_in_progress_checks_without_waiting_full_timeout() {
         write_fake_worker_script(&worker_script);
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 1
 
 [checks]
@@ -1072,7 +1084,10 @@ async fn paused_event_records_end_of_pause_timestamp() {
         write_fake_lead_script(&lead_script);
 
         let toml = format!(
-            r#"[notify]
+            r#"[policy]
+lead_sandbox = "none"
+
+[notify]
 command = []
 
 [pause]

@@ -169,6 +169,14 @@ impl OctryxConfig {
             "# codex_lead_sandbox = \"workspace-write\"  # or \"read-only\" or \"none\"",
         )
         .replace(
+            "lead_sandbox = \"os\"",
+            "lead_sandbox = \"os\" # os | none (use --no-sandbox per run to bypass)",
+        )
+        .replace(
+            "lead_writable = []",
+            "lead_writable = [] # Extra paths (after expanding ~) writable by the lead inside the OS sandbox.",
+        )
+        .replace(
             "sandbox_writable = [\"~/.cursor\"]",
             "sandbox_writable = [\"~/.cursor\"] # Add the real agent state directory here if it differs.",
         )
@@ -414,6 +422,12 @@ pub struct PolicyConfig {
     /// sandbox nativo é a única proteção). O worker Codex sempre usa `workspace-write`.
     #[serde(default)]
     pub codex_lead_sandbox: CodexSandboxMode,
+    /// Modo do sandbox de SO aplicado ao lead (padrão: `os`).
+    #[serde(default)]
+    pub lead_sandbox: LeadSandboxMode,
+    /// Raízes adicionais graváveis pelo lead dentro do sandbox de SO (expande `~`).
+    #[serde(default)]
+    pub lead_writable: Vec<String>,
     /// Modo do sandbox de SO aplicado aos workers.
     pub worker_sandbox: WorkerSandboxMode,
     /// Caminhos que o worker não pode ler dentro do sandbox de SO.
@@ -437,11 +451,22 @@ pub enum ChecksNetworkMode {
     Deny,
 }
 
+/// Modo do sandbox de SO aplicado ao lead (`[policy] lead_sandbox`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeadSandboxMode {
+    /// Exige o sandbox de SO disponível para o lead (padrão).
+    #[default]
+    Os,
+    /// Desativa o sandbox de SO para o lead.
+    None,
+}
+
 /// Modo do sandbox de SO aplicado aos workers (`[policy] worker_sandbox`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerSandboxMode {
-    /// Ativa no macOS e segue sem sandbox em outros sistemas.
+    /// Ativa o sandbox de SO e recusa abrir quando estiver indisponível.
     #[default]
     Auto,
     /// Exige o sandbox de SO disponível.
@@ -516,6 +541,8 @@ impl Default for PolicyConfig {
             max_auto_responses: 5,
             approval_timeout_seconds: default_approval_timeout_seconds(),
             codex_lead_sandbox: CodexSandboxMode::default(),
+            lead_sandbox: LeadSandboxMode::default(),
+            lead_writable: Vec::new(),
             worker_sandbox: WorkerSandboxMode::default(),
             sandbox_deny_read: DEFAULT_SANDBOX_DENY_READ
                 .iter()
@@ -669,6 +696,27 @@ mod tests {
         let parsed = OctryxConfig::from_toml_str("[agents.cursor]\ncommand = \"agent\"\nadapter = \"pty-generic\"\nsandbox_writable = [\"~/.grok\"]\n").unwrap();
         assert_eq!(parsed.agents["cursor"].sandbox_writable, ["~/.grok"]);
         assert!(OctryxConfig::from_toml_str("[agents.cursor]\ncommand = \"agent\"\nadapter = \"pty-generic\"\nsandbox_writable = \"~/.grok\"\n").is_err());
+
+        assert_eq!(defaults.policy.lead_sandbox, LeadSandboxMode::Os);
+        assert!(defaults.policy.lead_writable.is_empty());
+        for (value, expected) in [("os", LeadSandboxMode::Os), ("none", LeadSandboxMode::None)] {
+            let parsed =
+                OctryxConfig::from_toml_str(&format!("[policy]\nlead_sandbox = \"{value}\"\n"))
+                    .unwrap();
+            assert_eq!(parsed.policy.lead_sandbox, expected);
+        }
+        assert!(OctryxConfig::from_toml_str("[policy]\nlead_sandbox = \"auto\"\n").is_err());
+        let parsed_lw =
+            OctryxConfig::from_toml_str("[policy]\nlead_writable = [\"~/extra\"]\n").unwrap();
+        assert_eq!(parsed_lw.policy.lead_writable, ["~/extra"]);
+        assert!(OctryxConfig::from_toml_str("[policy]\nlead_writable = \"~/extra\"\n").is_err());
+
+        let template = OctryxConfig::default_template_toml();
+        assert!(template.contains("lead_sandbox = \"os\" #"));
+        assert!(template.contains("lead_writable = [] #"));
+        let parsed_template = OctryxConfig::from_toml_str(&template).unwrap();
+        assert_eq!(parsed_template.policy.lead_sandbox, LeadSandboxMode::Os);
+        assert!(parsed_template.policy.lead_writable.is_empty());
     }
 
     #[test]

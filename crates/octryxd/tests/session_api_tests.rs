@@ -198,7 +198,10 @@ time.sleep(10)
     fs::write(
         workdir.join("octryx.toml"),
         format!(
-            r#"[agents.claude]
+            r#"[policy]
+lead_sandbox = "none"
+
+[agents.claude]
 command = "{}"
 adapter = "claude-code"
 env_allow = ["PATH", "TOKEN_OUT"]

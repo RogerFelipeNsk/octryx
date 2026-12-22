@@ -502,6 +502,7 @@ async fn resume_runtime_instruction_reaches_worker_without_run_id_and_lead_witho
             cols: 80,
             rows: 24,
             managed_worktree: false,
+            no_sandbox: false,
         })
         .await
         .unwrap();
@@ -549,6 +550,7 @@ async fn resume_runtime_instruction_reaches_worker_without_run_id_and_lead_witho
             cols: 80,
             rows: 24,
             managed_worktree: false,
+            no_sandbox: false,
         })
         .await
         .unwrap();

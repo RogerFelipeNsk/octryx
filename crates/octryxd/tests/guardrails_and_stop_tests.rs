@@ -1153,7 +1153,7 @@ async fn substituto_recebe_prazo_inteiro() {
     init_git_repo(repo);
     let script = repo.join("agent.py");
     write_fake_agent(&script);
-    fs::write(repo.join("octryx.toml"), format!("[policy]\nworker_sandbox = \"none\"\n\n[notify]\ncommand = []\n\n[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\", \"HOME\"]\n", script.display())).unwrap();
+    fs::write(repo.join("octryx.toml"), format!("[policy]\nlead_sandbox = \"none\"\nworker_sandbox = \"none\"\n\n[notify]\ncommand = []\n\n[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\", \"HOME\"]\n", script.display())).unwrap();
     let clock = Arc::new(ManualClock::new(
         Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap(),
     ));
