@@ -560,6 +560,8 @@ for line in sys.stdin:
         AgentProfile {
             command: agent_sh.display().to_string(),
             adapter: "pty-generic".to_string(),
+            model: None,
+            effort: None,
             env_allow: vec!["PATH".to_string()],
             sandbox_writable: Vec::new(),
         },
@@ -569,6 +571,8 @@ for line in sys.stdin:
         AgentProfile {
             command: agent_sh.display().to_string(),
             adapter: "claude-code".to_string(),
+            model: None,
+            effort: None,
             env_allow: vec!["PATH".to_string()],
             sandbox_writable: Vec::new(),
         },
@@ -578,6 +582,8 @@ for line in sys.stdin:
         AgentProfile {
             command: rev_sh.display().to_string(),
             adapter: "claude-code".to_string(),
+            model: None,
+            effort: None,
             env_allow: vec!["PATH".to_string()],
             sandbox_writable: Vec::new(),
         },

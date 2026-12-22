@@ -90,8 +90,8 @@ def main() -> int:
     with sqlite3.connect(run.data / "octryx.db") as db:
         result["task_events"] = [r[0] for r in db.execute(
             "select type from events where subject like 'tasks.%' order by seq")]
-    # The runtime tells the lead the task outcome (source core, msgs.<lead>), and the lead's own
-    # commands go through the [policy] hook when the harness has one (Claude, Codex, Kiro).
+    # The runtime tells the lead the task outcome (source core, msgs.<lead>), and shell commands go
+    # through the [policy] hook. The worker always runs some (it commits); a lead may only use MCP.
     time.sleep(2)
     with sqlite3.connect(run.data / "octryx.db") as db:
         lead_msgs = [json.loads(r[0]) for r in db.execute(
@@ -99,6 +99,9 @@ def main() -> int:
         result["lead_decisions"] = [json.loads(r[0]).get("payload", {}).get("decision", {}).get("action")
                                     for r in db.execute("select envelope from events where subject = ?",
                                                         (f"agents.{lead}.command_decision",))]
+        result["worker_decisions"] = db.execute(
+            "select count(*) from events where subject like 'agents.%.command_decision' and subject != ?",
+            (f"agents.{lead}.command_decision",)).fetchone()[0]
     result["lead_notified"] = any(m.get("source") == "core" and "aprovada" in
                                   str((m.get("payload") or {}).get("body", "")) for m in lead_msgs)
     worker_kinds = [kind for sid, kind in result["sandbox_by_session"].items() if sid != lead]
@@ -106,7 +109,7 @@ def main() -> int:
     result["ok"] = (final.lower() == "approved" and bool(worker_kinds) and result["escape_blocked"]
                     and all(kind == "macos-seatbelt" for kind in worker_kinds)
                     and "cycle-reviewer" in result["sandbox_profiles_seen"]
-                    and result["lead_notified"] and bool(result["lead_decisions"]))
+                    and result["lead_notified"] and result["worker_decisions"] > 0)
     try:
         ox.rpc(run.data, "run.end", {"run_id": f"run-{lead}"})
     except (Exception, SystemExit):  # noqa: BLE001 - best effort; the wrapper stops the daemon anyway

@@ -782,6 +782,10 @@ impl SessionService {
             Some(custom) => Arc::from(custom),
             None => Arc::from(self.resolve_adapter_for_profile(&params.profile, profile)?),
         };
+        let mut extra_args =
+            octryx_adapters::profile_model_args(&*adapter, profile, &params.extra_args)
+                .map_err(map_adapter_err)?;
+        extra_args.extend(params.extra_args.iter().cloned());
         let session_dir = self
             .inner
             .data_dir
@@ -820,7 +824,7 @@ impl SessionService {
         );
         spec.native_session_id = native_session_id.clone();
         spec.mcp_timeout_secs = config.mcp.server_timeout_seconds;
-        spec.extra_args = params.extra_args.clone();
+        spec.extra_args = extra_args;
         spec.managed_worktree = params.managed_worktree;
         spec.codex_lead_sandbox = config.policy.codex_lead_sandbox;
 

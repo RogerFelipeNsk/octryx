@@ -3,6 +3,7 @@
 # Usage: OCTRYX_REAL=1 scripts/real/sandbox-workers.sh [profiles...]   (default: claude codex agy cursor)
 #        OCTRYX_REAL=1 scripts/real/sandbox-workers.sh cycle            (L2: real Codex task cycle)
 #        OCTRYX_CYCLE_HARNESS=kiro picks the lead, worker and reviewer harness of the cycle.
+#        OCTRYX_CYCLE_MODEL / OCTRYX_CYCLE_EFFORT set `model` / `effort` on that profile.
 # Temporary repo with `[notify] command = []`, its own release octryxd, sandbox_workers.py,
 # daemon stop, trust-check on the repo and on each worktree. Uses the real harnesses and
 # their quota, so it never runs without OCTRYX_REAL=1.
@@ -27,7 +28,8 @@ mkdir -p "$data" "$repo"
     cd "$repo"
     git init -q -b main
     "$octryx" init >/dev/null
-    OCTRYX_SANDBOX_EXTRA="${OCTRYX_SANDBOX_EXTRA:-}" OCTRYX_CYCLE_HARNESS="${OCTRYX_CYCLE_HARNESS:-codex}" "$python" - <<'PY'
+    OCTRYX_SANDBOX_EXTRA="${OCTRYX_SANDBOX_EXTRA:-}" OCTRYX_CYCLE_HARNESS="${OCTRYX_CYCLE_HARNESS:-codex}" \
+        OCTRYX_CYCLE_MODEL="${OCTRYX_CYCLE_MODEL:-}" OCTRYX_CYCLE_EFFORT="${OCTRYX_CYCLE_EFFORT:-}" "$python" - <<'PY'
 import os, re
 s = open("octryx.toml").read()
 s, n = re.subn(r"(\[notify\]\s*\ncommand = )\[.*?\n\]", r"\1[]", s, count=1, flags=re.S)
@@ -36,6 +38,11 @@ assert n == 1, "could not neutralise [notify] command"
 harness = os.environ.get("OCTRYX_CYCLE_HARNESS") or "codex"
 s, n = re.subn(r'(\[roles\.reviewer\]\nprofile = )"claude"', rf'\1"{harness}"', s, count=1)
 assert n == 1, "could not set the reviewer profile"
+for key in ("effort", "model"):
+    value = os.environ.get(f"OCTRYX_CYCLE_{key.upper()}")
+    if value:
+        s, n = re.subn(rf"(\[agents\.{harness}\]\n)", rf'\1{key} = "{value}"\n', s, count=1)
+        assert n == 1, f"could not set {key} on the {harness} profile"
 extra = os.environ.get("OCTRYX_SANDBOX_EXTRA")
 if extra:
     s, n = re.subn(r'sandbox_writable = \["~/\.cursor"\]', f'sandbox_writable = ["~/.cursor", "{extra}"]', s, count=1)

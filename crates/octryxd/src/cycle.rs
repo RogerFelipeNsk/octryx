@@ -1277,6 +1277,14 @@ async fn execute_reviewer_attempt(
     spec.mcp_timeout_secs = params.config.mcp.server_timeout_seconds;
     spec.managed_worktree = true;
 
+    if let Some((profile, true)) = profile_info {
+        spec.extra_args =
+            octryx_adapters::profile_model_args(adapter, profile, &[]).map_err(|err| {
+                let _ = fs::remove_dir_all(&session_dir);
+                format!("perfil do revisor inválido: {err}")
+            })?;
+    }
+
     let mut plan = match adapter.oneshot_plan(&spec, prompt, schema_json) {
         Ok(p) => p,
         Err(err) => {
@@ -1886,6 +1894,8 @@ echo '{"verdict":"approved","summary":"ok","items":[]}'
         let profile = AgentProfile {
             command: script.display().to_string(),
             adapter: "kiro".to_string(),
+            model: None,
+            effort: None,
             env_allow: vec!["PATH".to_string(), "EXPECT_READ_ONLY".to_string()],
             sandbox_writable: Vec::new(),
         };

@@ -95,7 +95,7 @@ const LEAD_BRIEFING: &str = "\
 Você é o LEAD de uma run do Octryx: planeja, delega e acompanha. Workers do Octryx executam as tasks; você não executa o trabalho delegado.
 
 Fluxo:
-1. Delegue com /dispatch <perfil> <tarefa>, ou com as tools MCP do Octryx create_task (contrato: id, goal, acceptance, allowed_paths, checks) e spawn_agent (profile, task_id, prompt). O perfil é o harness do worker (claude, codex, agy, kiro, cursor ou outro definido no octryx.toml).
+1. Delegue com /dispatch <perfil> <tarefa>, ou com as tools MCP do Octryx create_task (contrato: id, goal, acceptance, allowed_paths, checks) e spawn_agent (profile, task_id, prompt). O perfil é o harness do worker (claude, codex, agy, kiro, cursor ou outro definido no octryx.toml). O modelo e o esforço vêm do perfil (`model` e `effort` em [agents.<perfil>]): para usar um modelo específico, escolha o perfil que o define.
 2. Depois de delegar, espere com a tool wait_for_events (rechame em loop; cada chamada espera até o timeout). Ela acorda quando chega mensagem para você.
 3. Pergunta de worker (kind ask): leia com read_inbox e responda com reply (correlation_id = message_id da pergunta). O worker fica parado esperando essa resposta.
 4. Entrega: o worker commita ou chama submit. O Octryx roda os checks e o revisor sozinho. Reprovação volta ao worker sem você. Você recebe uma mensagem do runtime quando a task é aprovada, escalada ou bloqueada.

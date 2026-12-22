@@ -187,17 +187,12 @@ fn agy_oneshot_plan_is_print_mode_plan_with_schema() {
         .oneshot_plan(&spec(&workdir, &session_dir), REVIEW_PROMPT, VERDICT_SCHEMA)
         .unwrap();
     assert_eq!(plan.program, "agy");
+    assert_eq!(plan.args[0], "-p");
+    assert!(plan.args[1].starts_with(REVIEW_PROMPT));
+    assert!(plan.args[1].contains("não execute comandos"));
     assert!(windows(
         &plan.args,
-        &[
-            "-p",
-            REVIEW_PROMPT,
-            "--output-format",
-            "json",
-            "--mode",
-            "plan",
-            "--json-schema",
-        ]
+        &["--output-format", "json", "--mode", "plan", "--json-schema",]
     ));
 }
 
@@ -529,4 +524,35 @@ fn real_agy_calls_octryx_mcp_tool_without_confirmation() {
     let stamped = fs::read_to_string(&stamp).unwrap();
     assert_eq!(stamped.trim(), "called");
     guard.assert_restored();
+}
+
+#[test]
+fn reviewer_receives_extra_args_before_the_prompt_in_every_harness() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut spec = spec(tmp.path(), &tmp.path().join("session"));
+    spec.extra_args = vec!["--model".to_string(), "m-1".to_string()];
+    for adapter in [
+        Box::new(octryx_adapters::ClaudeAdapter::new()) as Box<dyn Adapter>,
+        Box::new(octryx_adapters::CodexAdapter::new()),
+        Box::new(octryx_adapters::KiroAdapter::new()),
+        Box::new(octryx_adapters::AntigravityAdapter::new()),
+    ] {
+        let args = adapter
+            .oneshot_plan(&spec, "PROMPT", VERDICT_SCHEMA)
+            .unwrap()
+            .args;
+        assert!(
+            windows(&args, &["--model", "m-1"]),
+            "{}: {args:?}",
+            adapter.id()
+        );
+        // No agy o prompt é o valor de `-p`; nos outros é o último argumento.
+        if adapter.id() != "antigravity" {
+            assert!(
+                args.last().unwrap().starts_with("PROMPT"),
+                "{}: {args:?}",
+                adapter.id()
+            );
+        }
+    }
 }

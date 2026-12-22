@@ -625,6 +625,8 @@ print(json.dumps(out))
         AgentProfile {
             command: sleeper.display().to_string(),
             adapter: "pty-generic".to_string(),
+            model: None,
+            effort: None,
             env_allow: vec![
                 "HOME".to_string(),
                 "PATH".to_string(),

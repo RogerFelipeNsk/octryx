@@ -80,6 +80,16 @@ fn claude_recognizes_folder_trust_and_ignores_idle() {
 }
 
 #[test]
+fn claude_recognizes_repository_trust() {
+    let mut detector = ClaudeAdapter::new().detector(&spec());
+    let dialog = detector
+        .on_startup_screen(&load_screen("claude-repository-trust.txt"))
+        .expect("modal de confiança no repositório");
+    assert_eq!(dialog.kind, StartupDialogKind::FolderTrust);
+    assert_eq!(dialog.response, b"\x1b[B\r");
+}
+
+#[test]
 fn codex_recognizes_update_then_folder_trust_and_ignores_idle() {
     let spec = spec();
     let mut detector = CodexAdapter::new().detector(&spec);

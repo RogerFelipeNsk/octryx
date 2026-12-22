@@ -71,7 +71,7 @@ fn spawn_plan_writes_agents_and_cleanup_restores_the_worktree() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|rule| rule.as_str() == Some("Bash(git push *)"))
+            .any(|rule| rule.as_str() == Some("command(git push)"))
     );
     let allow = settings["permissions"]["allow"].as_array().unwrap();
     assert!(
@@ -113,11 +113,14 @@ fn spawn_plan_writes_agents_and_cleanup_restores_the_worktree() {
         .as_str()
         .unwrap();
     assert_eq!(command, "'/opt/octryx bin' hook antigravity PreInvocation");
-    let pretool = hooks_json["octryx"]["PreToolUse"][0]["command"]
+    let pretool = hooks_json["octryx"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
     assert_eq!(pretool, "'/opt/octryx bin' hook antigravity PreToolUse");
-    assert_eq!(hooks_json["octryx"]["PreToolUse"][0]["timeout"], 135);
+    assert_eq!(
+        hooks_json["octryx"]["PreToolUse"][0]["hooks"][0]["timeout"],
+        135
+    );
     assert_eq!(hooks_json["octryx"]["PreInvocation"][0]["timeout"], 135);
     assert!(hooks_json["octryx"]["Stop"][0].get("timeout").is_none());
     let mcp: Value = serde_json::from_str(
@@ -346,7 +349,7 @@ fn pretool_hook_timeout_follows_approval_timeout() {
         .find(|file| file.path.ends_with("hooks.json"))
         .unwrap();
     let value: Value = serde_json::from_str(&hooks.contents).unwrap();
-    assert_eq!(value["octryx"]["PreToolUse"][0]["timeout"], 45);
+    assert_eq!(value["octryx"]["PreToolUse"][0]["hooks"][0]["timeout"], 45);
     assert_eq!(value["octryx"]["PreInvocation"][0]["timeout"], 45);
     assert!(value["octryx"]["Stop"][0].get("timeout").is_none());
 }

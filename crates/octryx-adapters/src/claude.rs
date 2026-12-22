@@ -106,6 +106,10 @@ impl Adapter for ClaudeAdapter {
         state
     }
 
+    fn model_options(&self) -> Option<crate::ModelOptions> {
+        Some(crate::ModelOptions::FLAGS)
+    }
+
     fn prepare(&self, spec: &SessionSpec) -> Result<SpawnPlan, AdapterError> {
         let native = spec
             .native_session_id
@@ -405,7 +409,8 @@ impl ClaudeDetector {
             permission: Regex::new(r"Do you want to proceed\?|Esc to cancel")
                 .expect("regex de permissão"),
             idle_chrome: Regex::new(r"for shortcuts|mode on").expect("regex de prompt"),
-            folder_trust: Regex::new(r"Quick safety check").expect("regex de confiança"),
+            folder_trust: Regex::new(r"Quick safety check|Trust this repository\?")
+                .expect("regex de confiança"),
             state: None,
         }
     }
@@ -572,11 +577,12 @@ impl StateDetector for ClaudeDetector {
     fn on_startup_screen(&mut self, screen: &dyn ScreenView) -> Option<StartupDialog> {
         let text = screen.text();
         if self.folder_trust.is_match(&text) {
-            // A opção padrão é "No, exit"; Down seleciona "Yes, I trust this folder".
+            // Nas duas versões da tela (a do 2.1.354 pergunta "Trust this repository?") a opção
+            // padrão é "No, exit"; Down seleciona "Yes, I trust this ...".
             return Some(StartupDialog {
                 kind: StartupDialogKind::FolderTrust,
                 response: b"\x1b[B\r".to_vec(),
-                detail: "tela Quick safety check / Yes, I trust this folder".to_string(),
+                detail: "tela Quick safety check ou Trust this repository?".to_string(),
             });
         }
         None

@@ -106,6 +106,14 @@ impl Adapter for CodexAdapter {
         vec![crate::sandbox::SandboxPath::Subpath(home.join(".codex"))]
     }
 
+    fn model_options(&self) -> Option<crate::ModelOptions> {
+        // `codex --help` (0.179.0) não tem flag de esforço; a chave do config.toml vale via `-c`.
+        Some(crate::ModelOptions {
+            model: &["--model", "-m"],
+            effort: crate::EffortOption::Config("model_reasoning_effort"),
+        })
+    }
+
     fn prepare(&self, spec: &SessionSpec) -> Result<SpawnPlan, AdapterError> {
         debug!(
             session = %spec.session_id,

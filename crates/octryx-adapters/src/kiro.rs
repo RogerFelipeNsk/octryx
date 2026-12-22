@@ -57,6 +57,10 @@ impl Adapter for KiroAdapter {
         ]
     }
 
+    fn model_options(&self) -> Option<crate::ModelOptions> {
+        Some(crate::ModelOptions::FLAGS)
+    }
+
     fn prepare(&self, spec: &SessionSpec) -> Result<SpawnPlan, AdapterError> {
         let name = agent_name(spec.role);
         let relative = PathBuf::from(format!(".kiro/agents/{name}.json"));
@@ -172,22 +176,24 @@ impl Adapter for KiroAdapter {
         .map_err(|e| AdapterError::InvalidAdapter {
             reason: e.to_string(),
         })?;
+        let mut args: Vec<String> = vec![
+            "chat".into(),
+            "--no-interactive".into(),
+            "--agent-engine".into(),
+            "v3".into(),
+            "--workspace-trust".into(),
+            "trusted".into(),
+            "--agent".into(),
+            name,
+        ];
+        args.extend(spec.extra_args.iter().cloned());
+        args.push(format!(
+            "{}\n\nJSON Schema do veredito:\n{}",
+            prompt, verdict_schema_json
+        ));
         Ok(SpawnPlan {
             program: "kiro-cli".into(),
-            args: vec![
-                "chat".into(),
-                "--no-interactive".into(),
-                "--agent-engine".into(),
-                "v3".into(),
-                "--workspace-trust".into(),
-                "trusted".into(),
-                "--agent".into(),
-                name,
-                format!(
-                    "{}\n\nJSON Schema do veredito:\n{}",
-                    prompt, verdict_schema_json
-                ),
-            ],
+            args,
             env: crate::plan::token_and_shell_env(&spec.token_env),
             files: vec![agent_file(path.clone(), agent)],
             git_exclude: vec![

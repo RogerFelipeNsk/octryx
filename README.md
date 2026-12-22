@@ -168,7 +168,7 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 
 | Section | Keys |
 | --- | --- |
-| `[agents.<name>]` | `command`, `adapter`, `env_allow`, `sandbox_writable`: one profile per harness; the name is what you type after `octryx`. Extra harness flags go on the command line (`octryx codex -c …`) |
+| `[agents.<name>]` | `command`, `adapter`, `model`, `effort`, `env_allow`, `sandbox_writable`: one profile per harness or per model; the name is what you type after `octryx`. Extra harness flags go on the command line (`octryx codex -c …`) |
 | `[roles.reviewer]` | `profile`: which harness reviews each delivery |
 | `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run |
 | `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
@@ -178,6 +178,33 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 | `[ui]` | `prefix_key`, `open_workers`, `status_line` |
 | `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`); `command = []` turns notifications off |
 | `[daemon]` | `idle_shutdown_minutes` |
+
+### Model and effort per profile
+
+Set `model` and `effort` on a profile to open that harness with a specific model. Define several profiles for the same harness to choose per task:
+
+```toml
+[agents.agy-helium]
+command = "agy"
+adapter = "antigravity"
+model = "gemini-helium-high"
+effort = "high"
+env_allow = ["HOME", "PATH", "TERM", "LANG", "TMPDIR"]
+
+[agents.codex-fast]
+command = "codex"
+adapter = "codex"
+model = "gpt-6-luna"
+effort = "low"
+env_allow = ["HOME", "PATH", "TERM", "LANG", "TMPDIR"]
+```
+
+Then use `/dispatch agy-helium <task>`, `octryx codex-fast`, or `[roles.reviewer] profile = "codex-fast"`. The values apply to the lead, workers, resumed sessions and the reviewer.
+
+- Claude Code, Antigravity and Kiro receive `--model` and `--effort`; Codex receives `--model` and `-c model_reasoning_effort=…`. Octryx does not check the names: an unknown model fails in the harness.
+- Without these fields the harness uses its own default. A flag on the command line (`octryx claude --model opus`) wins over the profile.
+- `pty-generic` profiles, including `cursor`, refuse `model` and `effort`.
+- An `octryx.toml` with any `[agents.*]` table replaces the built-in profiles, so keep every profile you use in the file (`octryx init` writes them all).
 
 ## The execution cycle
 

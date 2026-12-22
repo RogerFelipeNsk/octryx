@@ -40,6 +40,8 @@ impl Default for OctryxConfig {
             AgentProfile {
                 command: "claude".to_string(),
                 adapter: "claude-code".to_string(),
+                model: None,
+                effort: None,
                 env_allow: claude_env_allow(),
                 sandbox_writable: Vec::new(),
             },
@@ -49,6 +51,8 @@ impl Default for OctryxConfig {
             AgentProfile {
                 command: "codex".to_string(),
                 adapter: "codex".to_string(),
+                model: None,
+                effort: None,
                 env_allow: base_env_allow(),
                 sandbox_writable: Vec::new(),
             },
@@ -58,6 +62,8 @@ impl Default for OctryxConfig {
             AgentProfile {
                 command: "agy".to_string(),
                 adapter: "antigravity".to_string(),
+                model: None,
+                effort: None,
                 env_allow: base_env_allow(),
                 sandbox_writable: Vec::new(),
             },
@@ -67,6 +73,8 @@ impl Default for OctryxConfig {
             AgentProfile {
                 command: "kiro-cli".to_string(),
                 adapter: "kiro".to_string(),
+                model: None,
+                effort: None,
                 env_allow: claude_env_allow(),
                 sandbox_writable: Vec::new(),
             },
@@ -76,6 +84,8 @@ impl Default for OctryxConfig {
             AgentProfile {
                 command: "agent".to_string(),
                 adapter: "pty-generic".to_string(),
+                model: None,
+                effort: None,
                 env_allow: claude_env_allow(),
                 sandbox_writable: vec!["~/.cursor".to_string()],
             },
@@ -273,6 +283,12 @@ impl Default for DaemonConfig {
 pub struct AgentProfile {
     pub command: String,
     pub adapter: String,
+    /// Modelo com que o harness abre. Sem valor, vale o padrão do próprio harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Esforço de raciocínio (`low`, `medium`, `high`...). Os valores aceitos são os do harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub env_allow: Vec<String>,
     /// Raízes adicionais graváveis pelo sandbox do SO para este perfil.
