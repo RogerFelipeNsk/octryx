@@ -36,6 +36,9 @@ pub struct LandlockRules {
     pub read: Vec<PathBuf>,
     pub write_dirs: Vec<PathBuf>,
     pub write_files: Vec<PathBuf>,
+    /// Quando `true`, o lançador bloqueia `bind`/`connect` TCP via Landlock ABI 4+.
+    #[serde(default)]
+    pub deny_network: bool,
 }
 
 /// Processo que receberá o perfil.
@@ -83,6 +86,9 @@ pub struct SandboxSpec {
     pub state_dirs: Vec<SandboxPath>,
     pub extra_writable: Vec<PathBuf>,
     pub deny_read: Vec<PathBuf>,
+    /// Quando `true` em `SandboxKind::Checks`, bloqueia rede no perfil/regras gerados.
+    /// Nunca é aplicado a `Worker` nem a `Reviewer`.
+    pub deny_network: bool,
     pub data_dir: PathBuf,
 }
 
@@ -165,6 +171,9 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     }
     for path in &spec.deny_read {
         push_read_deny(&mut out, path)?;
+    }
+    if spec.deny_network && spec.kind == SandboxKind::Checks {
+        out.push_str("(deny network*)\n");
     }
     Ok(out)
 }
@@ -270,6 +279,7 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
         read,
         write_dirs,
         write_files,
+        deny_network: spec.deny_network && spec.kind == SandboxKind::Checks,
     })
 }
 
@@ -432,6 +442,7 @@ mod landlock_rule_tests {
             state_dirs: vec![],
             extra_writable: vec![],
             deny_read: vec![root.join("home/.ssh")],
+            deny_network: false,
             data_dir: root.join("data"),
         }
     }
@@ -717,6 +728,40 @@ mod landlock_rule_tests {
                 .contains(&spec.workdir.canonicalize().unwrap())
         );
     }
+
+    #[test]
+    fn landlock_rules_deny_network_only_for_checks_and_defaults_false_for_legacy_json() {
+        let temp = TempDir::new().unwrap();
+        let mut checks = input(temp.path());
+        checks.kind = SandboxKind::Checks;
+        checks.deny_network = true;
+        let rules = generate_landlock_rules(&checks).unwrap();
+        assert_eq!(rules.version, 1);
+        assert!(rules.deny_network);
+        assert_eq!(
+            serde_json::from_str::<LandlockRules>(&serde_json::to_string(&rules).unwrap()).unwrap(),
+            rules
+        );
+
+        checks.deny_network = false;
+        assert!(!generate_landlock_rules(&checks).unwrap().deny_network);
+
+        for kind in [SandboxKind::Worker, SandboxKind::Reviewer] {
+            let mut spec = input(temp.path());
+            spec.kind = kind;
+            spec.deny_network = true;
+            assert!(
+                !generate_landlock_rules(&spec).unwrap().deny_network,
+                "{kind:?} nunca deve receber deny_network"
+            );
+        }
+
+        let legacy: LandlockRules =
+            serde_json::from_str(r#"{"version":1,"read":[],"write_dirs":[],"write_files":[]}"#)
+                .unwrap();
+        assert_eq!(legacy.version, 1);
+        assert!(!legacy.deny_network);
+    }
 }
 
 fn git_write_paths(
@@ -996,6 +1041,7 @@ mod tests {
             state_dirs: vec![SandboxPath::Subpath(root.join("home/.claude"))],
             extra_writable: Vec::new(),
             deny_read: default_deny_read(&root.join("home")),
+            deny_network: false,
             data_dir: root.join("data"),
         }
     }
@@ -1758,6 +1804,113 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(main_after, main_before, "a tentativa de rename moveu main");
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_network_only_for_checks() {
+        let temp = TempDir::new().unwrap();
+        let mut checks = spec(temp.path());
+        checks.kind = SandboxKind::Checks;
+        checks.deny_network = true;
+        let denied = generate_profile(&checks).unwrap();
+        assert!(denied.contains("(deny network*)"), "{denied}");
+
+        checks.deny_network = false;
+        let allowed = generate_profile(&checks).unwrap();
+        assert!(!allowed.contains("(deny network*)"), "{allowed}");
+
+        for kind in [SandboxKind::Worker, SandboxKind::Reviewer] {
+            let mut other = spec(temp.path());
+            other.kind = kind;
+            other.deny_network = true;
+            let profile = generate_profile(&other).unwrap();
+            assert!(
+                !profile.contains("(deny network*)"),
+                "{kind:?} nunca deve receber (deny network*): {profile}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_checks_network_allows_and_denies_loopback_tcp() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let work = root.join("work");
+        let data = root.join("data");
+        let home = root.join("home");
+        let tmp = root.join("tmp");
+        for path in [&work, &data, &home, &tmp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = std::sync::Arc::clone(&stop);
+        let accept_thread = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !stop_thread.load(std::sync::atomic::Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                if let Ok((stream, _)) = listener.accept() {
+                    drop(stream);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        });
+
+        let probe = "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2); s.close()";
+
+        let mut allow_spec = spec(root);
+        allow_spec.kind = SandboxKind::Checks;
+        allow_spec.workdir = work.clone();
+        allow_spec.data_dir = data.clone();
+        allow_spec.home = home.clone();
+        allow_spec.tmp_dirs = vec![tmp.clone()];
+        allow_spec.deny_network = false;
+        let allow_profile = root.join("checks-net-allow.sb");
+        std::fs::write(&allow_profile, generate_profile(&allow_spec).unwrap()).unwrap();
+        let allow_out = output_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec").args([
+                "-f",
+                allow_profile.to_str().unwrap(),
+                "python3",
+                "-c",
+                probe,
+                &port.to_string(),
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        assert!(
+            allow_out.status.success(),
+            "checks com network allow falhou ({}): {}",
+            allow_out.status,
+            String::from_utf8_lossy(&allow_out.stderr)
+        );
+
+        let mut deny_spec = allow_spec;
+        deny_spec.deny_network = true;
+        let deny_profile = root.join("checks-net-deny.sb");
+        std::fs::write(&deny_profile, generate_profile(&deny_spec).unwrap()).unwrap();
+        let deny_out = output_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec").args([
+                "-f",
+                deny_profile.to_str().unwrap(),
+                "python3",
+                "-c",
+                probe,
+                &port.to_string(),
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = accept_thread.join();
+        assert!(
+            !deny_out.status.success(),
+            "checks com network deny conseguiu conectar em 127.0.0.1:{port}"
+        );
     }
 
     #[cfg(target_os = "macos")]

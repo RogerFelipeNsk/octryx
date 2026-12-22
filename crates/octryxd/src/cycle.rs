@@ -23,8 +23,9 @@ use octryx_core::api::{
 };
 use octryx_core::config::OctryxConfig;
 use octryx_core::{
-    EventBuilder, EventId, Message, MessageKind, MessageRefs, Participant, RunId, SessionId,
-    SessionRole, Subject, SubjectFilter, Task, TaskId, Verdict, VerdictKind, WorkerSandboxMode,
+    ChecksNetworkMode, EventBuilder, EventId, Message, MessageKind, MessageRefs, Participant,
+    RunId, SessionId, SessionRole, Subject, SubjectFilter, Task, TaskId, Verdict, VerdictKind,
+    WorkerSandboxMode,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
@@ -90,8 +91,18 @@ fn prepare_cycle_sandbox(
     extra_writable: &[String],
     configure_git: bool,
 ) -> Result<Option<CycleSandbox>, String> {
+    let deny_checks_network = kind == SandboxKind::Checks
+        && params.config.policy.checks_network == ChecksNetworkMode::Deny;
     match params.config.policy.worker_sandbox {
-        WorkerSandboxMode::None => return Ok(None),
+        WorkerSandboxMode::None => {
+            if deny_checks_network {
+                return Err(
+                    "policy.checks_network=deny exige sandbox de sistema ativo (desativado por policy.worker_sandbox=none)"
+                        .to_string(),
+                );
+            }
+            return Ok(None);
+        }
         WorkerSandboxMode::Auto | WorkerSandboxMode::Os => {}
     }
     let exec_path = params
@@ -111,8 +122,26 @@ fn prepare_cycle_sandbox(
     let selected =
         resolve_worker_sandbox(params.config.policy.worker_sandbox, platform(), &exec_path)?;
     let Some(exec_path) = selected.exec_path else {
+        if deny_checks_network {
+            let reason = selected
+                .info
+                .reason
+                .unwrap_or_else(|| "sandbox de sistema indisponível".to_string());
+            return Err(format!(
+                "policy.checks_network=deny exige sandbox de sistema disponível ({reason})"
+            ));
+        }
         return Ok(None);
     };
+    if deny_checks_network
+        && selected.info.kind == SessionSandboxKind::LinuxLandlock
+        && !crate::landlock::landlock_supports_tcp()
+    {
+        return Err(
+            "policy.checks_network=deny exige Landlock ABI 4 ou superior (kernel 6.7+) para bloquear TCP"
+                .to_string(),
+        );
+    }
 
     let mut effective_env: BTreeMap<String, String> = std::env::vars().collect();
     effective_env.extend(env.iter().map(|(key, value)| (key.clone(), value.clone())));
@@ -131,6 +160,7 @@ fn prepare_cycle_sandbox(
         extra_writable,
         deny_read: &params.config.policy.sandbox_deny_read,
         allow_read: &params.config.policy.sandbox_allow_read,
+        deny_network: deny_checks_network,
         data_dir: &params.data_dir,
     });
     let profile_tag = match kind {
@@ -1692,6 +1722,87 @@ mod sandbox_tests {
                 "worker_sandbox=none não deve envolver {kind:?} em sandbox-exec"
             );
         }
+    }
+
+    #[test]
+    fn checks_network_deny_rejects_checks_when_sandbox_disabled_or_unavailable() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let bus: Arc<dyn EventBus> = Arc::new(SqliteBus::open(data_dir.join("events.db")).unwrap());
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let sessions = SessionService::new(bus.clone(), clock.clone(), data_dir.clone());
+        let mut config = OctryxConfig::default();
+        config.policy.worker_sandbox = WorkerSandboxMode::None;
+        config.policy.checks_network = ChecksNetworkMode::Deny;
+        let mut params = CycleRunParams {
+            bus,
+            clock,
+            data_dir,
+            octryx_bin: PathBuf::from("/usr/bin/octryx"),
+            run_id: None,
+            task_id: TaskId::new("T-CHECKS-NET-DENY").unwrap(),
+            worker_session_id: SessionId::new("worker-checks-net-deny").unwrap(),
+            workdir: root.path().join("worktree"),
+            commit: "HEAD".to_string(),
+            summary: None,
+            config,
+            inherited_env: BTreeMap::new(),
+            reviewer_adapter_override: None,
+            active_cycle_pgids: Arc::new(Mutex::new(Vec::new())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            sessions,
+            submitted_event_id: EventId::new(),
+            done_notify: Arc::new(Notify::new()),
+            finished: Arc::new(AtomicBool::new(false)),
+        };
+
+        let err = match prepare_cycle_sandbox(
+            &params,
+            SandboxKind::Checks,
+            &BTreeMap::new(),
+            None,
+            &[],
+            false,
+        ) {
+            Ok(_) => panic!("checks_network=deny deveria falhar com worker_sandbox=none"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("checks_network=deny") && err.contains("worker_sandbox=none"),
+            "{err}"
+        );
+        // O revisor nunca herda checks_network=deny.
+        assert!(
+            prepare_cycle_sandbox(
+                &params,
+                SandboxKind::Reviewer,
+                &BTreeMap::new(),
+                None,
+                &[],
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Também falha quando worker_sandbox=auto e o sandbox está indisponível.
+        params.config.policy.worker_sandbox = WorkerSandboxMode::Auto;
+        params
+            .sessions
+            .set_sandbox_exec_path_for_test(Some(root.path().join("missing-sandbox-bin")));
+        let err = match prepare_cycle_sandbox(
+            &params,
+            SandboxKind::Checks,
+            &BTreeMap::new(),
+            None,
+            &[],
+            false,
+        ) {
+            Ok(_) => panic!("checks_network=deny deveria falhar quando sandbox está ausente"),
+            Err(err) => err,
+        };
+        assert!(err.contains("checks_network=deny"), "{err}");
     }
 
     /// `kiro-cli` falso para o revisor: confere os args medidos e o agente só leitura gerado

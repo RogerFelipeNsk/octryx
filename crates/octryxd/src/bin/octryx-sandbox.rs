@@ -15,8 +15,8 @@ fn main() {
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use landlock::{
-        ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetStatus,
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
+        RulesetAttr, RulesetCreatedAttr, RulesetStatus,
     };
     use std::os::unix::process::CommandExt;
 
@@ -48,6 +48,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !octryxd::landlock::landlock_abi().is_some_and(|abi| abi >= 2) {
         return Err("kernel não oferece Landlock ABI 2 ou superior".into());
+    }
+    if rules.deny_network && !octryxd::landlock::landlock_supports_tcp() {
+        return Err(
+            "kernel não oferece Landlock ABI 4 ou superior (necessário para bloquear TCP)".into(),
+        );
     }
     for path in &rules.write_dirs {
         std::fs::create_dir_all(path)?;
@@ -88,6 +93,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let status = ruleset.restrict_self()?;
     if status.ruleset == RulesetStatus::NotEnforced {
         return Err("Landlock não foi aplicado".into());
+    }
+    if rules.deny_network {
+        // Ruleset separado para não alterar o CompatLevel usado nas regras de arquivos.
+        let net_status = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?
+            .create()?
+            .restrict_self()?;
+        if net_status.ruleset != RulesetStatus::FullyEnforced {
+            return Err("restrição de rede TCP do Landlock não foi aplicada".into());
+        }
     }
     let error = std::process::Command::new(&program)
         .args(&command_args)

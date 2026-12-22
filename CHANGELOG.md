@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CHANGELOG.md` following Keep a Changelog.
 - Build provenance attestations (`actions/attest-build-provenance`) generated for release tarballs before publishing.
 - `[policy] sandbox_allow_read` (default empty) to remove exact paths (after expanding `~`) from both `sandbox_deny_read` and cross-harness credential denials, including in the `octryx init` template.
+- `[policy] checks_network` (`allow` default or `deny`, including in the `octryx init` template) to restrict network access for task checks only without affecting workers or the oneshot reviewer: macOS applies `(deny network*)` (blocking all network, loopback and Unix sockets); Linux applies Landlock ABI 4+ TCP `bind`/`connect` restrictions via a backwards-compatible `deny_network` field in serialized `LandlockRules` (version remains `1`). When `deny` cannot be enforced (sandbox disabled, unavailable, or Linux without ABI 4), the check does not run and reports the missing requirement.
 
 ### Changed
 

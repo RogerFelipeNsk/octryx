@@ -260,6 +260,7 @@ pub(crate) struct WorkerSandboxSpecInput<'a> {
     pub extra_writable: &'a [String],
     pub deny_read: &'a [String],
     pub allow_read: &'a [String],
+    pub deny_network: bool,
     pub data_dir: &'a Path,
 }
 
@@ -295,6 +296,7 @@ pub(crate) fn sandbox_spec_for_worker(input: WorkerSandboxSpecInput<'_>) -> Sand
         state_dirs,
         extra_writable,
         deny_read,
+        deny_network: input.kind == SandboxKind::Checks && input.deny_network,
         data_dir: input.data_dir.to_path_buf(),
     }
 }
@@ -547,9 +549,11 @@ mod tests {
                 extra_writable: &writable,
                 deny_read: &[],
                 allow_read: &[],
+                deny_network: true,
                 data_dir: Path::new("/tmp/example-data"),
             });
             assert_eq!(spec.extra_writable, expected, "{kind:?}");
+            assert_eq!(spec.deny_network, kind == SandboxKind::Checks, "{kind:?}");
             assert_eq!(
                 spec.deny_read.contains(&home.join(".grok/auth.json")),
                 kind == SandboxKind::Checks,

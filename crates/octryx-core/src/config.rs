@@ -127,6 +127,10 @@ impl OctryxConfig {
             "sandbox_allow_read = []",
             "sandbox_allow_read = [] # Exact paths (after expanding ~) removed from deny-read, e.g. [\"~/.npmrc\"].",
         )
+        .replace(
+            "checks_network = \"allow\"",
+            "checks_network = \"allow\" # allow | deny (checks only; macOS blocks all network, Linux ABI 4+ blocks TCP)",
+        )
     }
 }
 
@@ -354,6 +358,20 @@ pub struct PolicyConfig {
     /// Caminhos exatos removidos da lista de leituras negadas, após expandir `~`.
     #[serde(default)]
     pub sandbox_allow_read: Vec<String>,
+    /// Rede permitida aos checks da task (`allow` ou `deny`). Nunca afeta worker nem revisor.
+    #[serde(default)]
+    pub checks_network: ChecksNetworkMode,
+}
+
+/// Rede permitida aos checks da task (`[policy] checks_network`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksNetworkMode {
+    /// Mantém a rede liberada para os checks (padrão).
+    #[default]
+    Allow,
+    /// Bloqueia a rede para os checks (total no macOS; TCP bind/connect no Linux ABI 4+).
+    Deny,
 }
 
 /// Modo do sandbox de SO aplicado aos workers (`[policy] worker_sandbox`).
@@ -441,6 +459,7 @@ impl Default for PolicyConfig {
                 .map(|path| format!("~/{path}"))
                 .collect(),
             sandbox_allow_read: Vec::new(),
+            checks_network: ChecksNetworkMode::default(),
         }
     }
 }
@@ -503,6 +522,36 @@ mod tests {
         assert!(template.contains("sandbox_writable = [\"~/.cursor\"] # Add the real agent state directory here if it differs."));
         assert!(template.contains("sandbox_allow_read = [] # Exact paths (after expanding ~) removed from deny-read, e.g. [\"~/.npmrc\"]."));
         assert!(parsed.policy.sandbox_allow_read.is_empty());
+        assert!(template.contains("checks_network = \"allow\" # allow | deny (checks only; macOS blocks all network, Linux ABI 4+ blocks TCP)"));
+        assert_eq!(parsed.policy.checks_network, ChecksNetworkMode::Allow);
+    }
+
+    #[test]
+    fn checks_network_defaults_parses_values_and_rejects_invalid() {
+        let defaults = OctryxConfig::default();
+        assert_eq!(defaults.policy.checks_network, ChecksNetworkMode::Allow);
+        let absent = OctryxConfig::from_toml_str("[policy]\n").unwrap();
+        assert_eq!(absent.policy.checks_network, ChecksNetworkMode::Allow);
+        for (value, expected) in [
+            ("allow", ChecksNetworkMode::Allow),
+            ("deny", ChecksNetworkMode::Deny),
+        ] {
+            let parsed =
+                OctryxConfig::from_toml_str(&format!("[policy]\nchecks_network = \"{value}\"\n"))
+                    .unwrap();
+            assert_eq!(parsed.policy.checks_network, expected);
+        }
+        let error = OctryxConfig::from_toml_str("[policy]\nchecks_network = \"offline\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("checks_network") || error.contains("unknown variant"),
+            "{error}"
+        );
+        assert!(
+            error.contains("allow") && error.contains("deny"),
+            "o erro deve listar os valores válidos: {error}"
+        );
     }
 
     #[test]

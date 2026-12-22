@@ -29,7 +29,7 @@ Notable limits include:
 - No protection against broad permissions the user has already granted to a harness.
 - General disk reads outside the default deny list (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.config/gh`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.git-credentials`, `~/.cargo/credentials.toml`) and other harnesses' credential files remain readable unless added to `sandbox_deny_read`. Paths listed in `sandbox_allow_read` are explicitly reopened by exact path.
 - Credentials stored in the macOS Keychain are not covered by the OS sandbox.
-- Network access, CPU usage and cloud spend are not restricted by the OS sandbox.
+- Network access for workers and the oneshot reviewer, CPU usage and cloud spend are not restricted by the OS sandbox. Setting `[policy] checks_network = "deny"` applies to task checks only: on macOS it blocks all network (including loopback and Unix sockets) via `(deny network*)`; on Linux it blocks TCP `bind` and `connect` via Landlock ABI 4+ (kernel 6.7+), leaving UDP and Unix sockets open. When `checks_network = "deny"` cannot be enforced (sandbox disabled, unavailable or Linux without ABI 4), the check is refused with an explicit reason instead of running unrestricted.
 - On Linux, Landlock cannot express the regex rules of the macOS profile and protects paths by allowing their existing siblings at session start.
 - Windows is not supported.
 

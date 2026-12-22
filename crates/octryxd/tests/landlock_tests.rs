@@ -49,6 +49,7 @@ fn rules(read: Vec<PathBuf>, write_dirs: Vec<PathBuf>, write_files: Vec<PathBuf>
         read,
         write_dirs,
         write_files,
+        deny_network: false,
     }
 }
 fn system_reads() -> Vec<PathBuf> {
@@ -245,6 +246,7 @@ fn landlock_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_
             &cfg_deny,
             &allow_read,
         ),
+        deny_network: false,
         data_dir: data.clone(),
     };
     let worker_rules = generate_landlock_rules(&worker_spec).unwrap();
@@ -295,6 +297,7 @@ fn landlock_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_
         state_dirs: Vec::new(),
         extra_writable: Vec::new(),
         deny_read: resolve_deny_read(SandboxKind::Checks, &home, None, &[], &cfg_deny, &[]),
+        deny_network: false,
         data_dir: data,
     };
     let checks_rules = generate_landlock_rules(&checks_spec).unwrap();
@@ -332,5 +335,81 @@ fn landlock_skips_allowed_paths_that_vanished_before_launch() {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn landlock_legacy_rules_json_without_deny_network_still_runs() {
+    let temp = TempDir::new().unwrap();
+    let json = serde_json::json!({
+        "version": 1,
+        "read": system_reads(),
+        "write_dirs": [],
+        "write_files": [],
+    });
+    let path = temp.path().join("legacy.json");
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let output = sh(&path, "echo legacy-ok");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "legacy-ok");
+}
+
+#[test]
+fn landlock_checks_network_allows_and_denies_loopback_tcp() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = TempDir::new().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let accept_thread = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stop_thread.load(Ordering::Acquire) && Instant::now() < deadline {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let connect_probe = format!(
+        "python3 -c \"import socket; s = socket.create_connection(('127.0.0.1', {port}), timeout=2); s.close()\""
+    );
+    let bind_probe =
+        "python3 -c \"import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.close()\"";
+
+    let mut allow_rules = rules(system_reads(), vec![], vec![]);
+    allow_rules.deny_network = false;
+    let allow_path = rules_file(&temp, &allow_rules);
+    let allow_out = sh(&allow_path, &connect_probe);
+    assert!(
+        allow_out.status.success(),
+        "landlock sem deny_network deveria conectar: {}",
+        String::from_utf8_lossy(&allow_out.stderr)
+    );
+
+    let mut deny_rules = allow_rules;
+    deny_rules.deny_network = true;
+    let deny_path = rules_file(&temp, &deny_rules);
+    let deny_connect = sh(&deny_path, &connect_probe);
+    let deny_bind = sh(&deny_path, bind_probe);
+    stop.store(true, Ordering::Release);
+    let _ = accept_thread.join();
+
+    assert!(
+        !deny_connect.status.success(),
+        "landlock com deny_network conseguiu conectar em 127.0.0.1:{port}"
+    );
+    assert!(
+        !deny_bind.status.success(),
+        "landlock com deny_network conseguiu fazer bind TCP"
     );
 }

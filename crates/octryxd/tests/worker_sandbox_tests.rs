@@ -859,3 +859,400 @@ async fn daemon_worker_and_check_enforce_deny_read_and_allow_read() {
     .await
     .expect("daemon deny_read test timed out");
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn daemon_checks_network_deny_refuses_check_when_worker_sandbox_none() {
+    use octryx_core::api::{AgentSpawnResult, METHOD_AGENT_SPAWN, METHOD_AGENT_TASK_CREATE};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let root = tempfile::Builder::new()
+            .prefix("oxcn")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let data_dir = root_path.join("d");
+        let repo = root_path.join("r");
+        let home = root_path.join("h");
+        let tmpdir = root_path.join("t");
+        for path in [&data_dir, &repo, &home, &tmpdir, &repo.join("src")] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let marker = root_path.join("check-ran");
+        let lead_script = root_path.join("fake-lead.sh");
+        write_exec(
+            &lead_script,
+            "#!/bin/sh\nprintf '%s' \"$OCTRYX_SESSION_TOKEN\" > lead.tok\nsleep 30\n",
+        );
+        let worker_script = root_path.join("fake-worker.sh");
+        write_exec(
+            &worker_script,
+            "#!/bin/sh\nset -e\necho change > src/lib.rs\ngit add src/lib.rs\ngit -c user.name=Test -c user.email=test@example.com commit -qm 'net none ok'\ntouch worker-ok\nsleep 30\n",
+        );
+        let check_script = root_path.join("check-should-not-run.sh");
+        write_exec(
+            &check_script,
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
+        fs::write(repo.join("src/lib.rs"), "init\n").unwrap();
+        fs::write(
+            repo.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[policy]\nworker_sandbox = \"none\"\nchecks_network = \"deny\"\n\n\
+                 [agents.lead_fake]\ncommand = \"{l}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"HOME\", \"TMPDIR\"]\n\n\
+                 [roles.reviewer]\nprofile = \"reviewer_fake\"\n\n[agents.reviewer_fake]\ncommand = \"/usr/bin/false\"\nadapter = \"claude-code\"\n\n[agents.worker_fake]\ncommand = \"{w}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"HOME\", \"TMPDIR\"]\n",
+                l = lead_script.display(),
+                w = worker_script.display(),
+            ),
+        )
+        .unwrap();
+        run_process(Command::new("git").current_dir(&repo).args(["init", "-q", "-b", "main"]));
+        run_process(Command::new("git").current_dir(&repo).args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "add",
+            "octryx.toml",
+            "src/lib.rs",
+        ]));
+        run_process(Command::new("git").current_dir(&repo).args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ]));
+
+        let daemon = start_daemon_with_octryx_bin(
+            DaemonConfig {
+                data_dir: data_dir.clone(),
+                rebuild_projections: false,
+            },
+            workspace_octryx_binary(),
+        )
+        .await
+        .unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let spawn_lead = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "lead_fake",
+                    "role": "lead",
+                    "workdir": repo,
+                    "session_id": "lead-net-none",
+                    "env": {
+                        "PATH": path_env,
+                        "HOME": home.display().to_string(),
+                        "TMPDIR": tmpdir.display().to_string(),
+                    },
+                    "cols": 80,
+                    "rows": 24,
+                }),
+            )
+            .await;
+        assert!(spawn_lead.get("error").is_none(), "{spawn_lead:?}");
+        wait_for(&repo.join("lead.tok")).await;
+        let lead_tok = fs::read_to_string(repo.join("lead.tok")).unwrap();
+
+        let create_resp = rpc
+            .call(
+                METHOD_AGENT_TASK_CREATE,
+                serde_json::json!({
+                    "token": lead_tok,
+                    "task": {
+                        "id": "T-NET-NONE",
+                        "goal": "Recusar check sem sandbox quando checks_network=deny",
+                        "acceptance": ["check não executa"],
+                        "allowed_paths": ["src/**"],
+                        "checks": [format!("sh '{}'", check_script.display())],
+                    }
+                }),
+            )
+            .await;
+        assert!(create_resp.get("error").is_none(), "{create_resp:?}");
+
+        let spawn_worker = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({
+                    "token": lead_tok,
+                    "profile": "worker_fake",
+                    "task_id": "T-NET-NONE",
+                }),
+            )
+            .await;
+        assert!(spawn_worker.get("error").is_none(), "{spawn_worker:?}");
+        let spawned: AgentSpawnResult =
+            serde_json::from_value(spawn_worker["result"].clone()).unwrap();
+        wait_for(&spawned.worktree.join("worker-ok")).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut failed_payload = None;
+        while tokio::time::Instant::now() < deadline {
+            let events = daemon
+                .bus()
+                .list(
+                    &SubjectFilter::parse("tasks.T-NET-NONE.>").unwrap(),
+                    Some(1),
+                    50,
+                )
+                .await
+                .unwrap();
+            if events
+                .iter()
+                .any(|e| e.event.event_type == "checks.passed")
+            {
+                panic!("check não deveria ter passado com worker_sandbox=none e checks_network=deny");
+            }
+            if let Some(failed) = events
+                .iter()
+                .find(|e| e.event.event_type == "checks.failed")
+            {
+                failed_payload = Some(failed.event.payload.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let payload = failed_payload.expect("evento checks.failed não chegou");
+        let tail = payload["results"][0]["output_tail"].as_str().unwrap_or("");
+        assert_eq!(payload["results"][0]["command"], "checks_runner");
+        assert!(
+            tail.contains("checks_network=deny") && tail.contains("worker_sandbox=none"),
+            "output_tail sem motivo claro: {tail}"
+        );
+        assert!(!marker.exists(), "o check não deveria ter executado");
+
+        let _ = rpc
+            .call(
+                METHOD_SESSION_KILL,
+                serde_json::json!({ "session_id": spawned.session_id, "grace_ms": 50 }),
+            )
+            .await;
+        let _ = rpc
+            .call(
+                METHOD_SESSION_KILL,
+                serde_json::json!({ "session_id": "lead-net-none", "grace_ms": 50 }),
+            )
+            .await;
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .expect("daemon checks_network none test timed out");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn daemon_checks_network_deny_blocks_tcp_without_affecting_worker() {
+    use octryx_core::api::{AgentSpawnResult, METHOD_AGENT_SPAWN, METHOD_AGENT_TASK_CREATE};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    tokio::time::timeout(Duration::from_secs(35), async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let accept_thread = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !stop_thread.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                if let Ok((stream, _)) = listener.accept() {
+                    drop(stream);
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let root = tempfile::Builder::new()
+            .prefix("oxcm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let data_dir = root_path.join("d");
+        let repo = root_path.join("r");
+        let home = root_path.join("h");
+        let tmpdir = root_path.join("t");
+        for path in [&data_dir, &repo, &home, &tmpdir, &repo.join("src")] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let lead_script = root_path.join("fake-lead.sh");
+        write_exec(
+            &lead_script,
+            "#!/bin/sh\nprintf '%s' \"$OCTRYX_SESSION_TOKEN\" > lead.tok\nsleep 30\n",
+        );
+        let worker_script = root_path.join("fake-worker.sh");
+        write_exec(
+            &worker_script,
+            &format!(
+                "#!/bin/sh\nset -e\npython3 -c \"import socket; s = socket.create_connection(('127.0.0.1', {port}), timeout=2); s.close()\" || {{ echo 'worker sem rede' > worker-net-failed; exit 1; }}\necho change > src/lib.rs\ngit add src/lib.rs\ngit -c user.name=Test -c user.email=test@example.com commit -qm 'worker net ok'\ntouch worker-net-ok\nsleep 30\n"
+            ),
+        );
+        let check_script = root_path.join("check-net-denied.sh");
+        write_exec(
+            &check_script,
+            &format!(
+                "#!/bin/sh\nif python3 -c \"import socket; s = socket.create_connection(('127.0.0.1', {port}), timeout=2); s.close()\" 2>/dev/null; then\n  echo 'CHECK CONECTOU' >&2\n  exit 42\nfi\nexit 0\n"
+            ),
+        );
+        fs::write(repo.join("src/lib.rs"), "init\n").unwrap();
+        fs::write(
+            repo.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[policy]\nworker_sandbox = \"os\"\nchecks_network = \"deny\"\n\n\
+                 [agents.lead_fake]\ncommand = \"{l}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"HOME\", \"TMPDIR\"]\n\n\
+                 [roles.reviewer]\nprofile = \"reviewer_fake\"\n\n[agents.reviewer_fake]\ncommand = \"/usr/bin/false\"\nadapter = \"claude-code\"\n\n[agents.worker_fake]\ncommand = \"{w}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"HOME\", \"TMPDIR\"]\n",
+                l = lead_script.display(),
+                w = worker_script.display(),
+            ),
+        )
+        .unwrap();
+        run_process(Command::new("git").current_dir(&repo).args(["init", "-q", "-b", "main"]));
+        run_process(Command::new("git").current_dir(&repo).args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "add",
+            "octryx.toml",
+            "src/lib.rs",
+        ]));
+        run_process(Command::new("git").current_dir(&repo).args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ]));
+
+        let daemon = start_daemon_with_octryx_bin(
+            DaemonConfig {
+                data_dir: data_dir.clone(),
+                rebuild_projections: false,
+            },
+            workspace_octryx_binary(),
+        )
+        .await
+        .unwrap();
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let spawn_lead = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "lead_fake",
+                    "role": "lead",
+                    "workdir": repo,
+                    "session_id": "lead-net-os",
+                    "env": {
+                        "PATH": path_env,
+                        "HOME": home.display().to_string(),
+                        "TMPDIR": tmpdir.display().to_string(),
+                    },
+                    "cols": 80,
+                    "rows": 24,
+                }),
+            )
+            .await;
+        assert!(spawn_lead.get("error").is_none(), "{spawn_lead:?}");
+        wait_for(&repo.join("lead.tok")).await;
+        let lead_tok = fs::read_to_string(repo.join("lead.tok")).unwrap();
+
+        let create_resp = rpc
+            .call(
+                METHOD_AGENT_TASK_CREATE,
+                serde_json::json!({
+                    "token": lead_tok,
+                    "task": {
+                        "id": "T-NET-OS",
+                        "goal": "Bloquear rede apenas nos checks",
+                        "acceptance": ["worker conecta e check é bloqueado"],
+                        "allowed_paths": ["src/**"],
+                        "checks": [format!("sh '{}'", check_script.display())],
+                    }
+                }),
+            )
+            .await;
+        assert!(create_resp.get("error").is_none(), "{create_resp:?}");
+
+        let spawn_worker = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({
+                    "token": lead_tok,
+                    "profile": "worker_fake",
+                    "task_id": "T-NET-OS",
+                }),
+            )
+            .await;
+        assert!(spawn_worker.get("error").is_none(), "{spawn_worker:?}");
+        let spawned: AgentSpawnResult =
+            serde_json::from_value(spawn_worker["result"].clone()).unwrap();
+        let wt = &spawned.worktree;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while !wt.join("worker-net-ok").exists() {
+            if let Ok(reason) = fs::read_to_string(wt.join("worker-net-failed")) {
+                panic!("checks_network=deny bloqueou o worker: {reason}");
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timeout aguardando worker-net-ok"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let checks_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut passed = false;
+        while tokio::time::Instant::now() < checks_deadline {
+            let events = daemon
+                .bus()
+                .list(
+                    &SubjectFilter::parse("tasks.T-NET-OS.>").unwrap(),
+                    Some(1),
+                    50,
+                )
+                .await
+                .unwrap();
+            if let Some(failed) = events
+                .iter()
+                .find(|e| e.event.event_type == "checks.failed")
+            {
+                panic!("check violou checks_network=deny: {:?}", failed.event.payload);
+            }
+            if events
+                .iter()
+                .any(|e| e.event.event_type == "checks.passed")
+            {
+                passed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(passed, "evento checks.passed não chegou");
+
+        let _ = rpc
+            .call(
+                METHOD_SESSION_KILL,
+                serde_json::json!({ "session_id": spawned.session_id, "grace_ms": 50 }),
+            )
+            .await;
+        let _ = rpc
+            .call(
+                METHOD_SESSION_KILL,
+                serde_json::json!({ "session_id": "lead-net-os", "grace_ms": 50 }),
+            )
+            .await;
+        daemon.shutdown().await.unwrap();
+        stop.store(true, Ordering::Release);
+        let _ = accept_thread.join();
+    })
+    .await
+    .expect("daemon checks_network os test timed out");
+}
