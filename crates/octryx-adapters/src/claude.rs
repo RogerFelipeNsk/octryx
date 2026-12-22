@@ -215,11 +215,11 @@ impl Adapter for ClaudeAdapter {
                 || arg.starts_with("--system-prompt=")
                 || arg.starts_with("--append-system-prompt=")
         });
-        if let Some(briefing) = crate::commands::role_briefing(spec.role)
+        if let Some(briefing) = crate::commands::role_briefing_for_spec(spec)
             && !own_prompt
         {
             args.push("--append-system-prompt".to_string());
-            args.push(briefing.to_string());
+            args.push(briefing);
         }
         debug!(session = %spec.session_id, token_env = %spec.token_env, "token de sessão será inserido pelo launcher");
         args.extend(spec.extra_args.iter().cloned());
@@ -542,7 +542,7 @@ impl ClaudeDetector {
             permission: Regex::new(r"Do you want to proceed\?|Esc to cancel")
                 .expect("regex de permissão"),
             idle_chrome: Regex::new(r"for shortcuts|mode on").expect("regex de prompt"),
-            folder_trust: Regex::new(r"Quick safety check|Trust this repository\?")
+            folder_trust: Regex::new(r"Quick safety check|Trust this (?:repository|folder)\?")
                 .expect("regex de confiança"),
             state: None,
         }

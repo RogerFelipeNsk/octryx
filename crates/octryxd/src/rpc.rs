@@ -7,18 +7,18 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use octryx_core::api::{
     AgentSpawnParams, AgentTaskCreateParams, AgentTaskUpdateBaseParams, ApprovalDecideParams,
-    AttachFrame, ERR_FORBIDDEN, EventsWaitParams, HandoffDoneParams, HookReportParams,
-    InboxAckParams, InboxReadParams, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK,
-    METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
+    AttachFrame, CleanApplyParams, ERR_FORBIDDEN, EventsWaitParams, HandoffDoneParams,
+    HookReportParams, InboxAckParams, InboxReadParams, METHOD_AGENT_HANDOFF_DONE,
+    METHOD_AGENT_PLAYBOOK, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
     METHOD_AGENT_TASK_UPDATE_BASE, METHOD_AGENT_WHOAMI, METHOD_APPROVAL_DECIDE,
-    METHOD_APPROVAL_LIST, METHOD_EVENTS_WAIT, METHOD_HOOK_REPORT, METHOD_INBOX_ACK,
-    METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_GET,
-    METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME, METHOD_SESSION_ATTACH,
-    METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_LIST, METHOD_SESSION_SPAWN,
-    METHOD_SYSTEM_STOP_ALL, METHOD_TASK_RESUME, METHOD_TASK_SIGNAL, MsgReplyParams, MsgSendParams,
-    RunEndParams, RunPauseParams, RunRef, RunResumeParams, SessionAttachParams, SessionKillParams,
-    SessionListParams, SessionRef, SessionSpawnParams, SystemPingResult, TaskResumeParams,
-    TaskSignalParams, TokenParams,
+    METHOD_APPROVAL_LIST, METHOD_CLEAN_APPLY, METHOD_CLEAN_LIST, METHOD_EVENTS_WAIT,
+    METHOD_HOOK_REPORT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND,
+    METHOD_RUN_END, METHOD_RUN_GET, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME,
+    METHOD_SESSION_ATTACH, METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_LIST,
+    METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_RESUME, METHOD_TASK_SIGNAL,
+    MsgReplyParams, MsgSendParams, RunEndParams, RunPauseParams, RunRef, RunResumeParams,
+    SessionAttachParams, SessionKillParams, SessionListParams, SessionRef, SessionSpawnParams,
+    SystemPingResult, TaskResumeParams, TaskSignalParams, TokenParams,
 };
 use octryx_core::{Participant, SessionState, SubjectFilter, Task, TaskId};
 use octryx_pty::AttachHandle;
@@ -147,6 +147,28 @@ pub struct ControlContext {
     pub sessions: SessionService,
     pub started_at: Instant,
     pub data_dir: Arc<PathBuf>,
+    pub exe_path: Option<PathBuf>,
+    pub exe_id: Option<String>,
+}
+
+#[cfg(unix)]
+fn process_cpu_time_us() -> Option<u64> {
+    use nix::sys::resource::{UsageWho, getrusage};
+    use nix::sys::time::TimeVal;
+
+    fn timeval_to_us(tv: TimeVal) -> Option<u64> {
+        let secs = u64::try_from(tv.tv_sec()).ok()?;
+        let usec = u64::try_from(tv.tv_usec()).ok()?;
+        secs.checked_mul(1_000_000)?.checked_add(usec)
+    }
+
+    let usage = getrusage(UsageWho::RUSAGE_SELF).ok()?;
+    timeval_to_us(usage.user_time())?.checked_add(timeval_to_us(usage.system_time())?)
+}
+
+#[cfg(not(unix))]
+fn process_cpu_time_us() -> Option<u64> {
+    None
 }
 
 fn ok_response(id: Value, result: Value) -> RpcResponse {
@@ -427,6 +449,9 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
                 uptime_ms,
                 data_dir: ctx.data_dir.as_ref().clone(),
                 pid: std::process::id(),
+                exe_path: ctx.exe_path.clone(),
+                exe_id: ctx.exe_id.clone(),
+                cpu_time_us: process_cpu_time_us(),
             };
             ok_response(
                 id,
@@ -948,6 +973,32 @@ async fn dispatch_session_unary(
                 }
             }
         }
+        METHOD_CLEAN_LIST => {
+            let _: serde_json::Map<String, Value> = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx.sessions.clean_list().await {
+                Ok(res) => serialize_ok(id, &res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
+        METHOD_CLEAN_APPLY => {
+            let params: CleanApplyParams = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx.sessions.clean_apply(params).await {
+                Ok(res) => serialize_ok(id, &res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
         METHOD_SYSTEM_STOP_ALL => {
             let reason = raw_params
                 .get("reason")
@@ -1241,6 +1292,8 @@ mod tests {
             (METHOD_RUN_END, MethodClass::HumanAction),
             (METHOD_APPROVAL_LIST, MethodClass::HumanRead),
             (METHOD_APPROVAL_DECIDE, MethodClass::HumanAction),
+            (METHOD_CLEAN_LIST, MethodClass::HumanRead),
+            (METHOD_CLEAN_APPLY, MethodClass::HumanAction),
             (METHOD_SYSTEM_STOP_ALL, MethodClass::HumanAction),
         ];
 
@@ -1308,6 +1361,8 @@ mod tests {
                 "METHOD_RUN_END" => Some(METHOD_RUN_END),
                 "METHOD_APPROVAL_LIST" => Some(METHOD_APPROVAL_LIST),
                 "METHOD_APPROVAL_DECIDE" => Some(METHOD_APPROVAL_DECIDE),
+                "METHOD_CLEAN_LIST" => Some(METHOD_CLEAN_LIST),
+                "METHOD_CLEAN_APPLY" => Some(METHOD_CLEAN_APPLY),
                 "METHOD_SYSTEM_STOP_ALL" => Some(METHOD_SYSTEM_STOP_ALL),
                 _ => None,
             }

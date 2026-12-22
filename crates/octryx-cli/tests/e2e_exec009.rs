@@ -369,6 +369,7 @@ command = []
 grace_seconds = 1
 
 [policy]
+lead_sandbox = "none"
 approval_timeout_seconds = 10
 
 [roles.reviewer]

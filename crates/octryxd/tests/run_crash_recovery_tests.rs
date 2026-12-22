@@ -289,7 +289,10 @@ async fn sigkill_recovery_rebuilds_manifest_as_daemon_crash_and_resumes_without_
         let reviewer_script = write_fake_approved_reviewer(repo);
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 1
 keep_checkpoints = false
 
@@ -637,7 +640,10 @@ async fn crash_during_pausing_recovers_from_log_with_daemon_crash_and_resumes() 
         let lead_script = repo.join("lead_fake.py");
         write_fake_agent_script(&lead_script, "LEAD");
         let toml = format!(
-            r#"[agents.lead_fake]
+            r#"[policy]
+lead_sandbox = "none"
+
+[agents.lead_fake]
 command = "{}"
 adapter = "claude-code"
 env_allow = ["PATH", "LEAD_TOK_OUT"]
@@ -701,6 +707,7 @@ env_allow = ["PATH", "LEAD_TOK_OUT"]
                             profile: "lead_fake".to_string(),
                             workdir: repo.to_path_buf(),
                             managed_worktree: false,
+                            lead_no_sandbox: false,
                         })
                         .unwrap(),
                     )

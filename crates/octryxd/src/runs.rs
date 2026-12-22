@@ -51,6 +51,9 @@ pub struct RunStartedPayload {
     pub workdir: PathBuf,
     #[serde(default)]
     pub managed_worktree: bool,
+    /// `true` quando a run foi aberta com `no_sandbox = true` (mantido na retomada).
+    #[serde(default)]
+    pub lead_no_sandbox: bool,
 }
 
 /// Payload de `runs.<run>.pausing`.
@@ -107,6 +110,7 @@ pub(crate) struct RunRuntimeState {
     pub workdir: PathBuf,
     #[allow(dead_code)]
     pub managed_worktree: bool,
+    pub lead_no_sandbox: bool,
     pub worker_sessions: Vec<SessionId>,
     pub all_sessions: Vec<SessionId>,
     pub manifest: Option<CheckpointManifest>,
@@ -135,6 +139,7 @@ impl RunRuntimeState {
             workdir: self.workdir.clone(),
             sessions: live_sessions,
             manifest: self.manifest.clone(),
+            lead_no_sandbox: self.lead_no_sandbox,
         }
     }
 }
@@ -230,6 +235,7 @@ pub(crate) async fn reconstruct_runs_from_log(
                             lead_profile: payload.profile,
                             workdir: payload.workdir,
                             managed_worktree: payload.managed_worktree,
+                            lead_no_sandbox: payload.lead_no_sandbox,
                             worker_sessions: Vec::new(),
                             all_sessions: vec![lead_sid],
                             manifest: None,
@@ -255,6 +261,7 @@ pub(crate) async fn reconstruct_runs_from_log(
                             lead_profile: manifest.lead.profile.clone(),
                             workdir: manifest.lead.workdir.clone(),
                             managed_worktree: false,
+                            lead_no_sandbox: false,
                             worker_sessions: Vec::new(),
                             all_sessions: vec![lead_sid.clone()],
                             manifest: None,
@@ -2138,6 +2145,32 @@ impl SessionService {
         let lead_profile = params
             .lead_profile
             .unwrap_or_else(|| manifest.lead.profile.clone());
+        if let Some(requested_no_sandbox) = params.no_sandbox
+            && requested_no_sandbox != run_snapshot.lead_no_sandbox
+        {
+            let run_choice = if run_snapshot.lead_no_sandbox {
+                "sem sandbox (--no-sandbox)"
+            } else {
+                "com sandbox do Octryx"
+            };
+            let resume_hint = if run_snapshot.lead_no_sandbox {
+                format!(
+                    "octryx {lead_profile} --resume {} --no-sandbox",
+                    params.run_id
+                )
+            } else {
+                format!("octryx {lead_profile} --resume {}", params.run_id)
+            };
+            let new_run_hint = if requested_no_sandbox {
+                format!("octryx {lead_profile} --no-sandbox")
+            } else {
+                format!("octryx {lead_profile}")
+            };
+            return Err(SessionError::InvalidParams(format!(
+                "a run '{}' está aberta {run_choice}; não é possível trocar o modo de sandbox ao retomar. Para retomar como está: `{resume_hint}`. Para abrir outra run: `{new_run_hint}` (sem `--resume`).",
+                params.run_id
+            )));
+        }
         let config = config_da_run(
             &self.inner.data_dir,
             &params.run_id,
@@ -2264,6 +2297,7 @@ impl SessionService {
                 cols: params.cols,
                 rows: params.rows,
                 managed_worktree: run_snapshot.managed_worktree,
+                no_sandbox: run_snapshot.lead_no_sandbox,
             },
             None,
             None,
@@ -2357,6 +2391,7 @@ impl SessionService {
                     cols: params.cols,
                     rows: params.rows,
                     managed_worktree: true,
+                    no_sandbox: false,
                 },
                 None,
                 None,
@@ -3547,6 +3582,7 @@ mod native_lease_tests {
                 profile: "lead".to_string(),
                 workdir: wd.clone(),
                 managed_worktree: false,
+                lead_no_sandbox: false,
             },
         )
         .await

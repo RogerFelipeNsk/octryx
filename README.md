@@ -78,8 +78,8 @@ Guardrails differ per harness; see [Guardrails by harness and role](#guardrails-
 
 | Platform | Status |
 | --- | --- |
-| **macOS** | Supported and validated with the real harnesses, including the OS sandbox (Seatbelt) for workers, review and checks. |
-| **Linux** | Supported, with the OS sandbox built on **Landlock** (ABI 2+, kernel 5.19 or newer) for workers, review and checks. The test suite runs in a Linux container (`scripts/linux/check.sh`); the real harnesses have not been validated on Linux yet. See [Landlock on Linux](#landlock-on-linux) for the limits. |
+| **macOS** | Supported and validated with the real harnesses, including the OS sandbox (Seatbelt) for lead, workers, review and checks. |
+| **Linux** | Supported, with the OS sandbox built on **Landlock** (ABI 2+, kernel 5.19 or newer) for lead, workers, review and checks. The test suite runs in a Linux container (`scripts/linux/check.sh`); the real harnesses have not been validated on Linux yet. See [Landlock on Linux](#landlock-on-linux) for the limits. |
 | **Windows** | Not supported (Octryx needs Unix PTYs and Unix sockets). |
 
 ## Install
@@ -193,7 +193,7 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 | `[roles.reviewer]` | `profile`: which harness reviews each delivery |
 | `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run, `close_approved_after_minutes` (default 15, `0` = never) closes an idle worker after its task is approved |
 | `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
-| `[policy]` | `deny_patterns`, `ask_patterns`, `destructive_guard`, `approval_timeout_seconds`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
+| `[policy]` | `deny_patterns`, `ask_patterns`, `destructive_guard`, `approval_timeout_seconds`, `lead_sandbox`, `lead_writable`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
 | `[ui]` | `prefix_key`, `open_workers`, `status_line` |
@@ -335,11 +335,41 @@ octryx runs [--all]
 
 ## Diagnosing the environment
 
-Run `octryx doctor` before a run to check harness versions and duplicate binaries in `PATH`, global Claude Code and Codex hooks, the local `[notify]` command, the daemon socket and data directory, and pending folder-trust entries. It works with the daemon running or stopped. The table hides successful hook and duplicate checks by default; use `--verbose` to show them. `--json` always returns every check with `check`, `status` (`ok`, `aviso`, `erro`) and `detail`. Exit code `0` means no errors; `1` means at least one error. Warnings do not change the exit code.
+Run `octryx doctor` before a run to check harness versions and duplicate binaries in `PATH`, global Claude Code and Codex hooks, the local `[notify]` command, the daemon socket and data directory, pending folder-trust entries, and operational issues:
+
+- **Stale daemon binary (`daemon.binary`)**: warns when the running `octryxd` has a different version or executable identity than the installed binary, or when an older daemon does not report it, and suggests `octryx stop --all` followed by reopening.
+- **High daemon CPU (`daemon.cpu`)**: samples only the daemon process over a short window (about 500 ms, under 1 s) and warns above 50%.
+- **Managed worktrees disk usage (`worktrees.size`)**: reports the total allocated block size and the 3 largest directories in `<data_dir>/worktrees` without following symlinks; warns above 10 GiB (suggesting `octryx clean`). Stops after 5 s and reports a partial result when the limit is hit.
+- **Stale paused runs (`runs.paused`)**: warns about runs paused for more than 7 days with their IDs and the commands to resume (`octryx <profile> --resume <run_id>`) or end (`octryx end <run_id>`).
+
+`octryx doctor` is strictly read-only and never starts the daemon. It works with the daemon running or stopped; when the daemon is stopped, daemon-dependent checks report as unverified without returning an error. The table hides successful hook and duplicate checks by default; use `--verbose` to show them. `--json` always returns every check with `check`, `status` (`ok`, `aviso`, `erro`) and `detail`. Exit code `0` means no errors; `1` means at least one error. Warnings do not change the exit code.
+
+## Cleaning old worktrees
+
+Run `octryx clean` to inspect every entry under `<data_dir>/worktrees` with its size, repository, branch, session, run state and whether it can be removed safely (or why it is kept). Without `--apply`, nothing is changed. Add `--json` for structured output.
+
+```bash
+octryx clean [--json]
+octryx clean --apply [--yes] [--json]
+```
+
+`octryx clean --apply` shows the list, asks for confirmation in the terminal (`--yes` skips the prompt), and removes only eligible worktrees. There is no `--force` option, and `clean.apply` is refused by the server from inside any agent session (same `HumanAction` guard as `octryx policy apply`).
+
+A worktree is eligible only when all of the following hold (any verification error keeps it):
+
+- it belongs to the repository of a project where a lead has run, and it is not a new worktree (under 1 hour) without a registered session;
+- its session has exited and its run is ended (not active, pausing, paused, resuming or ending);
+- its task is terminal or does not exist;
+- `git status --porcelain` is empty (including untracked files);
+- there are no ignored files outside known build directories (`target`, `node_modules`, `dist`, `build`, `.gradle`, `.next`, `.venv`, `__pycache__`) and `.octryx`;
+- there is no stash created on its branch;
+- its `HEAD` is an ancestor of the repository's main branch (local or `origin/<main>`, without running `git fetch`). Squash merges cannot be detected safely, so those worktrees are kept with that reason.
+
+Everything is revalidated immediately before each removal. Worktrees are removed with `git worktree remove` without `--force`; if only known ignored directories get in the way, those directories are deleted first without following symlinks and only inside the worktree. Symlinks at the worktree root and folders not registered as git worktrees are only listed. Branches are never deleted. Each removal publishes `runs.<run>.worktree_removed` (or `worktrees.<name>.worktree_removed` when there is no run) and prints the freed disk space at the end.
 
 ## Security model
 
-Octryx is a **local, same-user** runtime. It is not a container or a multi-tenant service. On macOS (Seatbelt) and Linux (Landlock) it adds an OS sandbox that limits what workers, review and checks can write; it does not isolate them from the rest of your user account.
+Octryx is a **local, same-user** runtime. It is not a container or a multi-tenant service. On macOS (Seatbelt) and Linux (Landlock) it adds an OS sandbox that limits what the lead, workers, review and checks can write; it does not isolate them from the rest of your user account.
 
 **What v1 does:**
 
@@ -347,7 +377,7 @@ Octryx is a **local, same-user** runtime. It is not a container or a multi-tenan
 - The core, not the lead, transitions task state. Worker-written messages are marked as data, not instructions.
 - Command policy (deny / ask / allow) plus harness-side deny lists. Human approval for `ask`.
 - Workers in managed worktrees get their own branch. Merge to the main line is a human step after `approved`.
-- On macOS (Seatbelt) and Linux (Landlock), every worker, the oneshot reviewer and task checks run inside the OS sandbox. Workers and checks can write in the worktree; the reviewer cannot. Workers can update only their own managed branch in the shared Git directory.
+- On macOS (Seatbelt) and Linux (Landlock), the lead, every worker, the oneshot reviewer and task checks run inside the OS sandbox (Codex leads stay on Codex's native sandbox by default; see [OS sandbox for the lead](#os-sandbox-for-the-lead)). Workers and checks can write in the worktree; the reviewer cannot. Workers can update only their own managed branch in the shared Git directory.
 - `env_allow` per profile; reviewer sessions are oneshot and read-only.
 - Secret and personal-data scan on every delivery (`scripts/check-sensitive.sh` equivalent). Example paths such as `/Users/example/project` are allowed in docs and tests.
 - Process groups and `octryx stop --all` so children are not left behind.
@@ -360,11 +390,11 @@ The guardrails are not the same for every harness, because each one exposes diff
 
 | Harness | Lead | Worker | Reviewer (oneshot) |
 | --- | --- | --- | --- |
-| **Claude Code** | Static deny list (`permissions.deny`) + read guard for `~/.claude` + pre-execution hook: `[policy]` deny / ask / allow with the approval queue | OS sandbox plus the git guard | `--permission-mode plan`, tools `Read`, `Grep`, `Glob`, plus OS sandbox |
-| **Codex** | Codex `PreToolUse` hook enforces `[policy]` deny / ask / allow with the approval queue; Codex sandbox `-s workspace-write` (default, `[policy] codex_lead_sandbox`) keeps the git directory writable | PreToolUse hook enforces `[policy]`; OS sandbox plus git guard. Inside the OS sandbox Codex uses `-s danger-full-access --ask-for-approval never` | `codex exec -s read-only` plus OS sandbox |
-| **agy** | Static deny list (`--settings`) + pre-execution hook with `[policy]` and the approval queue | OS sandbox plus the git guard | `agy --mode plan` plus OS sandbox |
-| **Kiro** | `preToolUse` hook: `[policy]` deny / ask / allow with the approval queue (deny exits 2) | OS sandbox plus the git guard | Dedicated read-only agent (tools `read`, `grep`, `glob`) plus OS sandbox |
-| **Cursor / generic PTY** | None (only `env_allow`) | OS sandbox plus the git guard | Not supported: set `[roles.reviewer] profile` to another harness |
+| **Claude Code** | OS sandbox (`lead_sandbox = "os"`) + static deny list (`permissions.deny`) + read guard for `~/.claude` + pre-execution hook: `[policy]` deny / ask / allow with the approval queue | OS sandbox plus the git guard | `--permission-mode plan`, tools `Read`, `Grep`, `Glob`, plus OS sandbox |
+| **Codex** | Codex `PreToolUse` hook enforces `[policy]` deny / ask / allow with the approval queue; Codex sandbox `-s workspace-write` (default, `[policy] codex_lead_sandbox`, reported as `harness`) keeps the git directory writable, or Octryx OS sandbox when `codex_lead_sandbox = "none"` / `danger-full-access` | PreToolUse hook enforces `[policy]`; OS sandbox plus git guard. Inside the OS sandbox Codex uses `-s danger-full-access --ask-for-approval never` | `codex exec -s read-only` plus OS sandbox |
+| **agy** | OS sandbox (`lead_sandbox = "os"`) + static deny list (`--settings`) + pre-execution hook with `[policy]` and the approval queue | OS sandbox plus the git guard | `agy --mode plan` plus OS sandbox |
+| **Kiro** | OS sandbox (`lead_sandbox = "os"`) + `preToolUse` hook: `[policy]` deny / ask / allow with the approval queue (deny exits 2) | OS sandbox plus the git guard | Dedicated read-only agent (tools `read`, `grep`, `glob`) plus OS sandbox |
+| **Cursor / generic PTY** | OS sandbox (`lead_sandbox = "os"`) + `env_allow` | OS sandbox plus the git guard | Not supported: set `[roles.reviewer] profile` to another harness |
 
 What each protection means:
 
@@ -374,13 +404,26 @@ What each protection means:
 - **Codex sandbox**: the operating-system sandbox of Codex. The Octryx pre-execution hook also enforces `[policy]` when no unreviewed project hooks are present.
 - **Git guard**: workers in managed worktrees can update only their own branch (`reference-transaction` hook driven by `OCTRYX_ALLOWED_REF`). It is a safety net, not a boundary: `env -u OCTRYX_ALLOWED_REF git …` bypasses it.
 
+#### OS sandbox for the lead
+
+By default, `[policy] lead_sandbox = "os"` wraps the lead with the Octryx OS sandbox (Seatbelt on macOS, Landlock on Linux). `octryx sessions`, `octryx sessions show` and the launcher overlays (`Ctrl-] l` / `Ctrl-] t`) report the active mode as `macos-seatbelt`, `linux-landlock`, `harness` or `none`.
+
+- **Allowed writes:** the repository/worktree root, the common and private Git directories (except `hooks/`, which only macOS can protect), temporary folders, the harness state directories, base and build caches (`.cache`, `Library/Caches`, `.npm`, `.cargo/registry`, `.cargo/git`, `.gradle/*`, `.m2/repository`, `go/pkg/mod`, `.bun/install/cache`, `.yarn/berry/cache`, `Library/pnpm/store`, `.local/share/pnpm/store`), `[agents.<name>] sandbox_writable`, and `[policy] lead_writable`.
+- **Denied writes:** everything outside those roots, the harness settings in your home (so changing Claude settings from inside a lead does not stick) and, on macOS, the repository's Git `hooks/` directories. Opening a lead with the workdir or Git root at `HOME`, `/` or an ancestor of `HOME` is refused.
+- **Reads and network:** general disk reads (including `~/.ssh` and other sensitive paths) and network access are allowed for the lead; `sandbox_deny_read` and `sandbox_allow_read` do not apply to the lead.
+- **`--no-sandbox`:** run `octryx <perfil> --no-sandbox`, `octryx --no-sandbox <perfil>` or `octryx spawn <perfil> --role lead --no-sandbox` to open a single lead run without the Octryx OS sandbox (prints a one-line warning to stderr). The flag is consumed by Octryx; everything after `--` is forwarded untouched to the harness. `--no-sandbox` is refused for workers. Resuming an existing run with the opposite choice fails instead of switching silently, telling you which mode the run uses and how to start a new run.
+- **`lead_writable`:** list extra paths (after expanding `~`) in `[policy] lead_writable` to grant write access to the lead inside the OS sandbox. Set `lead_sandbox = "none"` in `octryx.toml` to disable the lead OS sandbox by default.
+- **Codex lead:** when `codex_lead_sandbox` is `workspace-write` (default) or `read-only`, or when you pass an equivalent Codex flag, the lead stays on Codex's native sandbox (`harness`) because Seatbelt profiles do not nest. With `codex_lead_sandbox = "none"` or `danger-full-access`, Codex enters the Octryx OS sandbox.
+- **Unavailable sandbox:** if the OS sandbox is missing or unsupported, starting the lead is refused unless you pass `--no-sandbox` or set `lead_sandbox = "none"`.
+- **Not covered by the lead sandbox:** `.git/config` (and `.git/hooks` on Linux) stays writable; processes spawned outside the sandbox via system services (`open`, `launchctl`, Docker); and network or remote services.
+
 #### macOS Seatbelt for workers, review and checks
 
-On macOS, Octryx wraps every worker, oneshot reviewer and task check with `sandbox-exec`. Workers can write in their worktree and on their own branch; checks can write in the worktree and temporary folders; the reviewer can write in temporary folders and the configured harness state directories, but not in the worktree. Other worktrees and the Octryx data directory stay protected. The Worker profile allows only the literal `.git/packed-refs.lock` needed by Git 2.44; it does not allow `.git/packed-refs` or renaming a lock over that file. A worker could leave an orphan lock that blocks later ref operations until someone removes it, but this does not let the worker move refs. On Linux the same rules are enforced with Landlock (next section). On other operating systems, `worker_sandbox = "auto"` leaves these processes unsandboxed.
+On macOS, Octryx wraps every worker, oneshot reviewer and task check with `sandbox-exec`. Workers can write in their worktree and on their own branch; checks can write in the worktree and temporary folders; the reviewer can write in temporary folders and the configured harness state directories, but not in the worktree. Other worktrees and the Octryx data directory stay protected. The Worker profile allows only the literal `.git/packed-refs.lock` needed by Git 2.44; it does not allow `.git/packed-refs` or renaming a lock over that file. A worker could leave an orphan lock that blocks later ref operations until someone removes it, but this does not let the worker move refs. On Linux the same rules are enforced with Landlock (next section). On other operating systems, `worker_sandbox = "auto"` and `"os"` now refuse to start these processes; only `worker_sandbox = "none"` runs them unsandboxed.
 
 The git directory of the repository is closed too, even when it sits under a writable root such as `/tmp`: only the worker's own branch ref, its reflog, its worktree folder, `objects/` and the lock above are reopened.
 
-macOS does not nest Seatbelt profiles, so harnesses that sandbox their own commands are adjusted inside the Octryx profile. Codex workers start with `-s danger-full-access`. agy gets `enableTerminalSandbox: false` in `--settings`. agy 1.6.1 ignores that key: workers are told to run commands in its bypass mode, still inside the Octryx profile.
+A sandboxed agy lead starts with `--mode accept-edits` unless you pass `--mode`, because agy's Auto mode forces its own sandbox, which cannot run inside this one. agy starts with `--no-server` inside the sandbox, because its shared local server would run commands outside it. macOS does not nest Seatbelt profiles, so harnesses that sandbox their own commands are adjusted inside the Octryx profile. Codex workers start with `-s danger-full-access`. agy gets `enableTerminalSandbox: false` in `--settings`; agy 1.6.1 ignores that key: workers are told to run commands in its bypass mode, still inside the Octryx profile.
 
 Kiro uses a session agent in `.kiro/agents/octryx-<role>.json` in the worktree, in the Kiro V3 native format. Octryx removes it at session end and does not write agent or trust settings under `~/.kiro/`. On resume, Kiro reuses the agent stored in the conversation, so the file name is per role; Octryx waits for Kiro to release the previous conversation before resuming it.
 
@@ -388,7 +431,7 @@ Kiro uses a session agent in `.kiro/agents/octryx-<role>.json` in the worktree, 
 
 On Linux, Octryx starts each worker, oneshot reviewer and check through `octryx-sandbox --rules <file> -- <program>`. The launcher applies a Landlock ruleset generated from the same specification as the macOS profile, then runs the program; if the rules cannot be applied it refuses to start it (exit 70). `octryx doctor` reports whether the kernel and the launcher are ready.
 
-- **Requirements:** Landlock ABI 2 or newer (kernel 5.19+) and `octryx-sandbox` next to `octryxd`. With `worker_sandbox = "auto"`, a missing requirement means the process runs unsandboxed and the reason is recorded on the session; with `"os"` the spawn is refused.
+- **Requirements:** Landlock ABI 2 or newer (kernel 5.19+) and `octryx-sandbox` next to `octryxd`. With `lead_sandbox = "os"`, `worker_sandbox = "auto"` or `worker_sandbox = "os"`, a missing requirement refuses the spawn (use `--no-sandbox` / `lead_sandbox = "none"` for the lead, or `worker_sandbox = "none"` for workers, review and checks).
 - **How denials work:** Landlock can only allow. Each protected path is excluded by allowing its siblings instead, as they exist when the session starts. A worker cannot create new top-level entries in a folder that contains a protected path. This also applies to a `sandbox_writable` folder that contains a denied read path.
 - **Git:** the worker can write the Git objects, its worktree metadata and its own branch ref. Branches are allowed per folder, so `octryx/worker-a` also allows the other `octryx/*` branches; a branch name without `/` opens all of `refs/heads`. `.git/config`, `.git/hooks`, `refs/heads/main` and `.git/packed-refs.lock` stay protected (Git prints a warning about the lock, the commit still succeeds).
 - **Not covered:** the regex rules of the macOS profile, worker/reviewer network, UDP and Unix sockets for checks (with `checks_network = "deny"`, Landlock blocks only TCP `bind` and `connect` and requires ABI 4 / kernel 6.7+), and reads beyond the deny-read list.
@@ -408,7 +451,9 @@ To allow reading a specific path (for example, private npm or cargo registries o
 
 ```toml
 [policy]
-worker_sandbox = "auto"       # auto | os | none
+lead_sandbox = "os"           # os | none
+lead_writable = []            # extra paths writable by the lead
+worker_sandbox = "auto"       # auto | os | none (only "none" runs unsandboxed)
 sandbox_deny_read = [
   "~/.ssh",
   "~/.aws",
@@ -462,7 +507,8 @@ For Codex and Claude sessions, Octryx can deliver the pause instruction during a
 
 - Isolation from the OS user that started the daemon. A process with that uid that is *not* inside an agent session can still talk to the socket. Treat the machine as single-user.
 - Protection against a harness that the human has already granted broad permissions.
-- A sandbox of the operating system on platforms other than macOS and Linux. On macOS, Seatbelt limits writes for workers, review and checks (and all network for checks when `checks_network = "deny"`); on Linux, Landlock ABI 2+ limits writes and configured sensitive reads (and TCP `bind`/`connect` for checks on ABI 4+ / kernel 6.7+ when `checks_network = "deny"`). General disk reads and worker/reviewer network remain unrestricted by the Octryx OS sandbox.
+- A sandbox of the operating system on platforms other than macOS and Linux (where `lead_sandbox = "os"`, `worker_sandbox = "auto"` and `"os"` now refuse to start instead of running unsandboxed). On macOS, Seatbelt limits writes for the lead, workers, review and checks (and all network for checks when `checks_network = "deny"`); on Linux, Landlock ABI 2+ limits writes and configured sensitive reads (and TCP `bind`/`connect` for checks on ABI 4+ / kernel 6.7+ when `checks_network = "deny"`). General disk reads and lead/worker/reviewer network remain unrestricted by the Octryx OS sandbox.
+- For the lead sandbox specifically: `.git/config` stays writable, and the sandbox does not contain out-of-sandbox processes triggered via system services (`open`, `launchctl`, Docker), nor network or remote services.
 - Worker/reviewer network, CPU or cloud-spend caps beyond the configured time/round guardrails (and UDP/Unix-socket blocking for checks on Linux).
 - Windows / ConPTY.
 - Automatic merge of worker branches.

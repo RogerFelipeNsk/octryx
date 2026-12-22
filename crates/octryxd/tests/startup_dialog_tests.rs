@@ -234,6 +234,7 @@ async fn startup_dialogs_answered_in_managed_linked_worktree_and_ignored_after_i
                 cols: 80,
                 rows: 24,
                 managed_worktree: true,
+                no_sandbox: false,
             },
             Box::new(FakeModalDetector),
         )
@@ -342,6 +343,7 @@ for raw in sys.stdin:
                     cols: 80,
                     rows: 24,
                     managed_worktree: true,
+                    no_sandbox: false,
                 },
                 Box::new(FakeModalDetector),
             )
@@ -401,6 +403,7 @@ for raw in sys.stdin:
                     cols: 80,
                     rows: 24,
                     managed_worktree: false,
+                    no_sandbox: false,
                 },
                 Box::new(FakeModalDetector),
             )
@@ -461,6 +464,7 @@ for raw in sys.stdin:
                     cols: 80,
                     rows: 24,
                     managed_worktree: false,
+                    no_sandbox: false,
                 },
                 Box::new(FakeModalDetector),
             )
@@ -539,6 +543,7 @@ for _ in sys.stdin:
                 cols: 80,
                 rows: 24,
                 managed_worktree: false,
+                no_sandbox: false,
             },
             Box::new(FakeModalDetector),
         )

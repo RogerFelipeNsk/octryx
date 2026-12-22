@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Destructive-command guard (`[policy] destructive_guard`, on by default): command hooks read the structure of shell commands and deny, ask or allow according to what would be deleted. It complements the patterns and the OS sandbox and replaces neither.
 - Approval requests show the resolved targets (`targets`, up to 5) in `octryx approvals` and in the launcher.
+- `octryx clean` lists managed worktrees with size, repository, branch, session and the reason each one is kept. `octryx clean --apply` asks for confirmation and removes only those that are finished, merged into the main branch and free of local changes. It never uses `--force`, never deletes branches and is refused from inside an agent session.
+- `octryx doctor` now warns about a daemon older than the installed binary, high daemon CPU, worktrees over 10 GiB and runs paused for more than 7 days.
 - `/start` gives the lead a way of working: it classifies the request (feature, fix, refactor, investigation or resume) and follows the steps for that kind. Without arguments it shows what is open and asks what to do. The lead does nothing when a session opens until you ask.
 - An optional `octryx-playbook.md` next to `octryx.toml` tells the lead which profile, checks and rules your project uses. It guides the lead but grants no permission, and it is fixed when a run starts, like the policy. `octryx init` creates a commented template and never overwrites an existing one.
 - `octryx policy show` and `octryx policy apply [--run <id>] [--yes]` compare the project's `octryx.toml` with the policy a run is using and apply the difference to sessions opened from then on. `apply` is refused from inside an agent session.
@@ -26,14 +28,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The default `ask_patterns` no longer include the generic `rm -r` pattern, now covered by `destructive_guard`. Existing `octryx.toml` files are unchanged, and the `rm` deny pattern stays.
+- The lead now runs inside an OS sandbox by default. It can write in the project, its Git directory, temporary folders, build caches and the harness state, but not in the rest of your home or in other projects. Reads and network stay open. Use `--no-sandbox` for one run, `[policy] lead_writable` for extra folders or `lead_sandbox = "none"` to turn it off. Codex leads keep Codex's own sandbox.
+- `worker_sandbox = "auto"` now refuses to start workers, the reviewer and checks when the OS sandbox is unavailable, instead of continuing unsandboxed. To go back to running without the OS sandbox, set `worker_sandbox = "none"` in `octryx.toml`.
 - `[policy]`, `[notify]`, `[agents]` and `[roles]` are fixed when a run starts. If you edit them during a run, the run keeps the previous values and you and the lead are told once per change. The other sections are still read live.
 - When a worker is replaced, the new one gets the full round time (`max_minutes`). The total task time does not change.
 - Submitting a commit that is already being checked or reviewed answers "already received" instead of an error. Submitting the commit the worktree started from is refused and does not use a round.
 - When Octryx itself cannot run the checks, it tries again once and then escalates the task as `checks_unavailable`. It no longer counts as a failed check: no round is used and the worker stays open. `octryx task resume` repeats the checks if the worker is still open and the worktree has not changed.
 - `create_task` refuses a `base_ref` that does not exist in the repository, instead of failing later when the worker starts.
 
+### Fixed
+
+- Claude Code workers no longer stop at the "Trust this folder?" question of Claude 2.1.356.
+
 ### Security
 
+- agy sessions in the sandbox start with `--no-server`, so commands never run in agy's shared server, outside the sandbox.
 - The tool-use hook now denies the command when it cannot get a decision: daemon stopped or slow, invalid JSON, or missing session token. Before, the command went ahead. This applies to leads too: with the daemon stopped, tools covered by the hook are blocked in Octryx sessions.
 - The `octryx.toml` inside a worker's worktree is no longer read. A worker could use it to change its own policy and sandbox, or the commands Octryx runs.
 

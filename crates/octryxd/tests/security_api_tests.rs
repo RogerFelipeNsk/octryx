@@ -579,7 +579,10 @@ time.sleep(5)
         fs::write(
             workdir.join("octryx.toml"),
             format!(
-                r#"[notify]
+                r#"[policy]
+lead_sandbox = "none"
+
+[notify]
 command = []
 
 [pause]

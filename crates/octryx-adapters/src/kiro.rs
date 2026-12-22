@@ -280,7 +280,7 @@ fn agent_json(spec: &SessionSpec, name: &str) -> Result<String, AdapterError> {
     // + sandbox de SO, e o MCP do Octryx já restringe as tools pelo papel do token.
     let permissions = json!({"rules": [{"capability": "all", "effect": "allow"}]});
     let mut value = json!({"name":name,"description":format!("Octryx session {}", spec.session_id),"includeMcpJson":false,"tools":["*"],"permissions":permissions,"mcpServers":{"octryx":{"command":spec.octryx_bin.display().to_string(),"args":["mcp"]}},"hooks":hooks,"_octryx":spec.session_id});
-    if let Some(briefing) = crate::commands::role_briefing(spec.role) {
+    if let Some(briefing) = crate::commands::role_briefing_for_spec(spec) {
         value["prompt"] = json!(briefing);
     }
     serde_json::to_string_pretty(&value).map_err(|e| AdapterError::InvalidAdapter {

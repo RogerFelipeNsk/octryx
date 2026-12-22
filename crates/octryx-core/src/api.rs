@@ -46,6 +46,8 @@ pub enum SessionSandboxKind {
     MacosSeatbelt,
     /// Sandbox Landlock do Linux.
     LinuxLandlock,
+    /// Sandbox nativo do próprio harness (ex.: Codex com `workspace-write` ou `read-only`).
+    Harness,
     /// Nenhum sandbox de sistema aplicado.
     #[default]
     None,
@@ -93,6 +95,9 @@ pub struct SessionSpawnParams {
     /// só nesse caso o modal "confiar nesta pasta?" é aceito automaticamente.
     #[serde(default)]
     pub managed_worktree: bool,
+    /// Desliga o sandbox de SO para o lead desta run (aceito só para lead em chamada humana).
+    #[serde(default)]
+    pub no_sandbox: bool,
 }
 
 /// Resultado de `session.spawn`.
@@ -119,6 +124,31 @@ pub struct SystemPingResult {
     pub data_dir: PathBuf,
     /// PID do processo do daemon.
     pub pid: u32,
+    /// Caminho do executável na subida do daemon (ausente em daemons antigos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<PathBuf>,
+    /// Identidade do executável (`dev:ino:size:mtime.nsec`) na subida (ausente em daemons antigos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_id: Option<String>,
+    /// Tempo acumulado de CPU do processo do daemon, em microssegundos (ausente em daemons antigos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time_us: Option<u64>,
+}
+
+/// Identidade estável do arquivo executável em sistemas Unix (`dev:ino:size:mtime.nsec`).
+#[cfg(unix)]
+#[must_use]
+pub fn executable_identity(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(format!(
+        "{}:{}:{}:{}.{:09}",
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
 }
 
 /// Visão de uma sessão (`session.get`, itens de `session.list` e projeção `sessions`, D25).
@@ -956,6 +986,9 @@ pub struct RunInfo {
     pub sessions: Vec<SessionId>,
     /// Manifesto, quando pausada.
     pub manifest: Option<CheckpointManifest>,
+    /// `true` quando a run foi aberta com `--no-sandbox`.
+    #[serde(default)]
+    pub lead_no_sandbox: bool,
 }
 
 /// Parâmetros de `run.get`, `run.end` e afins.
@@ -1010,6 +1043,9 @@ pub struct RunResumeParams {
     pub cols: u16,
     /// Tamanho do terminal do lead.
     pub rows: u16,
+    /// Escolha de `--no-sandbox` na retomada (`None` mantém a escolha da run).
+    #[serde(default)]
+    pub no_sandbox: Option<bool>,
 }
 
 /// Resultado de `run.resume`.
@@ -1264,6 +1300,17 @@ mod tests {
         }))
         .unwrap();
         assert!(ok.env.is_empty() && ok.session_id.is_none() && ok.extra_args.is_empty());
+        assert!(!ok.no_sandbox);
+        let with_no_sb: SessionSpawnParams = serde_json::from_value(serde_json::json!({
+            "profile": "claude", "role": "lead", "workdir": "/w", "cols": 120, "rows": 40,
+            "no_sandbox": true
+        }))
+        .unwrap();
+        assert!(with_no_sb.no_sandbox);
+        assert_eq!(
+            serde_json::to_value(SessionSandboxKind::Harness).unwrap(),
+            serde_json::json!("harness")
+        );
         let bad = serde_json::from_value::<SessionSpawnParams>(serde_json::json!({
             "profile": "claude", "role": "lead", "workdir": "/w", "cols": 1, "rows": 1, "x": 1
         }));
@@ -1277,6 +1324,116 @@ mod tests {
 pub const METHOD_APPROVAL_LIST: &str = "approval.list";
 /// Decide um pedido de aprovação (humano).
 pub const METHOD_APPROVAL_DECIDE: &str = "approval.decide";
+/// Lista worktrees gerenciados e informa quais podem ser removidos com segurança (leitura).
+pub const METHOD_CLEAN_LIST: &str = "clean.list";
+/// Remove apenas os worktrees gerenciados liberados, com revalidação imediata (humano).
+pub const METHOD_CLEAN_APPLY: &str = "clean.apply";
+
+/// Parâmetros de `clean.apply`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanApplyParams {
+    /// Lista opcional dos nomes liberados exibidos antes da confirmação.
+    /// Quando informada, só esses nomes são considerados (e ainda revalidados).
+    #[serde(default)]
+    pub candidates: Option<Vec<String>>,
+}
+
+/// Diagnóstico de uma entrada em `<data_dir>/worktrees`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanWorktreeEntry {
+    /// Nome da entrada dentro de `<data_dir>/worktrees`.
+    pub name: String,
+    /// Caminho completo da entrada.
+    pub path: PathBuf,
+    /// Tamanho alocado em disco (bytes), sem seguir links simbólicos.
+    pub size_bytes: u64,
+    /// Raiz do repositório git associado, quando identificada.
+    pub repo: Option<PathBuf>,
+    /// Branch atual do worktree, quando identificada.
+    pub branch: Option<String>,
+    /// Sessão mais recente associada ao worktree, quando houver.
+    pub session_id: Option<SessionId>,
+    /// Se alguma sessão associada ainda está ativa.
+    pub session_active: bool,
+    /// Run mais recente associada ao worktree, quando houver.
+    pub run_id: Option<RunId>,
+    /// Estado da run associada, quando houver.
+    pub run_status: Option<RunStatus>,
+    /// Task mais recente associada ao worktree, quando houver.
+    pub task_id: Option<TaskId>,
+    /// Estado da task associada (ex.: `APPROVED`, `IN_PROGRESS`), quando existir.
+    pub task_status: Option<String>,
+    /// Se a pasta é um worktree registrado do git.
+    pub git_registered: bool,
+    /// Se o worktree cumpre todos os critérios para remoção segura.
+    pub removable: bool,
+    /// Motivos que impedem a remoção (vazio quando `removable == true`).
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// Resultado de `clean.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanListResult {
+    /// Diretório inspecionado (`<data_dir>/worktrees`).
+    pub worktrees_dir: PathBuf,
+    /// Soma do tamanho de todas as entradas listadas.
+    pub total_bytes: u64,
+    /// Soma do tamanho das entradas liberadas para remoção.
+    pub removable_bytes: u64,
+    /// Entradas encontradas, em ordem alfabética por `name`.
+    pub entries: Vec<CleanWorktreeEntry>,
+    /// Avisos gerais da varredura (ex.: raiz de worktrees é symlink).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Registro de um worktree removido por `clean.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanRemovedEntry {
+    /// Nome da pasta removida.
+    pub name: String,
+    /// Caminho removido.
+    pub path: PathBuf,
+    /// Repositório git do qual o worktree foi desregistrado.
+    pub repo: PathBuf,
+    /// Branch mantida intacta.
+    pub branch: Option<String>,
+    /// Sessão associada, quando houver.
+    pub session_id: Option<SessionId>,
+    /// Run associada, quando houver.
+    pub run_id: Option<RunId>,
+    /// Tamanho estimado liberado (bytes).
+    pub size_bytes: u64,
+}
+
+/// Resultado de `clean.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanApplyResult {
+    /// Worktrees efetivamente removidos.
+    pub removed: Vec<CleanRemovedEntry>,
+    /// Worktrees mantidos (incluindo os que mudaram entre a lista e a remoção).
+    pub kept: Vec<CleanWorktreeEntry>,
+    /// Total estimado liberado (bytes).
+    pub freed_bytes: u64,
+    /// Avisos gerais da execução.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Payload do evento `runs.<run>.worktree_removed` (ou `worktrees.<nome>.worktree_removed` sem run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRemovedPayload {
+    pub name: String,
+    pub path: PathBuf,
+    pub repo: PathBuf,
+    pub branch: Option<String>,
+    pub session_id: Option<SessionId>,
+    pub run_id: Option<RunId>,
+    pub task_id: Option<TaskId>,
+    pub size_bytes: u64,
+}
 
 /// Variável de ambiente dos workers em worktree gerenciado: a única ref de branch que o
 /// hook `reference-transaction` deixa o worker atualizar (ex.: `refs/heads/octryx/<sessão>`).

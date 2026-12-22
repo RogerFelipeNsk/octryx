@@ -12,7 +12,7 @@ use octryx_core::api::{
     METHOD_APPROVAL_LIST, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME,
     METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, PauseReason, RunInfo, RunPauseParams,
     RunResumeParams, RunResumeResult, RunStatus, SessionAttachParams, SessionInfo,
-    SessionListParams, SessionSpawnParams, SessionSpawnResult,
+    SessionListParams, SessionSandboxKind, SessionSpawnParams, SessionSpawnResult,
 };
 use octryx_core::{Event, OctryxConfig, RunId, SessionId, SessionRole};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -149,6 +149,17 @@ pub fn render_session_overlay(
     )
 }
 
+/// Rótulo curto do tipo de sandbox de sistema exibido na CLI e nos overlays.
+#[must_use]
+pub(crate) fn sandbox_kind_label(kind: SessionSandboxKind) -> &'static str {
+    match kind {
+        SessionSandboxKind::MacosSeatbelt => "macos-seatbelt",
+        SessionSandboxKind::LinuxLandlock => "linux-landlock",
+        SessionSandboxKind::Harness => "harness",
+        SessionSandboxKind::None => "none",
+    }
+}
+
 fn session_overlay_with(
     title: &str,
     lead_id: &SessionId,
@@ -156,13 +167,17 @@ fn session_overlay_with(
     current: &SessionId,
 ) -> String {
     let mut lines = vec![title.to_string()];
-    let lead_state = sessions
-        .iter()
-        .find(|s| &s.session_id == lead_id)
+    let lead_info = sessions.iter().find(|s| &s.session_id == lead_id);
+    let lead_state = lead_info
         .map(|s| s.state.to_string())
         .unwrap_or_else(|| "—".to_string());
+    let lead_sandbox = lead_info
+        .map(|s| sandbox_kind_label(s.sandbox.kind))
+        .unwrap_or("—");
     let mark = if current == lead_id { '*' } else { ' ' };
-    lines.push(format!(" {mark}0  {lead_id}  lead  {lead_state}"));
+    lines.push(format!(
+        " {mark}0  {lead_id}  lead  {lead_state}  sandbox={lead_sandbox}"
+    ));
     for (idx, info) in live_workers(lead_id, sessions).iter().take(9).enumerate() {
         let n = idx + 1;
         let mark = if current == &info.session_id {
@@ -171,8 +186,11 @@ fn session_overlay_with(
             ' '
         };
         lines.push(format!(
-            " {mark}{n}  {}  {}  {}",
-            info.session_id, info.profile, info.state
+            " {mark}{n}  {}  {}  {}  sandbox={}",
+            info.session_id,
+            info.profile,
+            info.state,
+            sandbox_kind_label(info.sandbox.kind)
         ));
     }
     paint_overlay(&lines)
@@ -306,15 +324,24 @@ pub(crate) fn same_workdir(a: &Path, b: &Path) -> bool {
     canon(a) == canon(b)
 }
 
-/// Extrai `--resume` / `--resume=<id>` dos args extras do launcher.
+/// Extrai `--resume` / `--resume=<id>` e `--no-sandbox` dos args extras do launcher.
+/// Após `--`, tudo é repassado sem interpretar.
 #[must_use]
-pub(crate) fn take_resume_flag(args: Vec<String>) -> (bool, Option<String>, Vec<String>) {
+pub(crate) fn take_launcher_flags(args: Vec<String>) -> (bool, Option<String>, bool, Vec<String>) {
     let mut resume = false;
     let mut run_id = None;
+    let mut no_sandbox = false;
     let mut rest = Vec::new();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        if let Some(id) = arg.strip_prefix("--resume=") {
+        if arg == "--" {
+            rest.push(arg);
+            rest.extend(iter);
+            break;
+        }
+        if arg == "--no-sandbox" {
+            no_sandbox = true;
+        } else if let Some(id) = arg.strip_prefix("--resume=") {
             resume = true;
             if !id.is_empty() {
                 run_id = Some(id.to_string());
@@ -322,8 +349,16 @@ pub(crate) fn take_resume_flag(args: Vec<String>) -> (bool, Option<String>, Vec<
         } else if arg == "--resume" {
             resume = true;
             if let Some(next) = iter.next() {
-                if next.starts_with('-') {
+                if next == "--" {
                     rest.push(next);
+                    rest.extend(iter);
+                    break;
+                } else if next.starts_with('-') {
+                    if next == "--no-sandbox" {
+                        no_sandbox = true;
+                    } else {
+                        rest.push(next);
+                    }
                 } else {
                     run_id = Some(next);
                 }
@@ -332,6 +367,14 @@ pub(crate) fn take_resume_flag(args: Vec<String>) -> (bool, Option<String>, Vec<
             rest.push(arg);
         }
     }
+    (resume, run_id, no_sandbox, rest)
+}
+
+/// Extrai `--resume` / `--resume=<id>` dos args extras do launcher.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn take_resume_flag(args: Vec<String>) -> (bool, Option<String>, Vec<String>) {
+    let (resume, run_id, _, rest) = take_launcher_flags(args);
     (resume, run_id, rest)
 }
 
@@ -417,12 +460,17 @@ async fn list_runs(control: &mut ControlClient) -> Result<Vec<RunInfo>> {
 }
 
 /// `octryx <perfil> [args…]`: spawn lead + attach multiplexado.
-pub async fn run(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
+pub async fn run(
+    data_dir: Option<PathBuf>,
+    args: Vec<String>,
+    no_sandbox_flag: bool,
+) -> Result<()> {
     let Some((profile, extra_args)) = args.split_first() else {
         bail!("informe um perfil (ex.: octryx claude)");
     };
     let extra_args = extra_args.to_vec();
-    let (resume, resume_run, extra_args) = take_resume_flag(extra_args);
+    let (resume, resume_run, no_sandbox_arg, extra_args) = take_launcher_flags(extra_args);
+    let no_sandbox = no_sandbox_flag || no_sandbox_arg;
     let resume_run = resume_run
         .map(|id| validate_resume_id(profile, &id))
         .transpose()?;
@@ -447,6 +495,7 @@ pub async fn run(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
             env: std::env::vars().collect(),
             cols,
             rows,
+            no_sandbox: Some(no_sandbox),
         };
         let resumed: RunResumeResult = serde_json::from_value(
             control
@@ -454,6 +503,9 @@ pub async fn run(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
                 .await?,
         )
         .context("resposta de run.resume inválida")?;
+        if no_sandbox {
+            eprintln!("aviso: retomando o lead sem o sandbox do Octryx (--no-sandbox)");
+        }
         for note in &resumed.divergences {
             eprintln!("divergência: {note}");
         }
@@ -465,6 +517,9 @@ pub async fn run(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
         )
         .await
     } else {
+        if no_sandbox {
+            eprintln!("aviso: abrindo o lead sem o sandbox do Octryx (--no-sandbox)");
+        }
         let params = SessionSpawnParams {
             profile: profile.to_string(),
             role: SessionRole::Lead,
@@ -476,6 +531,7 @@ pub async fn run(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
             cols,
             rows,
             managed_worktree: false,
+            no_sandbox,
         };
         let spawned: SessionSpawnResult = serde_json::from_value(
             control
@@ -973,11 +1029,87 @@ mod tests {
         assert_eq!(rest, vec!["--model", "opus"]);
     }
 
+    #[test]
+    fn take_launcher_flags_handles_no_sandbox_and_double_dash() {
+        let (resume, id, no_sb, rest) =
+            take_launcher_flags(vec!["--no-sandbox".into(), "--model".into(), "opus".into()]);
+        assert!(!resume && id.is_none() && no_sb);
+        assert_eq!(rest, vec!["--model", "opus"]);
+
+        let (resume, id, no_sb, rest) =
+            take_launcher_flags(vec!["--".into(), "--no-sandbox".into()]);
+        assert!(!resume && id.is_none() && !no_sb);
+        assert_eq!(rest, vec!["--", "--no-sandbox"]);
+
+        let (resume, id, no_sb, rest) = take_launcher_flags(vec![
+            "--no-sandbox".into(),
+            "--".into(),
+            "--no-sandbox".into(),
+            "--resume".into(),
+        ]);
+        assert!(!resume && id.is_none() && no_sb);
+        assert_eq!(rest, vec!["--", "--no-sandbox", "--resume"]);
+
+        let (resume, id, no_sb, rest) = take_launcher_flags(vec![
+            "--resume".into(),
+            "--no-sandbox".into(),
+            "--".into(),
+            "--resume".into(),
+        ]);
+        assert!(resume && id.is_none() && no_sb);
+        assert_eq!(rest, vec!["--", "--resume"]);
+
+        let (resume, id, no_sb, rest) =
+            take_launcher_flags(vec!["--resume".into(), "--".into(), "--no-sandbox".into()]);
+        assert!(resume && id.is_none() && !no_sb);
+        assert_eq!(rest, vec!["--", "--no-sandbox"]);
+    }
+
+    #[test]
+    fn overlays_show_lead_and_worker_sandbox_kinds() {
+        let lead = sid("sess-lead");
+        for (kind, expected) in [
+            (SessionSandboxKind::MacosSeatbelt, "sandbox=macos-seatbelt"),
+            (SessionSandboxKind::LinuxLandlock, "sandbox=linux-landlock"),
+            (SessionSandboxKind::Harness, "sandbox=harness"),
+            (SessionSandboxKind::None, "sandbox=none"),
+        ] {
+            let mut l = sess(
+                "sess-lead",
+                "claude",
+                0,
+                SessionState::Idle,
+                SessionRole::Lead,
+            );
+            l.sandbox.kind = kind;
+            let mut w = sess(
+                "sess-w1",
+                "codex",
+                5,
+                SessionState::Busy,
+                SessionRole::Worker,
+            );
+            w.sandbox.kind = SessionSandboxKind::MacosSeatbelt;
+            let sessions = vec![l, w];
+
+            let list_overlay = render_session_overlay(&lead, &sessions, &lead);
+            assert!(list_overlay.contains(expected), "{list_overlay}");
+            assert!(
+                list_overlay.contains("sess-w1  codex  busy  sandbox=macos-seatbelt"),
+                "{list_overlay}"
+            );
+
+            let takeover = render_takeover_overlay(&lead, &sessions, &lead);
+            assert!(takeover.contains(expected), "{takeover}");
+        }
+    }
+
     #[tokio::test]
     async fn resume_harness_id_is_rejected_before_daemon_connection() {
         let err = run(
             Some(PathBuf::from("/tmp/octryx-resume-test")),
             vec!["claude".into(), "--resume".into(), "session-abc".into()],
+            false,
         )
         .await
         .unwrap_err();
