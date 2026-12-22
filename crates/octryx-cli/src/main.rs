@@ -11,6 +11,7 @@ mod raw;
 mod shell_init;
 mod stop;
 mod term;
+mod undo;
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -91,6 +92,20 @@ enum Commands {
         /// Dispensa a confirmação no terminal ao usar `--apply`.
         #[arg(long)]
         yes: bool,
+    },
+    /// Lista ou restaura os pontos de retorno (`refs/octryx/undo/`), só com git.
+    Undo {
+        /// Ponto `<sessão>/<n>`. Sem ele, lista os pontos do repositório.
+        target: Option<String>,
+        /// Caminhos a restaurar (padrão: tudo o que mudou).
+        #[arg(requires = "target")]
+        paths: Vec<String>,
+        /// Restaura de fato; sem isso só mostra o que mudaria.
+        #[arg(long, requires = "target")]
+        apply: bool,
+        /// Aplica no worktree atual, não no de origem do ponto (obrigatório em ponto sem origem).
+        #[arg(long, requires = "target")]
+        here: bool,
     },
     /// Consulta ou aplica a política da run.
     Policy {
@@ -357,6 +372,12 @@ async fn main() -> Result<()> {
             return run_signal(cli.data_dir, cli.json, kind, commit, note).await;
         }
         Commands::ShellInit { shell } => return crate::shell_init::run(shell),
+        Commands::Undo {
+            target,
+            paths,
+            apply,
+            here,
+        } => return crate::undo::run(target, paths, apply, here, cli.json),
         Commands::Mcp { .. } => return run_mcp(cli.data_dir).await,
         Commands::Doctor { verbose } => {
             let exit_code = doctor::run(cli.data_dir, cli.json, verbose).await?;
@@ -386,6 +407,7 @@ async fn main() -> Result<()> {
         | Commands::ShellInit { .. }
         | Commands::Mcp { .. }
         | Commands::Doctor { .. }
+        | Commands::Undo { .. }
         | Commands::Launch(_) => {
             unreachable!("tratado antes da conexão com o daemon")
         }

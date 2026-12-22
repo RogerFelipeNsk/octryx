@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Destructive-command guard (`[policy] destructive_guard`, on by default): command hooks read the structure of shell commands and deny, ask or allow according to what would be deleted. It complements the patterns and the OS sandbox and replaces neither.
+- Undo checkpoints (`[policy] undo_checkpoints`, on by default, frozen per run): before an allowed command that deletes or discards something inside the project (`rm -r`, `find -delete`, overwriting `mv`, `rsync --delete`, `git reset --hard`, `restore`, `clean -f`…), the daemon saves a snapshot of the worktree, untracked files included, in `refs/octryx/undo/<session>/<n>` and publishes `agents.<id>.undo_checkpoint`. It keeps 20 per session, skips a snapshot identical to the last one, never touches the index or the branch, and gives up after 5 s without blocking the command. It needs `destructive_guard`.
+- `octryx undo` lists the undo checkpoints (git only, daemon not needed) and, with `<session>/<n> --apply [paths]`, restores vanished or changed files after saving the current state; it never deletes files, and refuses unsafe paths and calls from inside a session.
 - Approval requests show the resolved targets (`targets`, up to 5) in `octryx approvals` and in the launcher.
 - `octryx clean` lists managed worktrees with size, repository, branch, session and the reason each one is kept. `octryx clean --apply` asks for confirmation and removes only those that are finished, merged into the main branch and free of local changes. It never uses `--force`, never deletes branches and is refused from inside an agent session.
 - `octryx doctor` now warns about a daemon older than the installed binary, high daemon CPU, worktrees over 10 GiB and runs paused for more than 7 days.
@@ -26,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The round and task clocks stop while a worker waits for your approval, for up to 24 hours. Repeating the same command does not open another request. Open requests are cancelled when the session or run ends or the daemon restarts.
 
 ### Changed
+
+- Projects that use Git filters such as Git LFS now get a worker worktree with the real file contents: the initial checkout runs with the filters inside the worker's OS sandbox (120 s limit, worktree removed and error returned on failure), `octryx clean` and resume compare filtered files with the index instead of always calling them changed, and the user's `post-checkout` hook stays disabled on `worktree add`.
+- Git commands run by the daemon no longer execute filters, hooks or an fsmonitor configured in the repository.
 
 - The default `ask_patterns` no longer include the generic `rm -r` pattern, now covered by `destructive_guard`. Existing `octryx.toml` files are unchanged, and the `rm` deny pattern stays.
 - The lead now runs inside an OS sandbox by default. It can write in the project, its Git directory, temporary folders, build caches and the harness state, but not in the rest of your home or in other projects. Reads and network stay open. Use `--no-sandbox` for one run, `[policy] lead_writable` for extra folders or `lead_sandbox = "none"` to turn it off. Codex leads keep Codex's own sandbox.

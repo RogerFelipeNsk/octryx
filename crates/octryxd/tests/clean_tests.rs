@@ -838,6 +838,112 @@ async fn clean_nao_executa_git_de_repositorio_forjado_pelo_worker() {
     handle.shutdown().await.unwrap();
 }
 
+/// Filtro e fsmonitor do repositório gravam `prova` se o git do daemon os executar.
+fn armar_programas_do_repo(repo: &Path, prova: &Path) {
+    let p = prova.display();
+    git(
+        repo,
+        &["config", "filter.x.clean", &format!("touch '{p}'; cat")],
+    );
+    git(
+        repo,
+        &["config", "filter.x.smudge", &format!("touch '{p}'; cat")],
+    );
+    git(
+        repo,
+        &["config", "core.fsmonitor", &format!("touch '{p}'; echo")],
+    );
+}
+
+#[tokio::test]
+async fn clean_nao_executa_filtro_nem_fsmonitor_ao_listar_e_remover() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(data_dir.join("worktrees")).unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    fs::write(repo.join(".gitattributes"), "*.dat filter=x\n").unwrap();
+    fs::write(repo.join("dado.dat"), "conteudo\n").unwrap();
+    git(&repo, &["add", ".gitattributes", "dado.dat"]);
+    git(&repo, &["commit", "--quiet", "-m", "dat"]);
+    // Um worktree com arquivo que usa filtro e outro sem (o `.dat` é apagado e commitado).
+    let wt_dat = data_dir.join("worktrees/wt-dat");
+    add_worktree(&repo, &wt_dat, "octryx/wt-dat");
+    git(&repo, &["rm", "--quiet", "dado.dat"]);
+    git(&repo, &["commit", "--quiet", "-m", "sem dat"]);
+    let wt_limpo = data_dir.join("worktrees/wt-limpo");
+    add_worktree(&repo, &wt_limpo, "octryx/wt-limpo");
+    // Arquivo com filtro: só a estatística do índice decide (igual é limpo, diferente é alterado).
+    let wt_dat_limpo = data_dir.join("worktrees/wt-dat-limpo");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "octryx/wt-dat-limpo",
+            wt_dat_limpo.to_str().unwrap(),
+            "HEAD~1",
+        ],
+    );
+    // Índice mais novo que os arquivos, sem filtro armado: nada de entrada "racy".
+    std::thread::sleep(Duration::from_millis(1200));
+    git(&wt_dat_limpo, &["update-index", "--refresh"]);
+    git(&wt_dat, &["update-index", "--refresh"]);
+    fs::write(wt_dat.join("dado.dat"), "alterado\n").unwrap();
+
+    let prova = tmp.path().join("executou");
+    armar_programas_do_repo(&repo, &prova);
+
+    let (handle, bus) = start_test_daemon(&data_dir).await;
+    publish_session(
+        &bus,
+        "lead-f",
+        SessionRole::Lead,
+        "run-f",
+        &repo,
+        None,
+        true,
+    )
+    .await;
+    publish_session_spawned(&bus, "wt-dat", "run-f", &wt_dat, None, true).await;
+    publish_session_spawned(&bus, "wt-limpo", "run-f", &wt_limpo, None, true).await;
+    publish_session_spawned(&bus, "wt-dat-limpo", "run-f", &wt_dat_limpo, None, true).await;
+    let mut rpc = RpcClient::connect(handle.socket_path()).await;
+    let raw = rpc.call(METHOD_CLEAN_LIST, json!({})).await;
+    let list: CleanListResult = serde_json::from_value(raw["result"].clone()).unwrap();
+
+    // Arquivo com filtro alterado não pode ser tido como limpo; o igual ao índice pode.
+    assert!(find_entry(&list, "wt-dat-limpo").removable);
+    let dat = find_entry(&list, "wt-dat");
+    assert!(!dat.removable, "{dat:?}");
+    assert!(
+        entry_reasons(dat).contains("alteração local não commitada"),
+        "{dat:?}"
+    );
+    let limpo = find_entry(&list, "wt-limpo");
+    assert!(limpo.removable, "{limpo:?}");
+    assert!(!prova.exists(), "o clean executou programa do repositório");
+
+    let raw = rpc
+        .call(
+            METHOD_CLEAN_APPLY,
+            serde_json::to_value(CleanApplyParams {
+                candidates: Some(vec!["wt-limpo".to_string(), "wt-dat-limpo".to_string()]),
+            })
+            .unwrap(),
+        )
+        .await;
+    let applied: CleanApplyResult = serde_json::from_value(raw["result"].clone()).unwrap();
+    assert_eq!(applied.removed.len(), 2, "{applied:?}");
+    assert!(!wt_limpo.exists());
+    assert!(!wt_dat_limpo.exists());
+    assert!(wt_dat.exists());
+    assert!(!prova.exists(), "o clean executou programa do repositório");
+    handle.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn clean_apply_is_refused_from_inside_agent_session() {
     tokio::time::timeout(Duration::from_secs(20), async {

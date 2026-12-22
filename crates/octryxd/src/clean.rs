@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use octryx_core::api::{
     CleanApplyParams, CleanApplyResult, CleanListResult, CleanRemovedEntry, CleanWorktreeEntry,
-    ENV_ALLOWED_REF, RunStatus, SessionInfo, WorktreeRemovedPayload,
+    RunStatus, SessionInfo, WorktreeRemovedPayload,
 };
 use octryx_core::{
     EventBuilder, EventId, Participant, RunId, SessionId, SessionRole, Subject, TaskId,
@@ -72,16 +72,9 @@ struct InspectedWorktree {
 }
 
 fn git_cmd(cwd: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    // O worker controla o worktree: o Git do daemon não executa o fsmonitor dele.
-    cmd.current_dir(cwd)
-        .args(["-c", "core.fsmonitor=false"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove(ENV_ALLOWED_REF);
+    // O worker controla o worktree: o Git do daemon não executa fsmonitor, hook nem filtro dele.
+    let mut cmd = crate::git_safe::cmd(cwd);
+    cmd.env("LC_ALL", "C");
     cmd
 }
 
@@ -402,7 +395,10 @@ fn inspect_git(path: &Path, canon: &Path, trusted: &BTreeSet<PathBuf>) -> GitIns
 }
 
 fn git_worktree_remove(repo_root: &Path, path: &Path) -> Result<(), String> {
-    let out = git_cmd(repo_root)
+    // `worktree remove` roda `git status` por dentro: os filtros do repositório ficam anulados.
+    let out = crate::git_safe::worktree_cmd(repo_root)
+        .map_err(|err| format!("git worktree remove não executado: {err}"))?
+        .env("LC_ALL", "C")
         .args(["worktree", "remove"])
         .arg(path)
         .output()
@@ -634,44 +630,18 @@ fn resolve_registered_worktree(
 }
 
 fn check_git_status(wt_path: &Path, reasons: &mut Vec<String>) {
-    let out = match git_cmd(wt_path)
-        .args(["status", "--porcelain=v1", "-uall", "-z"])
-        .output()
-    {
-        Ok(o) => o,
+    // Sem executar filtros: arquivo com filtro conta como alterado.
+    let changes = match crate::git_safe::changes_vs_head(wt_path, None, true, None) {
+        Ok(c) => c,
         Err(err) => {
             reasons.push(format!("erro ao verificar git status: {err}"));
             return;
         }
     };
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        reasons.push(format!("erro ao verificar git status: {stderr}"));
-        return;
-    }
-
-    let mut has_modified = false;
-    let mut has_untracked = false;
-    let mut fields = out.stdout.split(|b| *b == 0);
-    while let Some(field) = fields.next() {
-        if field.is_empty() {
-            continue;
-        }
-        if field.len() >= 2 && field[0] == b'?' && field[1] == b'?' {
-            has_untracked = true;
-        } else {
-            has_modified = true;
-            // Em `--porcelain=v1 -z`, renames/copies têm um segundo campo com o caminho de origem.
-            if field.len() >= 2 && matches!(field[0], b'R' | b'C') {
-                let _ = fields.next();
-            }
-        }
-    }
-
-    if has_modified {
+    if !changes.tracked.is_empty() {
         reasons.push("alteração local não commitada".to_string());
     }
-    if has_untracked {
+    if !changes.untracked.is_empty() {
         reasons.push("arquivo não versionado".to_string());
     }
 }
@@ -1650,5 +1620,40 @@ mod tests {
         assert!(!is_known_ignored_rel_path("../target/"));
         assert!(!is_known_ignored_rel_path("/target/"));
         assert!(!is_known_ignored_rel_path("logs/debug.log"));
+    }
+
+    #[test]
+    fn check_git_status_aceita_conversao_de_fim_de_linha_sem_alteracao() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("x.bat"), "linha\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "i"]);
+        fs::write(repo.join(".gitattributes"), "*.bat text eol=crlf\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "eol"]);
+        fs::remove_file(repo.join("x.bat")).unwrap();
+        git(&["checkout", "-q", "--", "x.bat"]);
+        assert_eq!(fs::read(repo.join("x.bat")).unwrap(), b"linha\r\n");
+
+        let mut reasons = Vec::new();
+        check_git_status(repo, &mut reasons);
+        assert!(reasons.is_empty(), "{reasons:?}");
+        fs::write(repo.join("x.bat"), "outra\r\n").unwrap();
+        check_git_status(repo, &mut reasons);
+        assert_eq!(reasons, ["alteração local não commitada"]);
     }
 }

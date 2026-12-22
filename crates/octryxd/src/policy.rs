@@ -20,6 +20,7 @@ pub struct CommandPolicy {
     deny: Vec<(String, Regex)>,
     ask: Vec<(String, Regex)>,
     destructive_guard: bool,
+    undo_checkpoints: bool,
 }
 
 impl CommandPolicy {
@@ -39,7 +40,14 @@ impl CommandPolicy {
             deny: compile_list(&cfg.deny_patterns)?,
             ask: compile_list(&cfg.ask_patterns)?,
             destructive_guard: cfg.destructive_guard,
+            undo_checkpoints: cfg.undo_checkpoints,
         })
+    }
+
+    /// `[policy] undo_checkpoints`: se há checkpoint antes de comando que apaga.
+    #[must_use]
+    pub fn undo_checkpoints(&self) -> bool {
+        self.undo_checkpoints
     }
 
     /// Avalia um texto (comando de shell ou caminho alvo de escrita/edição) segundo H3.
@@ -79,12 +87,14 @@ impl CommandPolicy {
         payload: &Value,
         session_token: Option<&str>,
     ) -> AgentCommandDecisionPayload {
-        let (event, _targets) = self.evaluate_pre_tool_use_internal(payload, session_token, None);
+        let (event, _targets, _discards) =
+            self.evaluate_pre_tool_use_internal(payload, session_token, None);
         event
     }
 
     /// Avalia um payload `PreToolUse` combinando regex da política com a análise estrutural
     /// de comandos destrutivos (quando `[policy] destructive_guard = true`). Vence o mais restritivo.
+    /// O terceiro item diz se o comando apaga ou descarta algo dentro do projeto.
     #[must_use]
     pub fn evaluate_pre_tool_use_with_destructive(
         &self,
@@ -92,7 +102,7 @@ impl CommandPolicy {
         session_token: Option<&str>,
         ctx: &DestructiveContext<'_>,
         git: &dyn GitProbe,
-    ) -> (AgentCommandDecisionPayload, Vec<String>) {
+    ) -> (AgentCommandDecisionPayload, Vec<String>, bool) {
         self.evaluate_pre_tool_use_internal(payload, session_token, Some((ctx, git)))
     }
 
@@ -101,10 +111,11 @@ impl CommandPolicy {
         payload: &Value,
         session_token: Option<&str>,
         destructive_env: Option<(&DestructiveContext<'_>, &dyn GitProbe)>,
-    ) -> (AgentCommandDecisionPayload, Vec<String>) {
+    ) -> (AgentCommandDecisionPayload, Vec<String>, bool) {
         let (tool, input) = extract_tool_and_input(payload);
         let (evaluable, raw_summary) = extract_evaluable_and_summary(&tool, input);
         let mut targets = Vec::new();
+        let mut discards = false;
         let regex_decision = match &evaluable {
             Some(text) => self.evaluate_text(text),
             None => HookDecision {
@@ -120,6 +131,7 @@ impl CommandPolicy {
         {
             let d = destructive::evaluate_command(cmd, ctx, git);
             let d_hook = d.to_hook_decision();
+            discards = d.discards_in_project;
             let chosen = most_restrictive(regex_decision, d_hook);
             if chosen
                 .rule
@@ -161,6 +173,7 @@ impl CommandPolicy {
                 decision,
             },
             targets,
+            discards,
         )
     }
 }
@@ -837,7 +850,7 @@ mod tests {
             "tool_name": "Bash",
             "tool_input": { "command": "rm -rf ../other" }
         });
-        let (ev, targets) =
+        let (ev, targets, _) =
             policy_on.evaluate_pre_tool_use_with_destructive(&payload, None, &ctx, &CleanGit);
         assert_eq!(ev.decision.action, HookAction::Ask);
         assert!(!targets.is_empty());
@@ -847,7 +860,7 @@ mod tests {
             "tool_name": "Bash",
             "tool_input": { "command": "git reset --hard" }
         });
-        let (ev_git, _) =
+        let (ev_git, _, _) =
             policy_on.evaluate_pre_tool_use_with_destructive(&payload_git, None, &ctx, &CleanGit);
         assert_eq!(ev_git.decision.action, HookAction::Deny);
 
@@ -857,7 +870,7 @@ mod tests {
             ..PolicyConfig::default()
         };
         let policy_off = CommandPolicy::compile(&cfg_off).unwrap();
-        let (ev_off, targets_off) =
+        let (ev_off, targets_off, _) =
             policy_off.evaluate_pre_tool_use_with_destructive(&payload, None, &ctx, &CleanGit);
         assert_eq!(ev_off.decision.action, HookAction::Allow);
         assert!(targets_off.is_empty());
