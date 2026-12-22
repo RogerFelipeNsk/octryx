@@ -167,7 +167,9 @@ async fn scenario(case: u8) {
     let stream = UnixStream::connect(daemon.socket_path()).await.unwrap();
     let (r, w) = stream.into_split();
     let mut rpc = Rpc(BufReader::new(r), w);
-    let token_path = tmp.path().join("token");
+    // Pasta própria: no Linux, ao lado da pasta de dados o sandbox só libera o que já existe.
+    fs::create_dir(tmp.path().join("out")).unwrap();
+    let token_path = tmp.path().join("out/token");
     rpc.call("session.spawn", json!({"profile":"claude","role":"lead","workdir":repo,"session_id":"lead-test","env":{"PATH":std::env::var("PATH").unwrap_or_default(),"HOME":tmp.path(),"TOKEN_PATH":token_path},"cols":80,"rows":24})).await;
     let lead = token(&token_path).await;
     rpc.call("agent.task_create", json!({"token":lead,"task":{"id":"TASK-A","goal":"teste","acceptance":["ok"],"allowed_paths":["*"],"checks": if case == 10 { vec!["sleep 20"] } else { vec![] }}})).await;

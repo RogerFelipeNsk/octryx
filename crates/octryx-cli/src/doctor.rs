@@ -1109,7 +1109,7 @@ async fn read_process_cpu_time_us(pid: u32) -> Option<u64> {
             .and_then(|v| u64::try_from(v).ok())
             .filter(|v| *v > 0)
             .unwrap_or(100);
-        return parse_proc_stat_cpu_us(&stat, ticks);
+        parse_proc_stat_cpu_us(&stat, ticks)
     }
     #[cfg(not(target_os = "linux"))]
     {

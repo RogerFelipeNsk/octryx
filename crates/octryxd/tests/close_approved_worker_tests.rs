@@ -335,7 +335,9 @@ async fn setup_harness(
     let stream = UnixStream::connect(daemon.socket_path()).await.unwrap();
     let (r, w) = stream.into_split();
     let mut rpc = Rpc(BufReader::new(r), w);
-    let tok_out = tmp.path().join("tok_out");
+    // Pasta própria: no Linux, ao lado da pasta de dados o sandbox só libera o que já existe.
+    fs::create_dir(tmp.path().join("out")).unwrap();
+    let tok_out = tmp.path().join("out/tok_out");
     rpc.call(
         "session.spawn",
         json!({

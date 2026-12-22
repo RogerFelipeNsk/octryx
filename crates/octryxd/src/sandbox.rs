@@ -210,8 +210,24 @@ pub(crate) fn platform() -> SandboxPlatform {
 pub(crate) fn default_launcher_path() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("octryx-sandbox")))
+        .map(|exe| launcher_near(&exe, cfg!(debug_assertions)))
         .unwrap_or_else(|| PathBuf::from("octryx-sandbox"))
+}
+
+/// `octryx-sandbox` ao lado do executável. Em compilação de desenvolvimento o daemon também roda
+/// dentro dos binários de teste, algumas pastas abaixo de `target/debug`: procura nas de cima.
+fn launcher_near(exe: &Path, search_ancestors: bool) -> PathBuf {
+    let beside = exe.with_file_name("octryx-sandbox");
+    if search_ancestors && !beside.is_file() {
+        let above = exe.ancestors().skip(2).take(5);
+        if let Some(found) = above
+            .map(|dir| dir.join("octryx-sandbox"))
+            .find(|path| path.is_file())
+        {
+            return found;
+        }
+    }
+    beside
 }
 
 pub(crate) fn apply_sandbox_exec(
@@ -612,6 +628,22 @@ mod tests {
             resolve_program_for_wrapper("nao-existe-xyz", Some(&path)),
             "nao-existe-xyz"
         );
+    }
+
+    #[test]
+    fn launcher_only_searches_above_in_development_builds() {
+        let root = tempfile::TempDir::new().unwrap();
+        let out = root.path().join("build/octryxd/hash/out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(root.path().join("octryx-sandbox"), "").unwrap();
+        let exe = out.join("teste");
+        assert_eq!(launcher_near(&exe, false), out.join("octryx-sandbox"));
+        assert_eq!(
+            launcher_near(&exe, true),
+            root.path().join("octryx-sandbox")
+        );
+        std::fs::write(out.join("octryx-sandbox"), "").unwrap();
+        assert_eq!(launcher_near(&exe, true), out.join("octryx-sandbox"));
     }
 
     #[test]

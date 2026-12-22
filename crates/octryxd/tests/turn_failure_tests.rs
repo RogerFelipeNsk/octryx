@@ -173,7 +173,9 @@ async fn setup(
         "claude",
         Arc::new(move || Box::new(FakeAdapter(fake_clone.clone()))),
     );
-    let tok_out = tmp.path().join("tok_out");
+    // Pasta própria: no Linux, ao lado da pasta de dados o sandbox só libera o que já existe.
+    fs::create_dir(tmp.path().join("out")).unwrap();
+    let tok_out = tmp.path().join("out/tok_out");
     (tmp, repo, tok_out, notified, daemon)
 }
 
