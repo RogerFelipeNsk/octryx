@@ -199,6 +199,16 @@ pub fn render_approval_overlay(pending: Option<&ApprovalRequest>) -> String {
                 .as_ref()
                 .map_or_else(|| "-".to_string(), ToString::to_string);
             let rule = req.rule.as_deref().unwrap_or("-");
+            let workdir = if req.workdir.is_empty() {
+                "-"
+            } else {
+                req.workdir.as_str()
+            };
+            let command = if req.command.is_empty() {
+                req.summary.as_str()
+            } else {
+                req.command.as_str()
+            };
             lines.push(format!(" pedido  {}", req.approval_id));
             let role = match req.role {
                 SessionRole::Lead => "lead",
@@ -207,9 +217,21 @@ pub fn render_approval_overlay(pending: Option<&ApprovalRequest>) -> String {
             };
             lines.push(format!(" sessão  {}  {role}  task={task}", req.session_id));
             lines.push(format!(" ferramenta  {}  regra={rule}", req.tool));
-            lines.push(format!(" resumo  {}", req.summary));
+            lines.push(format!(" pasta   {workdir}"));
+            if req.waiting_decision {
+                lines.push(" status  agente esperando decisão".to_string());
+            }
+            lines.push(format!(" comando {command}"));
+            if req.command_truncated {
+                lines.push(" AVISO   comando cortado (>16 KiB); só pode ser negado".to_string());
+            }
+            lines.push(format!(" pedido em  {}", req.requested_at.to_rfc3339()));
             lines.push(format!(" expira  {}", req.expires_at.to_rfc3339()));
-            lines.push(" aprovar? [y/n]".to_string());
+            if req.command_truncated {
+                lines.push(" negar? [n]".to_string());
+            } else {
+                lines.push(" aprovar? [y/n]".to_string());
+            }
         }
     }
     paint_overlay(&lines)

@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP tool `update_task_base` lets the lead move a task's base after the worker merges or rebases onto newer commits, so those changes no longer count as part of the delivery. A commit that exists only in the worker's own branch is refused.
 - A worker that is idle for 15 minutes after its task is approved is closed, and the lead is told. The branch and worktree stay. It is not closed while you are attached to its terminal, after recent typing, or with a message from the lead still to be delivered. Change the time with `[run] close_approved_after_minutes`; `0` turns it off.
 - When Claude Code stops because of an API error, such as a usage limit, the session shows as `idle` with a warning instead of `busy`, and you and the lead are told.
+- Approval requests show the whole command, with secrets masked and control or invisible characters made visible, the folder and the rule that asked. A command over 16 KiB is cut and can only be denied.
+- An approval request no longer disappears when the hook stops waiting. The command is denied, the request stays open, and the agent gets your decision and note later. A late approval lets that exact action run once in the next 30 minutes, in the same session and folder. `deny` rules still win.
+- The round and task clocks stop while a worker waits for your approval, for up to 24 hours. Repeating the same command does not open another request. Open requests are cancelled when the session or run ends or the daemon restarts.
 
 ### Changed
 

@@ -240,6 +240,16 @@ async fn start_daemon_inner(
             "sessões ativas anteriores marcadas como daemon_restart"
         );
     }
+    let reconciled_approvals = sessions
+        .reconcile_crashed_approvals()
+        .await
+        .context("falha ao reconciliar aprovações abertas após reinício")?;
+    if reconciled_approvals > 0 {
+        tracing::info!(
+            reconciled_approvals,
+            "pedidos de aprovação abertos anteriores marcados como cancelados"
+        );
+    }
     let cleaned_consumers = sessions
         .cleanup_ended_run_consumers()
         .await
