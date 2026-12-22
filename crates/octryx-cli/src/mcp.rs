@@ -10,10 +10,10 @@ use anyhow::Result;
 use octryx_core::api::{
     ERR_FORBIDDEN, ERR_GUARDRAIL, ERR_INVALID_TOKEN, ERR_SESSION_EXITED, ERR_SESSION_NOT_FOUND,
     ERR_SPAWN_FAILED, HandoffDoneParams, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_SPAWN,
-    METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_WHOAMI, METHOD_EVENTS_WAIT,
-    METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND, METHOD_RUN_END,
-    METHOD_RUN_PAUSE, METHOD_TASK_SIGNAL, PauseReason, RunPauseParams, SESSION_TOKEN_ENV,
-    TaskSignal, TaskSignalParams, WhoAmIResult, tools,
+    METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_TASK_UPDATE_BASE,
+    METHOD_AGENT_WHOAMI, METHOD_EVENTS_WAIT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY,
+    METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_PAUSE, METHOD_TASK_SIGNAL, PauseReason,
+    RunPauseParams, SESSION_TOKEN_ENV, TaskSignal, TaskSignalParams, WhoAmIResult, tools,
 };
 use octryx_core::{MessageKind, MessageRefs};
 use serde::Deserialize;
@@ -377,6 +377,14 @@ fn daemon_call(name: &str, args: &Value, token: &str) -> Result<(&'static str, V
                 json!({ "token": token, "task": task }),
             ))
         }
+        tools::UPDATE_TASK_BASE => {
+            let task_id = required_str(args, "task_id")?;
+            let base_ref = required_str(args, "base_ref")?;
+            Ok((
+                METHOD_AGENT_TASK_UPDATE_BASE,
+                json!({ "token": token, "task_id": task_id, "base_ref": base_ref }),
+            ))
+        }
         tools::SPAWN_AGENT => {
             let profile = required_str(args, "profile")?;
             let mut params = json!({ "token": token, "profile": profile });
@@ -564,6 +572,20 @@ fn catalog_entry(name: &str) -> Option<Value> {
                     }
                 },
                 "required": ["task"]
+            }),
+        ),
+        tools::UPDATE_TASK_BASE => (
+            "Atualiza a base dos diffs de uma task (somente lead) depois de merge ou rebase no worktree do worker.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "base_ref": {
+                        "type": "string",
+                        "description": "Commit, branch ou tag já existente no repositório do lead (sem git fetch)."
+                    }
+                },
+                "required": ["task_id", "base_ref"]
             }),
         ),
         tools::SPAWN_AGENT => (
@@ -774,6 +796,30 @@ mod tests {
         assert_eq!(method, METHOD_AGENT_HANDOFF_DONE);
         assert_eq!(params["token"], "tok");
         assert_eq!(params["path"], ".octryx/handoff.md");
+    }
+
+    #[test]
+    fn update_task_base_maps_to_daemon_method() {
+        let err = daemon_call(
+            tools::UPDATE_TASK_BASE,
+            &json!({"task_id": "T-1"}),
+            "tok-lead",
+        )
+        .unwrap_err();
+        match err {
+            CallErr::BadArgs(msg) => assert!(msg.contains("base_ref"), "{msg}"),
+            other => panic!("esperado BadArgs, veio {other:?}"),
+        }
+        let (method, params) = daemon_call(
+            tools::UPDATE_TASK_BASE,
+            &json!({"task_id": "T-1", "base_ref": "main"}),
+            "tok-lead",
+        )
+        .unwrap();
+        assert_eq!(method, METHOD_AGENT_TASK_UPDATE_BASE);
+        assert_eq!(params["token"], "tok-lead");
+        assert_eq!(params["task_id"], "T-1");
+        assert_eq!(params["base_ref"], "main");
     }
 
     #[test]

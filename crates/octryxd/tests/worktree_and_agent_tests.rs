@@ -1335,18 +1335,13 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
             ("TASK-EMPTY", ""),
             ("TASK-RANGE", "main..feature"),
         ] {
-            rpc.call(
-                METHOD_AGENT_TASK_CREATE,
-                serde_json::json!({"token": token, "task": {
-                    "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
-                    "base_ref": base_ref,
-                }}),
-            )
-            .await;
             let failed = rpc
                 .call(
-                    METHOD_AGENT_SPAWN,
-                    serde_json::json!({"token": token, "profile": "worker", "task_id": id}),
+                    METHOD_AGENT_TASK_CREATE,
+                    serde_json::json!({"token": token, "task": {
+                        "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
+                        "base_ref": base_ref,
+                    }}),
                 )
                 .await;
             let message = failed["error"]["message"].as_str().unwrap_or_default();
@@ -1355,6 +1350,31 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
             assert_eq!(worktrees(repo), worktrees_before, "{id}");
             assert_eq!(folders(), folders_before, "{id}");
         }
+
+        // Referência válida na criação e apagada antes do spawn: o worker não sobe nem deixa rastro.
+        git_in(repo, &["tag", "some"]);
+        let created = rpc
+            .call(
+                METHOD_AGENT_TASK_CREATE,
+                serde_json::json!({"token": token, "task": {
+                    "id": "TASK-GONE", "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
+                    "base_ref": "some",
+                }}),
+            )
+            .await;
+        assert!(created.get("error").is_none(), "{created:?}");
+        git_in(repo, &["tag", "-d", "some"]);
+        let failed = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({"token": token, "profile": "worker", "task_id": "TASK-GONE"}),
+            )
+            .await;
+        let message = failed["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("base_ref"), "{failed:?}");
+        assert_eq!(refs(repo), refs_before);
+        assert_eq!(worktrees(repo), worktrees_before);
+        assert_eq!(folders(), folders_before);
         daemon.shutdown().await.unwrap();
     })
     .await

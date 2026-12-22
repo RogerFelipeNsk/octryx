@@ -992,7 +992,7 @@ async fn daemon_checks_network_deny_refuses_check_when_worker_sandbox_none() {
         wait_for(&spawned.worktree.join("worker-ok")).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        let mut failed_payload = None;
+        let mut escalated_payload = None;
         while tokio::time::Instant::now() < deadline {
             let events = daemon
                 .bus()
@@ -1009,21 +1009,27 @@ async fn daemon_checks_network_deny_refuses_check_when_worker_sandbox_none() {
             {
                 panic!("check não deveria ter passado com worker_sandbox=none e checks_network=deny");
             }
-            if let Some(failed) = events
+            if events
                 .iter()
-                .find(|e| e.event.event_type == "checks.failed")
+                .any(|e| e.event.event_type == "checks.failed")
             {
-                failed_payload = Some(failed.event.payload.clone());
+                panic!("erro do executor não deveria virar checks.failed");
+            }
+            if let Some(escalated) = events
+                .iter()
+                .find(|e| e.event.event_type == "escalated")
+            {
+                escalated_payload = Some(escalated.event.payload.clone());
                 break;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        let payload = failed_payload.expect("evento checks.failed não chegou");
-        let tail = payload["results"][0]["output_tail"].as_str().unwrap_or("");
-        assert_eq!(payload["results"][0]["command"], "checks_runner");
+        let payload = escalated_payload.expect("evento escalated não chegou");
+        let reason = payload["reason"].as_str().unwrap_or("");
+        assert_eq!(payload["guardrail"], "checks_unavailable");
         assert!(
-            tail.contains("checks_network=deny") && tail.contains("worker_sandbox=none"),
-            "output_tail sem motivo claro: {tail}"
+            reason.contains("checks_network=deny") && reason.contains("worker_sandbox=none"),
+            "reason sem motivo claro: {reason}"
         );
         assert!(!marker.exists(), "o check não deveria ter executado");
 

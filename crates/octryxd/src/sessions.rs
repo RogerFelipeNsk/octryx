@@ -27,13 +27,13 @@ use octryx_core::api::{
     ADDR_HUMAN, ADDR_LEAD, AgentExitedPayload, AgentHookFailurePayload,
     AgentMessageDeliveredPayload, AgentSpawnParams, AgentSpawnResult, AgentSpawnedPayload,
     AgentStartupDialogPayload, AgentStateChangedPayload, AgentStatusResult, AgentTaskCreateParams,
-    ENV_ALLOWED_REF, ERR_FORBIDDEN, ERR_GUARDRAIL, ERR_INVALID_TOKEN, ERR_SESSION_EXITED,
-    ERR_SESSION_NOT_FOUND, ERR_SPAWN_FAILED, EventsWaitParams, HookAction, HookReportParams,
-    HookReportResult, InboxAckParams, InboxItem, InboxReadParams, InboxReadResult, MsgReplyParams,
-    MsgSendParams, MsgSendResult, RunStatus, SESSION_TOKEN_ENV, SessionInfo, SessionSandbox,
-    SessionSandboxKind, SessionSpawnParams, SessionSpawnResult, TaskChecksPayload,
-    TaskGuardrailPayload, TaskSignal, TaskSignalParams, TaskSignalResult, TaskVerdictPayload,
-    TokenParams, WhoAmIResult, tools, tools_for_role,
+    AgentTaskUpdateBaseParams, AgentTaskUpdateBaseResult, ENV_ALLOWED_REF, ERR_FORBIDDEN,
+    ERR_GUARDRAIL, ERR_INVALID_TOKEN, ERR_SESSION_EXITED, ERR_SESSION_NOT_FOUND, ERR_SPAWN_FAILED,
+    EventsWaitParams, HookAction, HookReportParams, HookReportResult, InboxAckParams, InboxItem,
+    InboxReadParams, InboxReadResult, MsgReplyParams, MsgSendParams, MsgSendResult, RunStatus,
+    SESSION_TOKEN_ENV, SessionInfo, SessionSandbox, SessionSandboxKind, SessionSpawnParams,
+    SessionSpawnResult, TaskChecksPayload, TaskGuardrailPayload, TaskSignal, TaskSignalParams,
+    TaskSignalResult, TaskVerdictPayload, TokenParams, WhoAmIResult, tools, tools_for_role,
 };
 use octryx_core::config::{
     AgentProfile, GuardrailsConfig, NotifyConfig, OctryxConfig, PolicyConfig,
@@ -521,6 +521,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) attention_notice_override: RwLock<Option<(Duration, Duration)>>,
     pub(crate) idle_worker_notice_override: RwLock<Option<Duration>>,
     pub(crate) reviewer_retry_override: RwLock<Option<(Duration, Duration)>>,
+    pub(crate) checks_retry_override: RwLock<Option<Duration>>,
     reviewer_wait_intervals: Mutex<HashMap<TaskId, Vec<PauseInterval>>>,
     pub(crate) approval_timeout_override: RwLock<Option<Duration>>,
     pub(crate) sandbox_exec_override: RwLock<Option<PathBuf>>,
@@ -641,6 +642,7 @@ impl SessionService {
                 attention_notice_override: RwLock::new(None),
                 idle_worker_notice_override: RwLock::new(None),
                 reviewer_retry_override: RwLock::new(None),
+                checks_retry_override: RwLock::new(None),
                 reviewer_wait_intervals: Mutex::new(HashMap::new()),
                 approval_timeout_override: RwLock::new(None),
                 sandbox_exec_override: RwLock::new(None),
@@ -788,6 +790,15 @@ impl SessionService {
             .reviewer_retry_override
             .write()
             .expect("reviewer_retry_override rwlock poisoned") = Some((interval, timeout));
+    }
+
+    #[doc(hidden)]
+    pub fn set_checks_retry_override(&self, interval: Duration) {
+        *self
+            .inner
+            .checks_retry_override
+            .write()
+            .expect("checks_retry_override rwlock poisoned") = Some(interval);
     }
 
     /// Sobe uma nova sessão conforme `SessionSpawnParams`, materializa arquivos do adapter
@@ -2510,6 +2521,11 @@ impl SessionService {
         if task.run_id.is_none() {
             task.run_id = entry.run_id.clone();
         }
+        if let Some(base_ref) = task.requested_base_ref()
+            && crate::runs::is_git_repo(&entry.spec.workdir)
+        {
+            validate_base_ref_in_repo(&entry.spec.workdir, base_ref)?;
+        }
 
         let requester = Participant::Agent(entry.id.as_str().to_string());
         let core =
@@ -2524,6 +2540,139 @@ impl SessionService {
             "seq": seq,
             "unread": unread,
         }))
+    }
+
+    /// `agent.task_update_base`: atualiza a base dos diffs de uma task após merge ou rebase.
+    pub async fn agent_task_update_base(
+        &self,
+        params: AgentTaskUpdateBaseParams,
+    ) -> Result<AgentTaskUpdateBaseResult, SessionError> {
+        let lead_entry = self.authenticate(&params.token)?;
+        ensure_role_allows(lead_entry.role, tools::UPDATE_TASK_BASE)?;
+        if let Some(ref rid) = lead_entry.run_id {
+            self.ensure_run_active(rid).await?;
+        }
+
+        let core =
+            CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
+        let task_state = core.get_task(&params.task_id).await?;
+        if task_state.run_id != lead_entry.run_id || lead_entry.run_id.is_none() {
+            return Err(SessionError::Forbidden(format!(
+                "task '{}' não pertence à run do lead",
+                params.task_id
+            )));
+        }
+        if !matches!(
+            task_state.status,
+            TaskStatus::Assigned | TaskStatus::InProgress | TaskStatus::ChangesRequested
+        ) {
+            return Err(SessionError::InvalidParams(format!(
+                "task '{}' está no estado {:?}; a base só pode ser atualizada em ASSIGNED, IN_PROGRESS ou CHANGES_REQUESTED",
+                params.task_id, task_state.status
+            )));
+        }
+
+        let Some(Participant::Agent(owner)) = task_state.assignee.as_ref() else {
+            return Err(SessionError::InvalidParams(format!(
+                "task '{}' não possui worker atribuído para atualizar a base",
+                params.task_id
+            )));
+        };
+        let owner_id = SessionId::new(owner.clone()).map_err(|err| {
+            SessionError::InvalidParams(format!(
+                "responsável da task '{}' tem id inválido: {err}",
+                params.task_id
+            ))
+        })?;
+        let resolved_worker_id = self.resolve_latest_session_id(&owner_id);
+        let worker_entry = {
+            let entries = self.inner.entries.read().expect("entries rwlock poisoned");
+            entries
+                .get(&resolved_worker_id)
+                .cloned()
+                .or_else(|| entries.get(&owner_id).cloned())
+        }
+        .ok_or_else(|| {
+            SessionError::InvalidParams(format!(
+                "sessão worker '{resolved_worker_id}' da task '{}' não encontrada",
+                params.task_id
+            ))
+        })?;
+        let worker_workdir = worker_entry.spec.workdir.clone();
+        if !worker_workdir.is_dir() || !worker_workdir.join(".git").exists() {
+            return Err(SessionError::InvalidParams(format!(
+                "worktree '{}' do worker '{}' não é um repositório git válido",
+                worker_workdir.display(),
+                worker_entry.id
+            )));
+        }
+
+        let lead_workdir = lead_entry.spec.workdir.clone();
+        let new_base = validate_base_ref_in_repo(&lead_workdir, &params.base_ref)?;
+        if !git_is_ancestor(&worker_workdir, &new_base, "HEAD")? {
+            return Err(SessionError::InvalidParams(format!(
+                "base '{new_base}' (de '{}') não é ancestral do HEAD do worktree do worker '{}'",
+                params.base_ref,
+                worker_workdir.display()
+            )));
+        }
+
+        let reachable_from_lead_head = git_is_ancestor(&lead_workdir, &new_base, "HEAD")?;
+        if !reachable_from_lead_head {
+            let mut excluded_refs = vec![
+                format!("refs/heads/octryx/{owner_id}"),
+                format!("refs/heads/octryx/{}", worker_entry.id),
+            ];
+            if let Some(worker_branch) = git_symbolic_head_ref(&worker_workdir)
+                && !excluded_refs.contains(&worker_branch)
+            {
+                excluded_refs.push(worker_branch);
+            }
+            if !git_reachable_from_other_ref(&lead_workdir, &new_base, &excluded_refs)? {
+                return Err(SessionError::InvalidParams(format!(
+                    "base '{new_base}' (de '{}') não é alcançável pelo HEAD do lead nem por uma ref que não seja a branch do próprio worker",
+                    params.base_ref
+                )));
+            }
+        }
+
+        let requester = Participant::Agent(lead_entry.id.as_str().to_string());
+        let (updated, previous_base_commit, seq) = core
+            .update_task_base(
+                params.task_id.clone(),
+                new_base.clone(),
+                params.base_ref,
+                requester,
+            )
+            .await?;
+
+        if let Some(contract) = updated.contract_on_base() {
+            prepare_worktree_task_files(&worker_workdir, &contract)?;
+        }
+
+        let prev_label = previous_base_commit.as_deref().unwrap_or("(nenhuma)");
+        self.publish_runtime_message(
+            &worker_entry.id,
+            Some(&params.task_id),
+            format!(
+                "[octryx] A base dos diffs da task {} foi atualizada de {} para {} (pedido por {}). O contrato em .octryx/task.json foi atualizado.",
+                params.task_id, prev_label, new_base, lead_entry.id
+            ),
+        )
+        .await;
+
+        let unread = self
+            .report_unread_with_piggyback(&lead_entry, &inbox_consumer_name(&lead_entry.id))
+            .await?;
+
+        Ok(AgentTaskUpdateBaseResult {
+            task_id: params.task_id,
+            previous_base_commit,
+            base_commit: new_base,
+            revision: updated.revision,
+            seq,
+            unread,
+        })
     }
 
     /// `agent.spawn`: cria worktree gerenciado (I7), sobe worker com `managed_worktree: true`,
@@ -5629,6 +5778,93 @@ fn worker_git_write_set(workdir: &Path, allowed_ref: Option<&str>) -> Option<Git
     })
 }
 
+/// Valida a sintaxe e resolve `base_ref` para um commit no repositório informado, sem `git fetch`.
+fn validate_base_ref_in_repo(repo_dir: &Path, base_ref: &str) -> Result<String, SessionError> {
+    octryx_checks::validate_git_ref("base_ref", base_ref)
+        .map_err(|err| SessionError::InvalidParams(err.to_string()))?;
+    let start_out = git_cmd(repo_dir)
+        .args(["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")])
+        .output()
+        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
+    if !start_out.status.success() {
+        let stderr = String::from_utf8_lossy(&start_out.stderr);
+        return Err(SessionError::InvalidParams(format!(
+            "base_ref '{base_ref}' não aponta para um commit do repositório '{}'; o Octryx não \
+             faz git fetch: traga a referência antes ou recrie a task com outra ({})",
+            repo_dir.display(),
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&start_out.stdout)
+        .trim()
+        .to_string())
+}
+
+fn git_is_ancestor(
+    repo_dir: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool, SessionError> {
+    let out = git_cmd(repo_dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()
+        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(SessionError::InvalidParams(format!(
+                "falha ao verificar se '{ancestor}' é ancestral de '{descendant}' em '{}': {}",
+                repo_dir.display(),
+                stderr.trim()
+            )))
+        }
+    }
+}
+
+fn git_symbolic_head_ref(repo_dir: &Path) -> Option<String> {
+    let out = git_cmd(repo_dir)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+fn git_reachable_from_other_ref(
+    repo_dir: &Path,
+    commit: &str,
+    excluded_refs: &[String],
+) -> Result<bool, SessionError> {
+    let out = git_cmd(repo_dir)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("--contains={commit}"),
+            "refs/heads",
+            "refs/tags",
+            "refs/remotes",
+        ])
+        .output()
+        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(SessionError::InvalidParams(format!(
+            "falha ao listar refs que contêm '{commit}' em '{}': {}",
+            repo_dir.display(),
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        let r = line.trim();
+        !r.is_empty() && !excluded_refs.iter().any(|excl| excl == r)
+    }))
+}
+
 /// Cria o worktree a partir de `base_ref` ou, sem ele, do `HEAD` do lead. A referência é
 /// resolvida antes de criar branch ou pasta, e nunca com `git fetch`. Devolve a raiz do
 /// repositório e o commit de partida.
@@ -5652,34 +5888,28 @@ fn create_managed_worktree(
     }
     let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
 
-    if let Some(base_ref) = base_ref {
-        octryx_checks::validate_git_ref("base_ref", base_ref)
-            .map_err(|err| SessionError::InvalidParams(err.to_string()))?;
-    }
-    let start = base_ref.unwrap_or("HEAD");
-    let start_out = git_cmd(&repo_root)
-        .args(["rev-parse", "--verify", &format!("{start}^{{commit}}")])
-        .output()
-        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
-    if !start_out.status.success() {
-        let stderr = String::from_utf8_lossy(&start_out.stderr);
-        return Err(match base_ref {
-            Some(base_ref) => SessionError::InvalidParams(format!(
-                "base_ref '{base_ref}' não aponta para um commit do repositório '{}'; o Octryx não \
-                 faz git fetch: traga a referência antes ou recrie a task com outra ({})",
-                repo_root.display(),
-                stderr.trim()
-            )),
-            None => SessionError::SpawnFailed(format!(
-                "repositório '{}' sem HEAD válido: {}",
-                repo_root.display(),
-                stderr.trim()
-            )),
-        });
-    }
-    let start_commit = String::from_utf8_lossy(&start_out.stdout)
-        .trim()
-        .to_string();
+    let start_commit = match base_ref {
+        Some(base_ref) => validate_base_ref_in_repo(&repo_root, base_ref)?,
+        None => {
+            let start_out = git_cmd(&repo_root)
+                .args(["rev-parse", "--verify", "HEAD^{commit}"])
+                .output()
+                .map_err(|err| {
+                    SessionError::SpawnFailed(format!("falha ao executar git: {err}"))
+                })?;
+            if !start_out.status.success() {
+                let stderr = String::from_utf8_lossy(&start_out.stderr);
+                return Err(SessionError::SpawnFailed(format!(
+                    "repositório '{}' sem HEAD válido: {}",
+                    repo_root.display(),
+                    stderr.trim()
+                )));
+            }
+            String::from_utf8_lossy(&start_out.stdout)
+                .trim()
+                .to_string()
+        }
+    };
 
     let add_out = git_cmd(&repo_root)
         .arg("worktree")
