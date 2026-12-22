@@ -176,6 +176,7 @@ impl Adapter for ClaudeAdapter {
             session,
             &spec.octryx_bin,
             hook_timeout,
+            crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(spec)),
             memory_project_slug(&spec.workdir).as_deref(),
         )?;
         let mcp = mcp_json(session, &bin, spec.mcp_timeout_secs);
@@ -370,6 +371,7 @@ fn settings_json(
     session_id: &str,
     bin: &Path,
     pre_exec_timeout_secs: u64,
+    cli_deadline_secs: u64,
     memory_project: Option<&str>,
 ) -> Result<String, AdapterError> {
     let mut hooks = serde_json::Map::new();
@@ -378,6 +380,15 @@ fn settings_json(
             "{} hook claude-code {event}",
             shell_quote(&bin.display().to_string())
         );
+        let command = if *event == "PreToolUse" {
+            format!(
+                "{} hook --deadline-secs {} claude-code {event}",
+                shell_quote(&bin.display().to_string()),
+                cli_deadline_secs
+            )
+        } else {
+            command
+        };
         let mut group = serde_json::Map::new();
         if *event == "PermissionRequest" {
             group.insert("matcher".to_string(), Value::String("*".into()));
@@ -389,6 +400,7 @@ fn settings_json(
         hook_cmd.insert("command".to_string(), json!(command));
         if *event == "PreToolUse" {
             hook_cmd.insert("timeout".to_string(), json!(pre_exec_timeout_secs));
+            hook_cmd.insert("onFailure".to_string(), json!("block"));
         }
         group.insert("hooks".to_string(), json!([Value::Object(hook_cmd)]));
         let mut groups = vec![Value::Object(group)];

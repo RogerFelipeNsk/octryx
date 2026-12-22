@@ -190,7 +190,8 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_SESSION_METRICS
         | METHOD_RUN_LIST
         | METHOD_RUN_GET
-        | METHOD_APPROVAL_LIST => Some(MethodClass::HumanRead),
+        | METHOD_APPROVAL_LIST
+        | "policy.show" => Some(MethodClass::HumanRead),
 
         "task.create"
         | "task.assign"
@@ -203,7 +204,8 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_RUN_END
         | METHOD_RUN_RESUME
         | METHOD_SYSTEM_STOP_ALL
-        | METHOD_APPROVAL_DECIDE => Some(MethodClass::HumanAction),
+        | METHOD_APPROVAL_DECIDE
+        | "policy.apply" => Some(MethodClass::HumanAction),
 
         _ => None,
     }
@@ -237,4 +239,18 @@ pub fn check_caller_access(
         return Err(class);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn aplicar_politica_exige_humano_mesmo_com_yes() {
+        let sessao = SessionId::new("sessao-teste").unwrap();
+        let params = serde_json::json!({"yes": true});
+        assert!(check_caller_access(Some(&sessao), "policy.apply", &params).is_err());
+        assert!(check_caller_access(None, "policy.apply", &params).is_ok());
+        assert!(check_caller_access(Some(&sessao), "policy.show", &params).is_ok());
+    }
 }

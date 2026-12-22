@@ -34,6 +34,14 @@ use crate::sessions::{METHOD_SESSION_METRICS, SessionService};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PolicyParams {
+    run_id: octryx_core::RunId,
+    #[serde(default)]
+    diferencas_esperadas: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RpcRequest {
     jsonrpc: String,
     #[serde(default)]
@@ -792,6 +800,27 @@ async fn dispatch_session_unary(
                 Err((code, msg)) => return Some(err_response(id, code, msg, None)),
             };
             match ctx.sessions.handoff_done(params).await {
+                Ok(res) => ok_response(id, res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
+        "policy.show" | "policy.apply" => {
+            let params: PolicyParams = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx
+                .sessions
+                .policy_config(
+                    &params.run_id,
+                    method == "policy.apply",
+                    params.diferencas_esperadas.as_ref(),
+                )
+                .await
+            {
                 Ok(res) => ok_response(id, res),
                 Err(err) => {
                     let (code, msg, data) = err.to_rpc();

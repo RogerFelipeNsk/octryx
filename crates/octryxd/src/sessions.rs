@@ -243,7 +243,8 @@ pub(crate) struct SessionEntry {
     pub(crate) accepts_input_while_busy: bool,
     pub(crate) trust_entries_to_forget: Vec<TrustEntry>,
     pub(crate) trust_record_path: PathBuf,
-    pub(crate) config_fallback_dir: Option<PathBuf>,
+    pub(crate) config_dir: Option<PathBuf>,
+    pub(crate) config_protegida: OctryxConfig,
     pub(crate) managed_hooks_dir: Option<PathBuf>,
     pub(crate) sandbox_profile_path: Option<PathBuf>,
     pub(crate) inherited_env: BTreeMap<String, String>,
@@ -501,6 +502,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) token_index: Arc<RwLock<HashMap<String, SessionId>>>,
     pub(crate) run_workers: RwLock<HashMap<SessionId, Vec<SessionId>>>,
     pub(crate) runs: RwLock<HashMap<RunId, RunRuntimeState>>,
+    avisos_politica: Mutex<std::collections::HashSet<(RunId, u64)>>,
     pub(crate) session_redirects: RwLock<HashMap<SessionId, SessionId>>,
     pub(crate) runs_loaded: AtomicBool,
     pub(crate) runs_load_lock: tokio::sync::Mutex<()>,
@@ -619,6 +621,7 @@ impl SessionService {
                 token_index: Arc::new(RwLock::new(HashMap::new())),
                 run_workers: RwLock::new(HashMap::new()),
                 runs: RwLock::new(HashMap::new()),
+                avisos_politica: Mutex::new(std::collections::HashSet::new()),
                 session_redirects: RwLock::new(HashMap::new()),
                 runs_loaded: AtomicBool::new(false),
                 runs_load_lock: tokio::sync::Mutex::new(()),
@@ -856,7 +859,7 @@ impl SessionService {
         detector_override: Option<Box<dyn StateDetector>>,
         lead_session_id: Option<SessionId>,
         initial_prompt: Option<String>,
-        config_fallback_dir: Option<&Path>,
+        config_dir: Option<&Path>,
         run_id_override: Option<RunId>,
         native_session_id_override: Option<String>,
         // Base de um worktree recém-criado, ainda não registrada na task.
@@ -904,7 +907,12 @@ impl SessionService {
             )));
         }
 
-        let config = load_config_with_fallback(&params.workdir, config_fallback_dir)?;
+        let config = load_session_config(&params.workdir, config_dir)?;
+        let config = if let Some(ref rid) = run_id {
+            crate::runs::config_da_run(&self.inner.data_dir, rid, config, is_new_lead_run)?
+        } else {
+            config
+        };
         let command_policy =
             CommandPolicy::compile(&config.policy).map_err(SessionError::SpawnFailed)?;
         let profile = config.agents.get(&params.profile).ok_or_else(|| {
@@ -965,6 +973,7 @@ impl SessionService {
         );
         spec.native_session_id = native_session_id.clone();
         spec.mcp_timeout_secs = config.mcp.server_timeout_seconds;
+        spec.approval_timeout_seconds = config.policy.approval_timeout_seconds;
         spec.extra_args = extra_args;
         spec.managed_worktree = params.managed_worktree;
         spec.codex_lead_sandbox = config.policy.codex_lead_sandbox;
@@ -1239,7 +1248,8 @@ impl SessionService {
             accepts_input_while_busy,
             trust_entries_to_forget,
             trust_record_path: trust_record_path(&self.inner.data_dir, &session_id),
-            config_fallback_dir: config_fallback_dir.map(Path::to_path_buf),
+            config_dir: config_dir.map(Path::to_path_buf),
+            config_protegida: config.clone(),
             managed_hooks_dir: managed_hooks_dir.clone(),
             sandbox_profile_path: sandbox_profile_path.clone(),
             inherited_env,
@@ -1452,12 +1462,18 @@ impl SessionService {
         }
 
         let _ = ready_tx.send(());
+        if let Err(err) = self.avisar_politica(&entry).await {
+            warn!(session = %session_id, error = %err, "falha ao avisar mudança de política");
+        }
 
         if should_start_assigned_task && let Some(ref tid) = params.task_id {
             let core =
                 CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
             core.start_task(tid.clone(), None).await?;
-            let cfg = load_config_with_fallback(&params.workdir, config_fallback_dir)?;
+            let cfg = crate::runs::aplicar_config_protegida(
+                load_session_config(&params.workdir, config_dir)?,
+                &config,
+            );
             self.on_round_resumed(&session_id, tid, &cfg);
         }
 
@@ -2022,13 +2038,8 @@ impl SessionService {
             entry.cancel_watchdog();
             entry.set_end_reason_if_unset("stop_all");
             stopped_sessions.push(entry.id.as_str().to_string());
-            if fallback_notify.is_none()
-                && let Ok(cfg) = load_config_with_fallback(
-                    &entry.spec.workdir,
-                    entry.config_fallback_dir.as_deref(),
-                )
-            {
-                fallback_notify = Some(cfg.notify);
+            if fallback_notify.is_none() {
+                fallback_notify = Some(entry.notify.clone());
             }
         }
 
@@ -2513,7 +2524,13 @@ impl SessionService {
         }
 
         let lead_workdir = lead_entry.spec.workdir.clone();
-        let config = load_config_with_fallback(&lead_workdir, None)?;
+        self.avisar_politica(&lead_entry).await?;
+        let atual = load_session_config(&lead_workdir, None)?;
+        let config = if let Some(run_id) = &lead_entry.run_id {
+            crate::runs::config_da_run(&self.inner.data_dir, run_id, atual, false)?
+        } else {
+            crate::runs::aplicar_config_protegida(atual, &lead_entry.config_protegida)
+        };
         if !config.agents.contains_key(&params.profile) {
             return Err(SessionError::SpawnFailed(format!(
                 "perfil '{}' não encontrado em octryx.toml / padrões",
@@ -2742,7 +2759,10 @@ impl SessionService {
                     return Err(err.into());
                 }
             }
-            let cfg = load_config_with_fallback(&worktree_path, Some(&lead_workdir))?;
+            let cfg = crate::runs::aplicar_config_protegida(
+                load_session_config(&worktree_path, Some(&lead_workdir))?,
+                &lead_entry.config_protegida,
+            );
             self.on_round_resumed(&worker_session_id, tid, &cfg);
         }
 
@@ -2854,8 +2874,8 @@ impl SessionService {
             )));
         }
 
-        let config =
-            load_config_with_fallback(&entry.spec.workdir, entry.config_fallback_dir.as_deref())?;
+        self.avisar_politica(&entry).await?;
+        let config = config_da_sessao(&self.inner.data_dir, &entry)?;
 
         if task_state.status == TaskStatus::InProgress
             && let Some(ref contract) = task_state.contract
@@ -3271,6 +3291,89 @@ impl SessionService {
             self.publish_runtime_message(&lead, Some(task_id), body)
                 .await;
         }
+    }
+
+    pub(crate) async fn avisar_politica(&self, entry: &SessionEntry) -> Result<(), SessionError> {
+        use std::hash::{Hash, Hasher};
+        let Some(run_id) = &entry.run_id else {
+            return Ok(());
+        };
+        let atual = load_session_config(&entry.spec.workdir, entry.config_dir.as_deref())?;
+        let congelada =
+            crate::runs::config_da_run(&self.inner.data_dir, run_id, atual.clone(), false)?;
+        let chaves = crate::runs::chaves_protegidas_alteradas(&congelada, &atual)
+            .map_err(|e| SessionError::SpawnFailed(e.to_string()))?;
+        if chaves.is_empty() {
+            return Ok(());
+        }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&crate::runs::aplicar_config_protegida(
+            OctryxConfig::default(),
+            &atual,
+        ))
+        .map_err(|e| SessionError::SpawnFailed(e.to_string()))?
+        .hash(&mut hash);
+        let chave_aviso = (run_id.clone(), hash.finish());
+        let filtro = SubjectFilter::parse(&format!("runs.{run_id}.policy_changed"))
+            .map_err(|e| SessionError::InvalidParams(e.to_string()))?;
+        let anteriores = crate::runs::list_all_events_by_filter(&*self.inner.bus, &filtro).await?;
+        if anteriores
+            .iter()
+            .any(|evento| evento.payload["hash"].as_u64() == Some(chave_aviso.1))
+        {
+            return Ok(());
+        }
+        if !self
+            .inner
+            .avisos_politica
+            .lock()
+            .expect("avisos mutex")
+            .insert(chave_aviso.clone())
+        {
+            return Ok(());
+        }
+        let texto = format!(
+            "Mudanças ignoradas em {}. A run segue com a política anterior; o humano aplica com octryx policy apply.",
+            chaves.join(", ")
+        );
+        if let Err(err) = crate::runs::publish_run_event(
+            &*self.inner.bus,
+            run_id,
+            "policy_changed",
+            self.inner.clock.now(),
+            &serde_json::json!({"chaves":chaves, "hash":chave_aviso.1}),
+        )
+        .await
+        {
+            self.inner
+                .avisos_politica
+                .lock()
+                .expect("avisos mutex")
+                .remove(&chave_aviso);
+            return Err(err);
+        }
+        let lead = if entry.role == SessionRole::Lead {
+            Some(entry.id.clone())
+        } else {
+            self.inner
+                .runs
+                .read()
+                .expect("runs rwlock")
+                .get(run_id)
+                .map(|r| r.lead_session_id.clone())
+        };
+        if let Some(lead) = lead {
+            self.publish_runtime_message(&lead, None, format!("Política protegida, mudança ignorada, o humano foi avisado; proponha a alteração, não contorne. {texto}")).await;
+        }
+        let mut notify = entry.notify.clone();
+        notify.on.push("policy_changed".into());
+        dispatch_notification(
+            &notify,
+            "policy_changed",
+            "Octryx: política alterada",
+            texto,
+        );
+        Ok(())
     }
 
     async fn publish_runtime_message(
@@ -5229,23 +5332,25 @@ pub(crate) async fn publish_agent_event_with_run<T: serde::Serialize>(
     Ok(())
 }
 
-pub(crate) fn load_config_with_fallback(
-    workdir: &Path,
-    fallback_dir: Option<&Path>,
+pub(crate) fn config_da_sessao(
+    data_dir: &Path,
+    entry: &SessionEntry,
 ) -> Result<OctryxConfig, SessionError> {
-    let primary = workdir.join("octryx.toml");
-    let path = if primary.exists() {
-        primary
-    } else if let Some(fb) = fallback_dir {
-        let candidate = fb.join("octryx.toml");
-        if candidate.exists() {
-            candidate
-        } else {
-            primary
-        }
-    } else {
-        primary
-    };
+    let atual = load_session_config(&entry.spec.workdir, entry.config_dir.as_deref())?;
+    if let Some(run_id) = &entry.run_id {
+        crate::runs::config_da_run(data_dir, run_id, atual.clone(), false)?;
+    }
+    Ok(crate::runs::aplicar_config_protegida(
+        atual,
+        &entry.config_protegida,
+    ))
+}
+
+pub(crate) fn load_session_config(
+    workdir: &Path,
+    config_dir: Option<&Path>,
+) -> Result<OctryxConfig, SessionError> {
+    let path = config_dir.unwrap_or(workdir).join("octryx.toml");
     match fs::read_to_string(&path) {
         Ok(raw) => OctryxConfig::from_toml_str(&raw).map_err(|err| {
             SessionError::SpawnFailed(format!(
@@ -5567,6 +5672,50 @@ mod tests {
     use octryx_bus::{SqliteBus, SystemClock};
     use octryx_core::SessionRole;
     use tempfile::TempDir;
+
+    #[test]
+    fn configuracao_do_lead_ignora_worktree() {
+        let lead = TempDir::new().unwrap();
+        let worker = TempDir::new().unwrap();
+        fs::write(
+            lead.path().join("octryx.toml"),
+            "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 37\n",
+        )
+        .unwrap();
+        fs::write(worker.path().join("octryx.toml"), "[policy]\nworker_sandbox = \"none\"\ndeny_patterns = []\nask_patterns = []\n[notify]\ncommand = [\"touch\", \"invasao\"]\n").unwrap();
+        let cfg = load_session_config(worker.path(), Some(lead.path())).unwrap();
+        assert_eq!(cfg.policy.approval_timeout_seconds, 37);
+        assert!(!cfg.policy.deny_patterns.is_empty());
+        assert_eq!(
+            cfg.policy.worker_sandbox,
+            octryx_core::config::WorkerSandboxMode::Auto
+        );
+        assert!(cfg.notify.command.is_empty());
+        fs::write(worker.path().join("octryx.toml"), "não é toml = [").unwrap();
+        assert_eq!(
+            load_session_config(worker.path(), Some(lead.path()))
+                .unwrap()
+                .policy
+                .approval_timeout_seconds,
+            37
+        );
+        assert_eq!(
+            load_session_config(lead.path(), Some(lead.path()))
+                .unwrap()
+                .policy
+                .approval_timeout_seconds,
+            37
+        );
+        fs::remove_file(lead.path().join("octryx.toml")).unwrap();
+        assert_eq!(
+            load_session_config(worker.path(), Some(lead.path()))
+                .unwrap()
+                .policy
+                .approval_timeout_seconds,
+            120
+        );
+        assert!(load_session_config(worker.path(), None).is_err());
+    }
 
     #[test]
     fn intervalos_de_pausa_sao_fundidos() {

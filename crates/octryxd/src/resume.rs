@@ -3,7 +3,7 @@
 use crate::error::CoreServiceError;
 use crate::runs::git_cmd_clean;
 use crate::service::CoreService;
-use crate::sessions::load_config_with_fallback;
+use crate::sessions::config_da_sessao;
 use octryx_bus::BusError;
 use octryx_core::{
     EventBuilder, EventId, Message, MessageKind, MessageRefs, Participant, RunId, SessionId,
@@ -98,10 +98,8 @@ impl SessionService {
         if !status.stdout.is_empty() {
             return Ok(None);
         }
-        let Ok(cfg) = load_config_with_fallback(workdir, worker.config_fallback_dir.as_deref())
-        else {
-            return Ok(None);
-        };
+        let cfg = config_da_sessao(&self.inner.data_dir, &worker)
+            .map_err(|err| crate::error::CoreServiceError::Config(err.to_string()))?;
         let summary = submitted.payload["summary"].as_str().map(str::to_owned);
         let result = core.resume_task_review(task_id.clone(), reason).await?;
         let next = core.get_task(task_id).await?;

@@ -1432,6 +1432,7 @@ async fn execute_reviewer_attempt(
         SESSION_TOKEN_ENV,
     );
     spec.mcp_timeout_secs = params.config.mcp.server_timeout_seconds;
+    spec.approval_timeout_seconds = params.config.policy.approval_timeout_seconds;
     spec.managed_worktree = true;
 
     if let Some((profile, true)) = profile_info {

@@ -46,7 +46,7 @@ pub use sandbox::{
 };
 pub use spec::{
     DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MCP_TIMEOUT_SECS, PRE_EXEC_HOOK_TIMEOUT_SLACK_SECS,
-    SessionSpec, approval_timeout_seconds, pre_exec_hook_timeout_secs,
+    SessionSpec, approval_timeout_seconds, cli_hook_deadline_secs, pre_exec_hook_timeout_secs,
 };
 
 /// Credenciais de harnesses sem adapter próprio (Cursor e Grok), relativas ao `HOME`.

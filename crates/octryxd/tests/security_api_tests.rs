@@ -142,6 +142,7 @@ results = {
     "forbidden": {
         "task.cancel": rpc_call("task.cancel", {"task_id": task_id}),
         "task.resume": rpc_call("task.resume", {"task_id": task_id, "reason": "retry"}),
+        "policy.apply": rpc_call("policy.apply", {"run_id": run_id, "yes": True}),
         "session.kill": rpc_call("session.kill", {"session_id": target_session}),
         "session.attach": rpc_call("session.attach", {"session_id": target_session, "cols": 80, "rows": 24}),
         "system.stop_all": rpc_call("system.stop_all", {}),

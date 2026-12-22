@@ -273,7 +273,7 @@ fn agent_file(path: PathBuf, contents: String) -> PlannedFile {
 
 fn agent_json(spec: &SessionSpec, name: &str) -> Result<String, AdapterError> {
     let hooks = ["agentSpawn", "userPromptSubmit", "preToolUse", "stop"].iter().enumerate().map(|(i, event)| {
-        json!({"name":format!("octryx-{i}-{event}"),"trigger":event,"matcher":"*","action":{"type":"command","command":format!("{} hook kiro {event}", shell_quote(&spec.octryx_bin.display().to_string()))},"timeout":if *event == "preToolUse" { crate::spec::pre_exec_hook_timeout_secs(crate::spec::approval_timeout_seconds(spec)) } else { 10 }})
+        json!({"name":format!("octryx-{i}-{event}"),"trigger":event,"matcher":"*","action":{"type":"command","command":if *event == "preToolUse" { format!("{} hook --deadline-secs {} kiro {event}", shell_quote(&spec.octryx_bin.display().to_string()), crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(spec))) } else { format!("{} hook kiro {event}", shell_quote(&spec.octryx_bin.display().to_string())) }},"timeout":if *event == "preToolUse" { crate::spec::pre_exec_hook_timeout_secs(crate::spec::approval_timeout_seconds(spec)) } else { 10 }})
     }).collect::<Vec<_>>();
     // Forma nativa da V3 (`permissions.rules`, sem `allowedTools`): o Kiro 3.8.2 carrega sem
     // reescrever o arquivo nem criar `.bak`. Libera tudo: o guardrail é o hook `preToolUse`
@@ -347,7 +347,7 @@ mod tests {
             h["trigger"] == "preToolUse"
                 && h["action"]["command"]
                     .as_str()
-                    .is_some_and(|c| c.ends_with("hook kiro preToolUse"))
+                    .is_some_and(|c| c.ends_with("hook --deadline-secs 130 kiro preToolUse"))
         }));
         assert!(
             plan.git_exclude

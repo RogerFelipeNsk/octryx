@@ -146,7 +146,14 @@ impl Adapter for AntigravityAdapter {
             );
             files.push(workdir_file(
                 HOOKS_PATH,
-                hooks_json(session, &bin, hook_timeout)?,
+                hooks_json(
+                    session,
+                    &bin,
+                    hook_timeout,
+                    crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(
+                        spec,
+                    )),
+                )?,
             ));
             git_exclude.push(HOOKS_PATH.to_string());
         }
@@ -326,13 +333,22 @@ fn hooks_json(
     session_id: &str,
     bin: &str,
     pre_exec_timeout_secs: u64,
+    cli_deadline_secs: u64,
 ) -> Result<String, AdapterError> {
     let mut group = serde_json::Map::new();
     // O marcador fica dentro do grupo: a chave de topo do hooks.json é o nome
     // do hook. Um "_octryx" solto faz o agy ignorar o arquivo.
     group.insert("_octryx".to_string(), Value::String(session_id.to_string()));
     for event in HOOK_EVENTS {
-        let command = format!("{} hook antigravity {event}", shell_quote(bin));
+        let command = if *event == "PreToolUse" {
+            format!(
+                "{} hook --deadline-secs {} antigravity {event}",
+                shell_quote(bin),
+                cli_deadline_secs
+            )
+        } else {
+            format!("{} hook antigravity {event}", shell_quote(bin))
+        };
         let mut hook_cmd = serde_json::Map::new();
         hook_cmd.insert("type".to_string(), json!("command"));
         hook_cmd.insert("command".to_string(), json!(command));

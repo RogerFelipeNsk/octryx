@@ -478,15 +478,13 @@ fn hook_pretool_emits_agy_decision_json() {
 }
 
 #[test]
-fn hook_pretool_with_daemon_down_exits_zero_under_two_seconds() {
+fn hook_pretool_with_daemon_down_denies_under_two_seconds() {
     let dir = TempDir::new().unwrap();
     let started = Instant::now();
     let out = run_pretool_hook(dir.path(), "claude-code", "{}");
     let elapsed = started.elapsed();
-    assert!(
-        out.status.success(),
-        "esperado exit 0, stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("daemon indisponível"), "{stderr}");
     assert!(elapsed < Duration::from_secs(2), "hook demorou {elapsed:?}");
 }
