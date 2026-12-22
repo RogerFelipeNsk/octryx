@@ -545,6 +545,7 @@ Notificações injetadas são curtas e **não contêm o conteúdo da mensagem**,
 | `handoff_done(path)` | ✓ | ✓ | | Confirma o handoff durante a pausa ([§13](#13-ciclo-de-vida-da-run-pausa-checkpoint-e-retomada)) |
 | `pause_run()` / `end_run()` | ✓ | | | Pedidos ao Core (usados por `/pause` e `/end`) |
 | `create_task(spec)` / `assign_task(id, agent)` | ✓ | | | Pedidos ao Core |
+| `update_task_base(task_id, base_ref)` | ✓ | | | Move a base dos diffs após merge ou rebase do worker |
 | `spawn_agent(profile, role)` / `stop_agent(id)` | ✓ | | | Pedidos ao Core |
 | `read_screen(agent)` / `send_keys(agent, keys)` | ✓ | | | Controle de terminal (com política) |
 | `type_secret(agent, name)` | ✓ | | | Digita um segredo sem expor o valor ao modelo |
@@ -908,6 +909,7 @@ TOML, em `octryx.toml` no repositório (com override em `~/.config/octryx/`). Fo
 ```toml
 [run]
 max_concurrent = 2
+close_approved_after_minutes = 15
 budget_minutes = 180
 
 [guardrails]
@@ -1197,6 +1199,7 @@ Adapters de protocolo estruturado (ACP, app-server), workflows configuráveis al
 | D42 | **Esperas não perdem a entrega (v0.1.6):** worker agy no sandbox de SO usa `BypassSandbox: true` desde o primeiro comando; limite de uso ou indisponibilidade do revisor não conta como veredito inválido; o Core espera e tenta de novo por até 6 h, sem encerrar o worker nem gastar os limites da task. `task.resume` refaz só a revisão (`review_resumed`, ator humano) se a escalada veio do revisor, os checks passaram no commit entregue e o worktree está igual a ele. `REVIEWING` passa a aceitar `CANCELLED`. Sessão parada em `NeedsAttention` por 10 s, ou muda por 120 s depois de um pedido de arquivo permitido, gera aviso ao humano e ao lead; o Octryx nunca responde ao pedido | Um limite de uso derrubava trabalho pronto e aprovado nos checks, e um pedido de permissão do próprio harness parava o worker sem ninguém saber | Trocar de revisor sozinho; tentar para sempre; responder ao pedido no lugar do humano; liberar a leitura das pastas do harness pelo shell |
 | D43 | **Política protegida contra o agente (v0.1.7):** `octryx hook` nega o uso de tool em qualquer erro, no formato de cada harness; prazos em ordem fixa: aprovação < CLI (`--deadline-secs`, +10 s) < harness (+20 s). O `octryx.toml` do worktree do worker nunca é lido. `[policy]`, `[notify]`, `[agents]` e `[roles]` ficam em `<data_dir>/runs/<run>/config.toml` (0600) desde o início da run; as demais seções seguem lidas ao vivo. Mudança gera `runs.<run>.policy_changed` uma vez por conteúdo; `policy.apply` é ação humana (D30) e vale para sessões abertas depois. | O worker podia trocar a própria política e os comandos que o daemon executa fora do sandbox | Tornar o arquivo só leitura no worktree (quebra checkout e merge); aplicar mudanças ao vivo; liberar o comando sem daemon |
 | D44 | **Ciclo sem rodada perdida (v0.1.7):** `reassigned` reinicia o prazo da rodada, não o total; entrega repetida responde `already_received`; commit igual a `base_commit` é recusado antes da transição; worker ocioso por 120 s com task `IN_PROGRESS` gera mensagem ao lead; o revisor recebe o resultado de `checks.passed` do mesmo commit, limitado e delimitado como dado. | Rodadas gastas sem trabalho novo e worker parado sem ninguém saber | Abrir época nova ao trocar de worker; tratar toda entrega repetida como erro; avisar o humano em vez do lead |
+| D45 | **Falha de infraestrutura não é falha do worker (v0.1.7):** erro do executor de checks tenta de novo uma vez e escala como `checks_unavailable`, sem gastar rodada nem encerrar o worker; `StopFailure` do Claude leva a `idle` com aviso. O lead move a base com `update_task_base`, só para commit alcançável fora da branch do worker. Worker ocioso com task aprovada fecha após `close_approved_after_minutes`, mantendo branch e worktree. | Rodadas e sessões perdidas por erro que o worker não causou; merge da base virava violação de escopo | Contar como check reprovado; recalcular a base sozinho a cada merge; apagar o worktree na aprovação |
 
 ---
 

@@ -152,7 +152,7 @@ Octryx injects slash commands into the lead session and an MCP server (`octryx m
 
 | Role | MCP tools |
 | --- | --- |
-| Lead | `create_task`, `spawn_agent`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `pause_run`, `end_run`, `handoff_done` |
+| Lead | `create_task`, `update_task_base`, `spawn_agent`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `pause_run`, `end_run`, `handoff_done` |
 | Worker | `submit`, `report_progress`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `handoff_done` |
 | Reviewer | none (oneshot, read-only) |
 
@@ -170,7 +170,7 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 | --- | --- |
 | `[agents.<name>]` | `command`, `adapter`, `model`, `effort`, `env_allow`, `sandbox_writable`: one profile per harness or per model; the name is what you type after `octryx`. Extra harness flags go on the command line (`octryx codex -c …`) |
 | `[roles.reviewer]` | `profile`: which harness reviews each delivery |
-| `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run |
+| `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run, `close_approved_after_minutes` (default 15, `0` = never) closes an idle worker after its task is approved |
 | `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
 | `[policy]` | `deny_patterns`, `ask_patterns`, `approval_timeout_seconds`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |

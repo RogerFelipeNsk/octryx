@@ -12,12 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `octryx policy show` and `octryx policy apply [--run <id>] [--yes]` compare the project's `octryx.toml` with the policy a run is using and apply the difference to sessions opened from then on. `apply` is refused from inside an agent session.
 - The lead gets a message when a worker stays idle for 2 minutes with its task still in progress and nothing delivered.
 - The reviewer receives the command, exit code, duration and end of the output of each check.
+- MCP tool `update_task_base` lets the lead move a task's base after the worker merges or rebases onto newer commits, so those changes no longer count as part of the delivery. A commit that exists only in the worker's own branch is refused.
+- A worker that is idle for 15 minutes after its task is approved is closed, and the lead is told. The branch and worktree stay. It is not closed while you are attached to its terminal, after recent typing, or with a message from the lead still to be delivered. Change the time with `[run] close_approved_after_minutes`; `0` turns it off.
+- When Claude Code stops because of an API error, such as a usage limit, the session shows as `idle` with a warning instead of `busy`, and you and the lead are told.
 
 ### Changed
 
 - `[policy]`, `[notify]`, `[agents]` and `[roles]` are fixed when a run starts. If you edit them during a run, the run keeps the previous values and you and the lead are told once per change. The other sections are still read live.
 - When a worker is replaced, the new one gets the full round time (`max_minutes`). The total task time does not change.
 - Submitting a commit that is already being checked or reviewed answers "already received" instead of an error. Submitting the commit the worktree started from is refused and does not use a round.
+- When Octryx itself cannot run the checks, it tries again once and then escalates the task as `checks_unavailable`. It no longer counts as a failed check: no round is used and the worker stays open. `octryx task resume` repeats the checks if the worker is still open and the worktree has not changed.
+- `create_task` refuses a `base_ref` that does not exist in the repository, instead of failing later when the worker starts.
 
 ### Security
 
