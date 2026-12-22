@@ -333,10 +333,10 @@ fn parse_name_status(raw: &[u8]) -> Vec<(char, String)> {
     out
 }
 
-/// Dos `paths`, os que têm o atributo `filter` definido (lido de `source`, se dado).
+/// Dos `paths`, os que têm o atributo `filter` definido (lido só do índice, com `cached`).
 fn filtered_among(
     base: &dyn Fn() -> Command,
-    source: Option<&str>,
+    cached: bool,
     paths: &[String],
     stop_early: bool,
     deadline: Option<Instant>,
@@ -352,8 +352,8 @@ fn filtered_among(
         }
         let mut c = base();
         c.arg("check-attr");
-        if let Some(source) = source {
-            c.arg(format!("--source={source}"));
+        if cached {
+            c.arg("--cached");
         }
         let out = saida(
             c.args(["-z", "filter", "--"]).args(&paths[start..end]),
@@ -383,22 +383,28 @@ fn split_nul(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// A árvore de `commit` tem algum arquivo com o atributo `filter`?
+/// A árvore de `commit` tem algum arquivo com o atributo `filter`? Lê a árvore num índice
+/// temporário: `check-attr --source` só existe a partir do git 2.40.
 pub(crate) fn tree_has_filter_attr(root: &Path, commit: &str) -> Result<bool, String> {
     let deadline = Some(Instant::now() + PRAZO_FILTROS);
-    let listed = saida(
-        cmd(root).args(["ls-tree", "-r", "-z", "--name-only", commit]),
+    let (scratch, _) = Scratch::base(root, deadline)?;
+    let no_indice = || {
+        let mut c = cmd(root);
+        c.args(["-c", "core.splitIndex=false"])
+            .env("GIT_INDEX_FILE", &scratch.index);
+        c
+    };
+    saida(
+        no_indice().args(["read-tree", commit]),
         deadline,
-        "git ls-tree",
+        "git read-tree",
     )?;
-    Ok(!filtered_among(
-        &|| cmd(root),
-        Some(commit),
-        &split_nul(&listed),
-        true,
+    let listed = saida(
+        no_indice().args(["ls-files", "-z"]),
         deadline,
-    )?
-    .is_empty())
+        "git ls-files",
+    )?;
+    Ok(!filtered_among(&no_indice, true, &split_nul(&listed), true, deadline)?.is_empty())
 }
 
 /// Lê o valor de `key` da configuração do repositório, global e de sistema (só o valor: nada
@@ -597,7 +603,7 @@ impl Scratch {
         .filter(|(status, _)| *status != 'D')
         .map(|(_, path)| path)
         .collect();
-        let filtrados = filtered_among(&|| scratch.cmd(), None, &diferentes, false, deadline)?;
+        let filtrados = filtered_among(&|| scratch.cmd(), false, &diferentes, false, deadline)?;
         // Código 1: há entrada desatualizada, que o `diff-files` apontará.
         let out = run_git(
             scratch.cmd().args([
