@@ -1309,14 +1309,27 @@ pub struct ApprovalRequest {
     pub task_id: Option<TaskId>,
     /// Ferramenta do harness (ex.: `Bash`).
     pub tool: String,
-    /// Resumo do comando (dado não confiável, truncado).
+    /// Resumo curto do comando (dado não confiável, truncado, usado em notificações).
     pub summary: String,
+    /// Comando inteiro (dado não confiável), com segredos mascarados e caracteres de controle
+    /// visíveis (`\n`, `\x1b`), limitado a 16 KiB.
+    #[serde(default)]
+    pub command: String,
+    /// `true` quando o comando excedeu 16 KiB e foi cortado; só pode ser negado.
+    #[serde(default)]
+    pub command_truncated: bool,
+    /// Pasta de trabalho onde o comando seria executado.
+    #[serde(default)]
+    pub workdir: String,
     /// Regra da política que pediu aprovação.
     pub rule: Option<String>,
     /// Quando foi aberto.
     pub requested_at: DateTime<Utc>,
-    /// Quando expira (vira negação).
+    /// Quando o hook deixa de esperar (o pedido permanece aberto aguardando decisão).
     pub expires_at: DateTime<Utc>,
+    /// `true` após o prazo do hook vencer, indicando que o agente aguarda decisão humana.
+    #[serde(default)]
+    pub waiting_decision: bool,
 }
 
 /// Resultado de `approval.list`.

@@ -292,7 +292,11 @@ octryx approve appr-1 --note "one-off checkout"
 octryx deny appr-1 --note "stay on the task branch"
 ```
 
-or with `Ctrl-] a` in the launcher (`y` / `n`). With no decision before `approval_timeout_seconds` (default 120), the hook denies. Pause, end of run or end of session also deny outstanding asks.
+or with `Ctrl-] a` in the launcher (`y` / `n`). Each request stores and displays (`approval.list`, `octryx approvals`, and `--json`) the full command with known secrets masked and control characters shown visibly (`\n`, `\x1b`) up to 16 KiB, along with the working directory, matching rule, session, task, and timestamps. Commands above 16 KiB are truncated with a warning and can only be denied; system notifications stay short.
+
+With no decision before `approval_timeout_seconds` (default 120), the hook denies and tells the agent to wait for the runtime message without working around the denial, while the request stays open marked as waiting for a decision. Repeating the exact same command while a request is open denies with the same request ID without duplicating the request or notification. While a worker has an open approval request, its round and total task clocks pause for up to 24 hours.
+
+Deciding an expired request sends a structured runtime message to the agent (`decisão`, `pedido`, `escopo`, `instrução do humano`, `próximo passo`). A late approval creates a single-use grant valid for 30 minutes scoped to the exact session, tool, command bytes (by hash), and working directory; `deny` rules always take precedence. On approval, the human's note is delivered in the hook response when the harness supports it (`antigravity`), and otherwise by runtime message. Open requests are cancelled when the session or run ends, and on daemon restart open requests are marked cancelled with no grants surviving.
 
 The hook waits `approval_timeout_seconds + 10` and the harness allows it 10 seconds more, so the wait does not expire first. If the hook cannot get a decision (daemon stopped or slow, invalid input, no session token), the command is denied.
 
