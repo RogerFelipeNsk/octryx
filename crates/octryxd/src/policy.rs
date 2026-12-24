@@ -14,11 +14,19 @@ const MAX_SUMMARY_CHARS: usize = 200;
 /// Limite de bytes do comando sanitizado exibido em pedidos de aprovação.
 pub const MAX_APPROVAL_COMMAND_BYTES: usize = 16 * 1024;
 
+/// Regex da política: padrão, compilada e se o texto é idêntico a uma regex padrão.
+#[derive(Debug, Clone)]
+struct PolicyRule {
+    pattern: String,
+    re: Regex,
+    is_default: bool,
+}
+
 /// Política compilada de uma sessão a partir de `[policy]` no `octryx.toml`.
 #[derive(Debug, Clone)]
 pub struct CommandPolicy {
-    deny: Vec<(String, Regex)>,
-    ask: Vec<(String, Regex)>,
+    deny: Vec<PolicyRule>,
+    ask: Vec<PolicyRule>,
     destructive_guard: bool,
     undo_checkpoints: bool,
 }
@@ -26,19 +34,25 @@ pub struct CommandPolicy {
 impl CommandPolicy {
     /// Compila todas as regex de `deny_patterns` e `ask_patterns` usando o crate `regex`.
     pub fn compile(cfg: &PolicyConfig) -> Result<Self, String> {
-        let compile_list = |patterns: &[String]| -> Result<Vec<(String, Regex)>, String> {
-            patterns
-                .iter()
-                .map(|pat| {
-                    Regex::new(pat)
-                        .map(|re| (pat.clone(), re))
-                        .map_err(|err| format!("regex inválida na política '{pat}': {err}"))
-                })
-                .collect()
-        };
+        let defaults = PolicyConfig::default();
+        let compile_list =
+            |patterns: &[String], default_list: &[String]| -> Result<Vec<PolicyRule>, String> {
+                patterns
+                    .iter()
+                    .map(|pat| {
+                        Regex::new(pat)
+                            .map(|re| PolicyRule {
+                                pattern: pat.clone(),
+                                re,
+                                is_default: default_list.contains(pat),
+                            })
+                            .map_err(|err| format!("regex inválida na política '{pat}': {err}"))
+                    })
+                    .collect()
+            };
         Ok(Self {
-            deny: compile_list(&cfg.deny_patterns)?,
-            ask: compile_list(&cfg.ask_patterns)?,
+            deny: compile_list(&cfg.deny_patterns, &defaults.deny_patterns)?,
+            ask: compile_list(&cfg.ask_patterns, &defaults.ask_patterns)?,
             destructive_guard: cfg.destructive_guard,
             undo_checkpoints: cfg.undo_checkpoints,
         })
@@ -55,8 +69,19 @@ impl CommandPolicy {
     pub fn evaluate_text(&self, text: &str) -> HookDecision {
         let masked = mask_instruction_reads(text);
         let text = masked.as_str();
-        for (pattern, re) in &self.deny {
-            if re.is_match(text) {
+        // As regex padrão não devem barrar texto apenas citado por `grep`/`git commit -m`.
+        let neutral = destructive::neutralize_for_default_rules(text);
+        let hit = |rule: &PolicyRule| {
+            let target = if rule.is_default {
+                neutral.as_deref().unwrap_or(text)
+            } else {
+                text
+            };
+            rule.re.is_match(target)
+        };
+        for rule in &self.deny {
+            let pattern = &rule.pattern;
+            if hit(rule) {
                 return HookDecision {
                     action: HookAction::Deny,
                     reason: format!("bloqueado pela política ({pattern})"),
@@ -64,8 +89,9 @@ impl CommandPolicy {
                 };
             }
         }
-        for (pattern, re) in &self.ask {
-            if re.is_match(text) {
+        for rule in &self.ask {
+            let pattern = &rule.pattern;
+            if hit(rule) {
                 return HookDecision {
                     action: HookAction::Ask,
                     reason: format!("requer aprovação humana ({pattern})"),
@@ -988,6 +1014,79 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regex_padrao_ignora_texto_citado_por_grep_e_commit() {
+        let policy = CommandPolicy::compile(&PolicyConfig::default()).unwrap();
+        let permitidos = [
+            r#"grep -rn "git reset --hard" docs"#,
+            r#"git commit -m "docs: explica git push""#,
+            r#"git add . && git commit -m "... git push ...""#,
+            "grep -e 'git push' f",
+            "grep --regexp='git push' f",
+            "rg 'git push' src | head -5",
+            "egrep -rn 'sudo|git push' docs | sort | uniq -c",
+            "git commit -am 'git push'",
+            "git commit --message='git push'",
+            "grep -rn -A 2 'git rebase' docs",
+            "grep -- 'git push' f",
+        ];
+        for cmd in permitidos {
+            let d = policy.evaluate_text(cmd);
+            assert_eq!(d.action, HookAction::Allow, "{cmd}: {d:?}");
+        }
+        let negados = [
+            "git push",
+            "grep x f; git push",
+            r#"grep "git push" f | sh"#,
+            r#"echo "git push" | sh"#,
+            r#"grep "$(git push)" f"#,
+            "sh -c 'git push'",
+            "git commit -m x && git push",
+            "grep x ~/.claude/y",
+            r#"git -c alias.commit='!git push' commit -m "git push""#,
+            r#"grep(){ sh -c "$1"; }; grep "git push""#,
+            r#"alias grep='sh -c'; grep "git push""#,
+            r#"grep "git push" f | xargs sh"#,
+            r#"xargs grep "git push""#,
+            r#"find . -exec grep "git push" {} \;"#,
+            r#"eval 'grep "git push" f'"#,
+            "rg --pre 'git push' x f",
+            "grep -f pats 'git push'",
+            "grep 'git push' f | tee out",
+            "grep x f && git commit -m ok && git push",
+            "grep -e x 'git push' f",
+            "grep $OPTS 'git push' f",
+            "grep -r *.md 'git push'",
+            "cat <<EOF\ngrep 'git push' f\nEOF",
+            "FOO=1 grep 'git push' f",
+        ];
+        for cmd in negados {
+            let d = policy.evaluate_text(cmd);
+            assert_eq!(d.action, HookAction::Deny, "{cmd}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn regex_personalizada_continua_vendo_o_comando_inteiro() {
+        let cfg = PolicyConfig {
+            deny_patterns: vec!["git push".into()],
+            ask_patterns: vec![],
+            ..PolicyConfig::default()
+        };
+        let policy = CommandPolicy::compile(&cfg).unwrap();
+        let d = policy.evaluate_text(r#"grep -rn "git push" docs"#);
+        assert_eq!(d.action, HookAction::Deny);
+        let d = policy.evaluate_text(r#"git commit -m "git push""#);
+        assert_eq!(d.action, HookAction::Deny);
+        // Padrão e personalizada juntas: só a padrão é neutralizada.
+        let mut cfg = PolicyConfig::default();
+        cfg.deny_patterns.push("docs".into());
+        let policy = CommandPolicy::compile(&cfg).unwrap();
+        let d = policy.evaluate_text(r#"grep -rn "git reset --hard" docs"#);
+        assert_eq!(d.action, HookAction::Deny);
+        assert_eq!(d.rule.as_deref(), Some("docs"));
+    }
 
     #[test]
     fn classifica_ferramentas_de_arquivo() {

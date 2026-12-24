@@ -52,6 +52,37 @@ const HOME_CREDENTIAL_PATHS: &[&str] = &[
     ".grok",
 ];
 
+/// Opções globais de `docker`/`podman` que levam o valor na palavra seguinte.
+const CONTAINER_GLOBAL_VALUE_OPTS: &[&str] = &[
+    "-H",
+    "--host",
+    "-c",
+    "--context",
+    "--config",
+    "-l",
+    "--log-level",
+    "--tlscacert",
+    "--tlscert",
+    "--tlskey",
+    "--connection",
+    "--url",
+    "--identity",
+    "--root",
+    "--runroot",
+    "--storage-driver",
+    "--storage-opt",
+    "--network-cmd-path",
+    "--cgroup-manager",
+    "--events-backend",
+    "--hooks-dir",
+    "--imagestore",
+    "--conmon",
+    "--runtime",
+    "--runtime-flag",
+    "--tmpdir",
+    "--ssh",
+];
+
 /// Scripts/executores de projeto que não são analisados e seguem o fluxo normal.
 const PROJECT_SCRIPT_TOOLS: &[&str] = &["make", "just", "task"];
 
@@ -1850,8 +1881,21 @@ impl<'a> Evaluator<'a> {
 
     fn eval_container(&mut self, tool: &str, args: &[Word], state: &ShellState) {
         let texts: Vec<String> = args.iter().map(|w| self.word_to_text(w, state)).collect();
+        // Opções globais com valor (`--context x`, `-H x`) antes do subcomando não o escondem.
+        let mut start = 0;
+        while let Some(t) = texts.get(start) {
+            if !t.starts_with('-') {
+                break;
+            }
+            start += if CONTAINER_GLOBAL_VALUE_OPTS.contains(&t.as_str()) {
+                2
+            } else {
+                1
+            };
+        }
         let words: Vec<&str> = texts
             .iter()
+            .skip(start)
             .map(String::as_str)
             .filter(|s| !s.starts_with('-'))
             .collect();
@@ -1860,6 +1904,14 @@ impl<'a> Evaluator<'a> {
                 &format!("{tool} volume rm"),
                 "remove volume de container",
                 words[2..].iter().map(|s| (*s).to_string()).collect(),
+            );
+            return;
+        }
+        if words.len() >= 2 && words[0] == "volume" && words[1] == "prune" {
+            self.record_ask(
+                &format!("{tool} volume prune"),
+                "remove volumes não usados do serviço local",
+                Vec::new(),
             );
             return;
         }
@@ -1872,7 +1924,11 @@ impl<'a> Evaluator<'a> {
             return;
         }
         if words.first() == Some(&"compose") {
-            self.eval_compose_down(&format!("{tool} compose"), &args[1..], state);
+            // `compose` é a primeira palavra sem `-` depois de `start`.
+            let idx = (start..texts.len())
+                .find(|&i| !texts[i].starts_with('-'))
+                .unwrap_or(start);
+            self.eval_compose_down(&format!("{tool} compose"), &args[idx + 1..], state);
         }
     }
 
@@ -2588,7 +2644,10 @@ fn strip_assignment_prefix(word: &Word, prefix_len: usize) -> Word {
             }
         }
     }
-    Word { parts: out }
+    Word {
+        parts: out,
+        span: (0, 0),
+    }
 }
 
 /// Pasta que contém um glob (tudo antes do primeiro componente com metacaractere).
@@ -2781,12 +2840,15 @@ enum WordPart {
 #[derive(Debug, Clone)]
 struct Word {
     parts: Vec<WordPart>,
+    /// Posição (bytes) no texto do script; `(0, 0)` quando a palavra não veio direto do texto.
+    span: (usize, usize),
 }
 
 impl Word {
     fn literal(s: &str) -> Self {
         Self {
             parts: vec![WordPart::Literal(s.to_string())],
+            span: (0, 0),
         }
     }
 
@@ -3390,7 +3452,13 @@ fn parse_word(input: &str, start: usize) -> Result<(Word, usize), String> {
         }
     }
     flush_lit(&mut lit, &mut parts);
-    Ok((Word { parts }, i))
+    Ok((
+        Word {
+            parts,
+            span: (start, i),
+        },
+        i,
+    ))
 }
 
 fn read_var_ref(input: &str, start: usize) -> Result<Option<(String, usize)>, String> {
@@ -3571,7 +3639,403 @@ fn split_word_assignment(word: &Word) -> Option<(String, Word)> {
         }
     }
     parts.extend(word.parts[1..].iter().cloned());
-    Some((name.to_string(), Word { parts }))
+    Some((
+        name.to_string(),
+        Word {
+            parts,
+            span: (0, 0),
+        },
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Neutralização de texto citado para as regex padrão da política.
+// ---------------------------------------------------------------------------
+
+/// Programas para onde a saída de um `grep`/`rg`/`git commit` pode seguir por pipe sem risco.
+const PIPE_SAFE_SINKS: &[&str] = &[
+    "grep", "rg", "head", "tail", "wc", "sort", "uniq", "cat", "less",
+];
+
+/// Opções do `grep`: letras curtas com valor, letras sem valor, longas com valor e sem valor.
+struct SearchOpts {
+    short_value: &'static str,
+    short_flag: &'static str,
+    long_value: &'static [&'static str],
+    long_flag: &'static [&'static str],
+}
+
+const GREP_OPTS: SearchOpts = SearchOpts {
+    short_value: "ABCDdm",
+    short_flag: "abcEFGHhIiLlnoPqRrsTUuVvwxyZz0123456789",
+    long_value: &[
+        "--after-context",
+        "--before-context",
+        "--context",
+        "--devices",
+        "--directories",
+        "--exclude",
+        "--exclude-from",
+        "--exclude-dir",
+        "--include",
+        "--label",
+        "--max-count",
+        "--binary-files",
+        "--group-separator",
+    ],
+    long_flag: &[
+        "--extended-regexp",
+        "--fixed-strings",
+        "--basic-regexp",
+        "--perl-regexp",
+        "--ignore-case",
+        "--no-ignore-case",
+        "--word-regexp",
+        "--line-regexp",
+        "--invert-match",
+        "--count",
+        "--color",
+        "--colour",
+        "--files-with-matches",
+        "--files-without-match",
+        "--only-matching",
+        "--quiet",
+        "--silent",
+        "--no-messages",
+        "--byte-offset",
+        "--with-filename",
+        "--no-filename",
+        "--line-number",
+        "--initial-tab",
+        "--null",
+        "--null-data",
+        "--text",
+        "--recursive",
+        "--dereference-recursive",
+        "--binary",
+        "--line-buffered",
+        "--no-group-separator",
+        "--help",
+        "--version",
+    ],
+};
+
+const RG_OPTS: SearchOpts = SearchOpts {
+    short_value: "ABCdEgjmMrtT",
+    short_flag: "abcFhHiIlLnNopPqsSuUvVwxz.0123456789",
+    long_value: &[
+        "--after-context",
+        "--before-context",
+        "--context",
+        "--max-depth",
+        "--maxdepth",
+        "--glob",
+        "--iglob",
+        "--type",
+        "--type-not",
+        "--type-add",
+        "--type-clear",
+        "--max-count",
+        "--replace",
+        "--threads",
+        "--encoding",
+        "--max-filesize",
+        "--sort",
+        "--sortr",
+        "--colors",
+        "--context-separator",
+        "--field-context-separator",
+        "--field-match-separator",
+        "--path-separator",
+        "--max-columns",
+        "--ignore-file",
+        "--engine",
+        "--dfa-size-limit",
+        "--regex-size-limit",
+    ],
+    long_flag: &[
+        "--fixed-strings",
+        "--ignore-case",
+        "--smart-case",
+        "--case-sensitive",
+        "--word-regexp",
+        "--line-regexp",
+        "--invert-match",
+        "--count",
+        "--count-matches",
+        "--files-with-matches",
+        "--files-without-match",
+        "--only-matching",
+        "--quiet",
+        "--no-messages",
+        "--with-filename",
+        "--no-filename",
+        "--line-number",
+        "--no-line-number",
+        "--column",
+        "--heading",
+        "--no-heading",
+        "--hidden",
+        "--no-ignore",
+        "--no-ignore-vcs",
+        "--no-ignore-parent",
+        "--no-ignore-dot",
+        "--follow",
+        "--multiline",
+        "--multiline-dotall",
+        "--pcre2",
+        "--text",
+        "--binary",
+        "--null",
+        "--null-data",
+        "--json",
+        "--stats",
+        "--vimgrep",
+        "--pretty",
+        "--color",
+        "--unrestricted",
+        "--trim",
+        "--search-zip",
+        "--line-buffered",
+        "--block-buffered",
+        "--crlf",
+        "--no-config",
+        "--byte-offset",
+        "--passthru",
+        "--one-file-system",
+        "--help",
+        "--version",
+    ],
+};
+
+type Edit = (usize, usize, String);
+
+/// Palavra literal pura: uma só parte literal, sem `$` nem crase, com posição conhecida.
+fn pure_literal(word: &Word) -> Option<&str> {
+    let lit = word.as_literal()?;
+    (word.span.1 > word.span.0 && !lit.contains(['$', '`'])).then_some(lit)
+}
+
+/// Palavra não literal que começa por variável pode virar opção: não dá para analisar.
+fn starts_with_var(word: &Word) -> bool {
+    matches!(
+        word.parts.first(),
+        Some(WordPart::Var(_) | WordPart::Subst(_))
+    )
+}
+
+/// Versão do comando para as regex PADRÃO da política: o argumento de padrão de `grep`/`rg` e o
+/// valor de `git commit -m` viram `_`. Devolve `None` (use o texto original) se nada foi
+/// neutralizado ou se o analisador não entende o comando inteiro com segurança.
+#[must_use]
+pub fn neutralize_for_default_rules(command: &str) -> Option<String> {
+    if command.len() > MAX_COMMAND_BYTES || command.contains("<(") || command.contains(">(") {
+        return None;
+    }
+    let nodes = parse_script(command).ok()?;
+    let mut edits: Vec<Edit> = Vec::new();
+    for node in &nodes {
+        let Node::Pipeline(stages) = node else {
+            return None;
+        };
+        let mut cmds: Vec<&SimpleCmd> = Vec::new();
+        for stage in stages {
+            let Stage::Simple(cmd) = stage else {
+                return None;
+            };
+            if !cmd.assignments.is_empty() || !cmd.heredocs.is_empty() {
+                return None;
+            }
+            let has_subst = cmd
+                .argv
+                .iter()
+                .chain(&cmd.redirects)
+                .flat_map(|w| &w.parts)
+                .any(|p| matches!(p, WordPart::Subst(_)));
+            if has_subst {
+                return None;
+            }
+            // Redefinição de programa por função ou alias, ou código montado em tempo de execução.
+            if let Some("function" | "alias" | "unalias" | "eval" | "source" | ".") =
+                cmd.argv.first().and_then(Word::as_literal)
+            {
+                return None;
+            }
+            cmds.push(cmd);
+        }
+        for (idx, cmd) in cmds.iter().enumerate() {
+            let safe_sinks = cmds[idx + 1..].iter().all(|next| {
+                next.argv
+                    .first()
+                    .and_then(Word::as_literal)
+                    .is_some_and(|name| PIPE_SAFE_SINKS.contains(&name))
+            });
+            if safe_sinks && let Some(mut found) = stage_neutralize_edits(cmd) {
+                edits.append(&mut found);
+            }
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut out = command.to_string();
+    let mut limit = usize::MAX;
+    for (start, end, text) in edits {
+        if end > limit || start >= end || !out.is_char_boundary(start) || !out.is_char_boundary(end)
+        {
+            return None;
+        }
+        out.replace_range(start..end, &text);
+        limit = start;
+    }
+    Some(out)
+}
+
+fn stage_neutralize_edits(cmd: &SimpleCmd) -> Option<Vec<Edit>> {
+    let name = cmd.argv.first()?.as_literal()?;
+    let args = &cmd.argv[1..];
+    match name {
+        "grep" | "egrep" | "fgrep" => search_pattern_edits(args, &GREP_OPTS),
+        "rg" => search_pattern_edits(args, &RG_OPTS),
+        "git" => git_commit_message_edits(args),
+        _ => None,
+    }
+}
+
+/// Edições do argumento de padrão de `grep`/`rg` (`-e`, `--regexp` ou o primeiro posicional).
+fn search_pattern_edits(args: &[Word], opts: &SearchOpts) -> Option<Vec<Edit>> {
+    let mut edits = Vec::new();
+    let mut has_explicit = false;
+    let mut positionals: Vec<&Word> = Vec::new();
+    let mut options_done = false;
+    let mut i = 0;
+    while i < args.len() {
+        let word = &args[i];
+        i += 1;
+        let Some(lit) = word.as_literal() else {
+            if starts_with_var(word) {
+                return None;
+            }
+            positionals.push(word);
+            continue;
+        };
+        if options_done || !lit.starts_with('-') || lit == "-" {
+            positionals.push(word);
+        } else if lit == "--" {
+            options_done = true;
+        } else if let Some(long) = lit.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (format!("--{n}"), Some(v)),
+                None => (format!("--{long}"), None),
+            };
+            if name == "--regexp" {
+                has_explicit = true;
+                pure_literal(word)?;
+                if value.is_some() {
+                    edits.push((word.span.0, word.span.1, "--regexp=_".to_string()));
+                } else {
+                    let next = args.get(i)?;
+                    pure_literal(next)?;
+                    edits.push((next.span.0, next.span.1, "_".to_string()));
+                    i += 1;
+                }
+            } else if opts.long_value.contains(&name.as_str()) {
+                if value.is_none() {
+                    args.get(i)?;
+                    i += 1;
+                }
+            } else if !opts.long_flag.contains(&name.as_str()) {
+                return None;
+            }
+        } else {
+            for (pos, ch) in lit.char_indices().skip(1) {
+                let rest_empty = pos + ch.len_utf8() >= lit.len();
+                if ch == 'e' {
+                    has_explicit = true;
+                    pure_literal(word)?;
+                    if rest_empty {
+                        let next = args.get(i)?;
+                        pure_literal(next)?;
+                        edits.push((next.span.0, next.span.1, "_".to_string()));
+                        i += 1;
+                    } else {
+                        let prefix = &lit[..=pos];
+                        edits.push((word.span.0, word.span.1, format!("{prefix}_")));
+                    }
+                    break;
+                } else if opts.short_value.contains(ch) {
+                    if rest_empty {
+                        args.get(i)?;
+                        i += 1;
+                    }
+                    break;
+                } else if !opts.short_flag.contains(ch) {
+                    return None;
+                }
+            }
+        }
+    }
+    if !has_explicit
+        && let Some(first) = positionals.first()
+        && pure_literal(first).is_some()
+    {
+        edits.push((first.span.0, first.span.1, "_".to_string()));
+    }
+    Some(edits)
+}
+
+/// Edições do valor de `-m`/`--message` em `git commit`.
+fn git_commit_message_edits(args: &[Word]) -> Option<Vec<Edit>> {
+    if args.first()?.as_literal()? != "commit" {
+        return None;
+    }
+    let mut edits = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let word = &args[i];
+        i += 1;
+        let Some(lit) = word.as_literal() else {
+            if starts_with_var(word) {
+                return None;
+            }
+            continue;
+        };
+        if lit == "--" {
+            break;
+        }
+        if lit == "--message" {
+            let next = args.get(i)?;
+            i += 1;
+            if pure_literal(next).is_some() {
+                edits.push((next.span.0, next.span.1, "_".to_string()));
+            }
+        } else if lit.starts_with("--message=") {
+            pure_literal(word)?;
+            edits.push((word.span.0, word.span.1, "--message=_".to_string()));
+        } else if lit.starts_with("--") || !lit.starts_with('-') || lit == "-" {
+            // Outras opções longas e posicionais não carregam a mensagem.
+        } else {
+            for (pos, ch) in lit.char_indices().skip(1) {
+                if ch == 'm' {
+                    if pos + 1 >= lit.len() {
+                        let next = args.get(i)?;
+                        i += 1;
+                        if pure_literal(next).is_some() {
+                            edits.push((next.span.0, next.span.1, "_".to_string()));
+                        }
+                    } else {
+                        pure_literal(word)?;
+                        edits.push((word.span.0, word.span.1, format!("{}_", &lit[..=pos])));
+                    }
+                    break;
+                } else if !"aevnsiopqz".contains(ch) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(edits)
 }
 
 // ---------------------------------------------------------------------------
@@ -3684,6 +4148,41 @@ mod tests {
                 sandboxed,
             };
             evaluate_command(cmd, &ctx, &self.git)
+        }
+    }
+
+    #[test]
+    fn docker_podman_volume_prune_e_opcoes_globais_pedem_aprovacao() {
+        let env = Env::new();
+        let pede = [
+            "docker volume prune",
+            "docker volume prune -f",
+            "podman volume prune --force --filter label=x",
+            "docker --context x volume prune",
+            "docker -H ssh://h volume rm y",
+            "docker --context x volume rm y",
+            "podman --connection c volume prune",
+            "podman --url ssh://h --log-level debug volume rm y",
+            "docker --context x system prune",
+            "docker -H h system prune -af",
+            "docker --context x compose down -v",
+            "docker -H h compose -f a.yml down --volumes",
+            "docker --host=h volume prune",
+        ];
+        for cmd in pede {
+            let r = env.eval(cmd, SessionRole::Worker, true);
+            assert!(matches!(r.verdict, DestructiveVerdict::Ask(_)), "{cmd}");
+        }
+        let livre = [
+            "docker volume ls",
+            "docker --context x volume ls",
+            "podman -H h volume inspect y",
+            "docker --context x compose down",
+            "docker --context x ps",
+        ];
+        for cmd in livre {
+            let r = env.eval(cmd, SessionRole::Worker, true);
+            assert!(matches!(r.verdict, DestructiveVerdict::Allow), "{cmd}");
         }
     }
 

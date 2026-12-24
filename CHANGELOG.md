@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An approval request no longer disappears when the hook stops waiting. The command is denied, the request stays open, and the agent gets your decision and note later. A late approval lets that exact action run once in the next 30 minutes, in the same session and folder. `deny` rules still win.
 - The round and task clocks stop while a worker waits for your approval, for up to 24 hours. Repeating the same command does not open another request. Open requests are cancelled when the session or run ends or the daemon restarts.
 - Command policy now also covers Claude Code `NotebookEdit` and third-party MCP tools in every harness. A tool input with a command field is checked as a command, and one with a path is checked as a file (as a write when the tool name says so). MCP tools that delete or move a file in the project also get an undo checkpoint. Octryx's own MCP tools are not checked.
+- `octryx <profile> --help` (or `-h`) prints the launcher help and exits without starting a daemon or a run; `octryx <profile> -- --help` shows the harness help.
 
 ### Changed
 
@@ -45,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Claude Code workers no longer stop at the "Trust this folder?" question of Claude 2.1.356.
+- The default deny and ask patterns no longer block a command only because `grep`/`rg` search for, or `git commit -m` mentions, text like `git push`. Custom patterns still see the whole command.
 
 ### Security
 
@@ -52,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The tool-use hook now denies the command when it cannot get a decision: daemon stopped or slow, invalid JSON, or missing session token. Before, the command went ahead. This applies to leads too: with the daemon stopped, tools covered by the hook are blocked in Octryx sessions.
 - The `octryx.toml` inside a worker's worktree is no longer read. A worker could use it to change its own policy and sandbox, or the commands Octryx runs.
 - Human-only actions (approve, deny, apply policy, pause or end a run, stop all) are now refused for any caller inside an OS sandbox, even if it detached itself from the session's process tree; run them from a terminal outside the sandbox.
+- `docker`/`podman volume prune` asks for approval like `volume rm`, and global options with a value (`--context x`, `-H x`) no longer hide the subcommand.
 
 ## [0.1.6] - 2026-12-22
 
