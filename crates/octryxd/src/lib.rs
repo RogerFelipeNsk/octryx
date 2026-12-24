@@ -20,7 +20,8 @@ pub mod sessions;
 
 pub use daemon::{
     DaemonConfig, DaemonHandle, MAX_UNIX_SOCKET_PATH_BYTES, default_data_dir, start_daemon,
-    start_daemon_with_bus, start_daemon_with_octryx_bin, validate_socket_path,
+    start_daemon_with_bus, start_daemon_with_octryx_bin, start_daemon_with_probe_for_test,
+    validate_socket_path,
 };
 pub use error::CoreServiceError;
 pub use policy::CommandPolicy;

@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - agy sessions in the sandbox start with `--no-server`, so commands never run in agy's shared server, outside the sandbox.
 - The tool-use hook now denies the command when it cannot get a decision: daemon stopped or slow, invalid JSON, or missing session token. Before, the command went ahead. This applies to leads too: with the daemon stopped, tools covered by the hook are blocked in Octryx sessions.
 - The `octryx.toml` inside a worker's worktree is no longer read. A worker could use it to change its own policy and sandbox, or the commands Octryx runs.
+- Human-only actions (approve, deny, apply policy, pause or end a run, stop all) are now refused for any caller inside an OS sandbox, even if it detached itself from the session's process tree; run them from a terminal outside the sandbox.
 
 ## [0.1.6] - 2026-12-22
 

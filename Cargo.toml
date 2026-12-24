@@ -8,6 +8,7 @@ members = [
   "crates/octryx-pty",
   "crates/octryx-adapters",
   "crates/octryx-checks",
+  "crates/octryx-confinement",
 ]
 exclude = ["spikes", "spikes/*"]
 
@@ -26,6 +27,7 @@ octryx-bus = { path = "crates/octryx-bus" }
 octryx-pty = { path = "crates/octryx-pty" }
 octryx-adapters = { path = "crates/octryx-adapters" }
 octryx-checks = { path = "crates/octryx-checks" }
+octryx-confinement = { path = "crates/octryx-confinement" }
 
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }

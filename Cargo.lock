@@ -781,6 +781,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "octryx-confinement"
+version = "0.1.6"
+
+[[package]]
 name = "octryx-core"
 version = "0.1.6"
 dependencies = [
@@ -821,6 +825,7 @@ dependencies = [
  "octryx-adapters",
  "octryx-bus",
  "octryx-checks",
+ "octryx-confinement",
  "octryx-core",
  "octryx-pty",
  "regex",

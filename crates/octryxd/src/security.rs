@@ -161,6 +161,65 @@ pub async fn resolve_caller_session(
     None
 }
 
+/// Sonda da marca de confinamento do kernel (D52). Fica atrás de um trait só para o teste
+/// injetar a resposta; em produção só existe [`OsProbe`] e nada a troca por config ou ambiente.
+pub trait ConfinementProbe: Send + Sync + 'static {
+    /// O processo `pid` está sob um sandbox do SO (ou não dá para verificar).
+    fn is_confined(&self, pid: u32) -> bool;
+
+    /// O processo `pid` ainda existe.
+    fn is_alive(&self, pid: u32) -> bool {
+        process_exists(pid)
+    }
+
+    /// O próprio daemon está confinado: então a marca não distingue ninguém.
+    fn daemon_confined(&self) -> bool {
+        self.is_confined(std::process::id())
+    }
+}
+
+/// Sonda real, baseada em `octryx-confinement`.
+pub struct OsProbe;
+
+impl ConfinementProbe for OsProbe {
+    fn is_confined(&self, pid: u32) -> bool {
+        octryx_confinement::is_confined(pid)
+    }
+}
+
+fn process_exists(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    match nix::sys::signal::kill(Pid::from_raw(raw), None) {
+        Ok(()) => true,
+        Err(err) => err != nix::errno::Errno::ESRCH,
+    }
+}
+
+/// Chamada `HumanAction` sem sessão resolvida deve ser negada? Falha fechada: peer morto é
+/// negado sempre; se o daemon também está confinado a marca não distingue e vale só a árvore.
+#[must_use]
+pub fn confinement_denies(
+    class: Option<MethodClass>,
+    caller_session: Option<&SessionId>,
+    probe: &dyn ConfinementProbe,
+    daemon_confined: bool,
+    peer_pid: u32,
+    confined_at_accept: bool,
+) -> bool {
+    if class != Some(MethodClass::HumanAction) || caller_session.is_some() {
+        return false;
+    }
+    if !probe.is_alive(peer_pid) {
+        return true;
+    }
+    if daemon_confined {
+        return false;
+    }
+    confined_at_accept || probe.is_confined(peer_pid)
+}
+
 /// Classificação estática de um método da Control API (L2).
 ///
 /// Para métodos polimórficos (`run.pause` e `run.end`), retorna [`MethodClass::HumanAction`]
@@ -266,5 +325,89 @@ mod policy_tests {
         assert!(check_caller_access(Some(&sessao), METHOD_CLEAN_APPLY, &params).is_err());
         assert!(check_caller_access(None, METHOD_CLEAN_APPLY, &params).is_ok());
         assert!(check_caller_access(Some(&sessao), METHOD_CLEAN_LIST, &params).is_ok());
+    }
+
+    struct Sonda {
+        confinado: bool,
+        vivo: bool,
+    }
+
+    impl ConfinementProbe for Sonda {
+        fn is_confined(&self, _pid: u32) -> bool {
+            self.confinado
+        }
+        fn is_alive(&self, _pid: u32) -> bool {
+            self.vivo
+        }
+    }
+
+    #[test]
+    fn confinamento_decide_so_acao_humana_sem_sessao() {
+        use MethodClass::{Agent, HumanAction, HumanRead, Public};
+        let sessao = SessionId::new("sessao-teste").unwrap();
+        // (confinado, vivo, daemon confinado, classe) -> nega?
+        let casos = [
+            (true, true, false, HumanAction, true),
+            (false, true, false, HumanAction, false),
+            (true, false, false, HumanAction, true),
+            (false, false, false, HumanAction, true),
+            // Daemon confinado: a marca não distingue, vale a árvore; morto segue negado.
+            (true, true, true, HumanAction, false),
+            (false, true, true, HumanAction, false),
+            (false, false, true, HumanAction, true),
+            // Outras classes nunca passam por esta barreira.
+            (true, true, false, Agent, false),
+            (true, true, false, HumanRead, false),
+            (true, true, false, Public, false),
+            (true, false, false, Agent, false),
+        ];
+        for (confinado, vivo, daemon, classe, nega) in casos {
+            let sonda = Sonda { confinado, vivo };
+            assert_eq!(
+                confinement_denies(Some(classe), None, &sonda, daemon, 1, confinado),
+                nega,
+                "confinado={confinado} vivo={vivo} daemon={daemon} classe={classe:?}"
+            );
+        }
+        // Com sessão resolvida, quem decide é `check_caller_access`.
+        let sonda = Sonda {
+            confinado: true,
+            vivo: true,
+        };
+        assert!(!confinement_denies(
+            Some(HumanAction),
+            Some(&sessao),
+            &sonda,
+            false,
+            1,
+            true
+        ));
+        // Método desconhecido não tem classe.
+        assert!(!confinement_denies(None, None, &sonda, false, 1, true));
+    }
+
+    #[test]
+    fn marca_do_accept_vale_mesmo_se_a_sonda_atual_diz_livre() {
+        let sonda = Sonda {
+            confinado: false,
+            vivo: true,
+        };
+        assert!(confinement_denies(
+            Some(MethodClass::HumanAction),
+            None,
+            &sonda,
+            false,
+            1,
+            true
+        ));
+    }
+
+    #[test]
+    fn processo_proprio_existe_e_filho_reapado_nao() {
+        assert!(process_exists(std::process::id()));
+        let mut filho = std::process::Command::new("true").spawn().unwrap();
+        let pid = filho.id();
+        filho.wait().unwrap();
+        assert!(!process_exists(pid));
     }
 }

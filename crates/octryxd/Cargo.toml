@@ -24,6 +24,7 @@ octryx-bus.workspace = true
 octryx-core.workspace = true
 octryx-adapters.workspace = true
 octryx-checks.workspace = true
+octryx-confinement.workspace = true
 octryx-pty.workspace = true
 regex.workspace = true
 uuid.workspace = true

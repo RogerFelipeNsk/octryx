@@ -1116,6 +1116,8 @@ time.sleep(120)
 struct SecWorld {
     root: TempDir,
     _data: TempDir,
+    /// Pasta em /tmp gravável pelo sandbox do SO (só no cenário com sandbox).
+    _out: Option<TempDir>,
     daemon: DaemonHandle,
     human: RpcClient,
     lead_res: PathBuf,
@@ -1127,7 +1129,21 @@ struct SecWorld {
 
 impl SecWorld {
     async fn new(detached: bool) -> Self {
+        Self::build(detached, false).await
+    }
+
+    /// `os_sandbox`: só o lead sobe, dentro do sandbox real do SO, e o pedido de aprovação sai
+    /// pelo token dele. Arquivos de troca com o agente ficam em /tmp, que o sandbox deixa gravar.
+    async fn build(detached: bool, os_sandbox: bool) -> Self {
         let root = temp_root("octryx-adv-sec-");
+        let out = os_sandbox.then(|| {
+            tempfile::Builder::new()
+                .prefix("oxsec")
+                .tempdir_in("/tmp")
+                .unwrap()
+        });
+        let swap = out.as_ref().map_or(root.path(), |d| d.path()).to_path_buf();
+        let sandbox_mode = if os_sandbox { "os" } else { "none" };
         let data_tmp = temp_data_dir();
         let home = root.path().join("home");
         let repo = root.path().join("repo");
@@ -1142,7 +1158,7 @@ impl SecWorld {
             fs::write(
                 dir.join("octryx.toml"),
                 format!(
-                    "[notify]\ncommand = []\n\n[policy]\napproval_timeout_seconds = 30\nlead_sandbox = \"none\"\nworker_sandbox = \"none\"\n\n[agents.agent_fake]\ncommand = {:?}\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"HOME\", \"TMPDIR\", \"TOK_OUT\", \"GO\", \"RES\", \"RUN_ID\", \"ADV_DATA\", \"ADV_OCTRYX\", \"DETACHED\"]\n",
+                    "[notify]\ncommand = []\n\n[policy]\napproval_timeout_seconds = 30\nlead_sandbox = \"{sandbox_mode}\"\nworker_sandbox = \"{sandbox_mode}\"\n\n[agents.agent_fake]\ncommand = {:?}\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"HOME\", \"TMPDIR\", \"TOK_OUT\", \"GO\", \"RES\", \"RUN_ID\", \"ADV_DATA\", \"ADV_OCTRYX\", \"DETACHED\"]\n",
                     agent.display().to_string()
                 ),
             )
@@ -1160,19 +1176,36 @@ impl SecWorld {
         )
         .await
         .unwrap();
+        #[cfg(target_os = "linux")]
+        if os_sandbox {
+            daemon
+                .sessions()
+                .set_sandbox_exec_path_for_test(Some(PathBuf::from(env!(
+                    "CARGO_BIN_EXE_octryx-sandbox"
+                ))));
+        }
         let mut human = RpcClient::connect(daemon.socket_path()).await;
-        let go = root.path().join("go.txt");
+        let go = swap.join("go.txt");
         fs::write(&go, "").unwrap();
         let run_id = "run-adv-sec-lead";
         let mut tokens = Vec::new();
         let mut results = Vec::new();
-        for (role, dir, id) in [
-            ("lead", &repo, "adv-sec-lead"),
-            ("worker", &wrepo, "adv-sec-worker"),
-        ] {
-            let tok_out = root.path().join(format!("{role}.tok"));
-            let res = root.path().join(format!("{role}.res.json"));
-            let mut env = base_env(&home, &tok_out);
+        let sessions: &[(&str, &PathBuf, &str)] = if os_sandbox {
+            &[("lead", &repo, "adv-sec-lead")]
+        } else {
+            &[
+                ("lead", &repo, "adv-sec-lead"),
+                ("worker", &wrepo, "adv-sec-worker"),
+            ]
+        };
+        for &(role, dir, id) in sessions {
+            let tok_out = swap.join(format!("{role}.tok"));
+            let res = swap.join(format!("{role}.res.json"));
+            let mut env = if os_sandbox {
+                base_env_tmp(&home, &swap, &tok_out)
+            } else {
+                base_env(&home, &tok_out)
+            };
             env.as_object_mut().unwrap().extend(
                 serde_json::json!({
                     "GO": go.display().to_string(),
@@ -1190,15 +1223,18 @@ impl SecWorld {
             results.push(res);
         }
         let frozen = data.join("runs").join(run_id).join("config.toml");
+        // No cenário com sandbox só há o lead: ele também abre o pedido e é o "worker".
+        let last = tokens.len() - 1;
         Self {
             root,
             _data: data_tmp,
+            _out: out,
             daemon,
             human,
             lead_res: results[0].clone(),
-            worker_res: results[1].clone(),
+            worker_res: results[last].clone(),
             go,
-            worker_tok: tokens[1].clone(),
+            worker_tok: tokens[last].clone(),
             frozen,
         }
     }
@@ -1344,16 +1380,38 @@ async fn agent_cannot_approve_deny_or_apply_policy_by_cli_or_api_with_session_to
     w.daemon.shutdown().await.unwrap();
 }
 
-/// Limite documentado em `docs/architecture.md` (modelo de ameaça): um processo que faz `setsid` +
-/// duplo fork perde o `sid` e o `ppid` da sessão antes de chamar o socket e passa por humano.
+/// D52: um processo que faz `setsid` + duplo fork some da árvore da sessão, mas a marca de
+/// sandbox do kernel é herdada: sem sessão e confinado, a ação humana é negada.
+/// Usa o sandbox real do SO; não roda dentro de outro sandbox (o daemon ficaria confinado).
 #[tokio::test]
-#[ignore = "falha conhecida: processo desligado da árvore da sessão (setsid + duplo fork) é tratado como humano e consegue decidir"]
-async fn detached_process_of_the_agent_cannot_decide_either() {
-    let mut w = SecWorld::new(true).await;
+async fn detached_process_of_the_agent_in_os_sandbox_cannot_decide_either() {
+    let w = SecWorld::build(true, true).await;
+    detached_cannot_decide(w).await;
+}
+
+/// Limite documentado em `docs/architecture.md` (D52): sem sandbox do SO (`--no-sandbox`,
+/// `worker_sandbox = "none"`, SO sem suporte) não há marca para herdar e um processo desligado
+/// da árvore (`setsid` + duplo fork) continua passando por humano.
+#[tokio::test]
+#[ignore = "limite conhecido: sem sandbox do SO, processo desligado da árvore da sessão (setsid + duplo fork) é tratado como humano e consegue decidir"]
+async fn detached_process_of_the_agent_without_sandbox_cannot_decide_either() {
+    let w = SecWorld::new(true).await;
+    detached_cannot_decide(w).await;
+}
+
+async fn detached_cannot_decide(mut w: SecWorld) {
     let (id, hook) = open_approval(&mut w).await;
     fs::write(&w.go, &id).unwrap();
-    wait_for_json(&w.lead_res).await;
+    let res = wait_for_json(&w.lead_res).await;
     wait_for_json(&w.worker_res).await;
+    for key in ["api_decide", "api_decide_token", "api_policy_apply"] {
+        assert_eq!(
+            res[key]["error"]["code"],
+            octryx_core::api::ERR_FORBIDDEN,
+            "{key}: {}",
+            res[key]
+        );
+    }
     let decided: Vec<octryx_core::Event> = serde_json::from_value(
         w.human
             .call(

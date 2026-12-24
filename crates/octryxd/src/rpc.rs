@@ -29,7 +29,8 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 use crate::security::{
-    check_caller_access, is_same_uid, read_peer_identity, resolve_caller_session,
+    ConfinementProbe, check_caller_access, confinement_denies, effective_method_class, is_same_uid,
+    read_peer_identity, resolve_caller_session,
 };
 use crate::service::CoreService;
 use crate::sessions::{METHOD_SESSION_METRICS, SessionService};
@@ -149,6 +150,10 @@ pub struct ControlContext {
     pub data_dir: Arc<PathBuf>,
     pub exe_path: Option<PathBuf>,
     pub exe_id: Option<String>,
+    /// Sonda da marca de sandbox do kernel (D52).
+    pub probe: Arc<dyn ConfinementProbe>,
+    /// O daemon está confinado: a marca não distingue ninguém e vale só a árvore de processos.
+    pub daemon_confined: bool,
 }
 
 #[cfg(unix)]
@@ -241,6 +246,8 @@ pub async fn handle_connection(
     }
 
     let caller_session = resolve_caller_session(peer.pid, &ctx.sessions.live_session_pids()).await;
+    // Marca do kernel calculada junto da identidade; é herdada e não some com `setsid`.
+    let confined_at_accept = ctx.probe.is_confined(peer.pid);
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -302,6 +309,38 @@ pub async fn handle_connection(
                 ERR_FORBIDDEN,
                 format!(
                     "método '{}' exige ação humana e não é permitido de dentro de uma sessão de agente",
+                    req.method
+                ),
+                None,
+            );
+            if write_ndjson_line(&mut write_half, &resp).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        // Sem sessão resolvida, "humano" exige processo vivo e fora de qualquer sandbox (D52).
+        // Reavalia na hora da chamada: o peer pode ter morrido deixando o descritor com um filho.
+        if caller_session.is_none()
+            && confinement_denies(
+                effective_method_class(&req.method, &req.params),
+                None,
+                ctx.probe.as_ref(),
+                ctx.daemon_confined,
+                peer.pid,
+                confined_at_accept,
+            )
+        {
+            tracing::warn!(
+                method = %req.method,
+                peer_pid = peer.pid,
+                "ação humana negada: chamador confinado por sandbox ou já encerrado"
+            );
+            let resp = err_response(
+                req.id,
+                ERR_FORBIDDEN,
+                format!(
+                    "método '{}' exige ação humana: rode num terminal fora do sandbox (o chamador está confinado ou já encerrou)",
                     req.method
                 ),
                 None,

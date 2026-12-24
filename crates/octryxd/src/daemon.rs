@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::rpc::{ControlContext, handle_connection};
+use crate::security::{ConfinementProbe, OsProbe};
 use crate::service::CoreService;
 use crate::sessions::SessionService;
 
@@ -110,9 +111,27 @@ pub async fn start_daemon_with_octryx_bin(
     start_daemon_with_octryx_bin_opt(config, Some(octryx_bin)).await
 }
 
+/// Variante para teste com a sonda de confinamento injetada (D52). Produção usa [`OsProbe`].
+#[doc(hidden)]
+pub async fn start_daemon_with_probe_for_test(
+    config: DaemonConfig,
+    octryx_bin: PathBuf,
+    probe: Arc<dyn ConfinementProbe>,
+) -> Result<DaemonHandle> {
+    start_daemon_with_octryx_bin_probe(config, Some(octryx_bin), probe).await
+}
+
 async fn start_daemon_with_octryx_bin_opt(
     config: DaemonConfig,
     octryx_bin: Option<PathBuf>,
+) -> Result<DaemonHandle> {
+    start_daemon_with_octryx_bin_probe(config, octryx_bin, Arc::new(OsProbe)).await
+}
+
+async fn start_daemon_with_octryx_bin_probe(
+    config: DaemonConfig,
+    octryx_bin: Option<PathBuf>,
+    probe: Arc<dyn ConfinementProbe>,
 ) -> Result<DaemonHandle> {
     let socket_path = config.data_dir.join("octryxd.sock");
     validate_socket_path(&socket_path)?;
@@ -124,7 +143,7 @@ async fn start_daemon_with_octryx_bin_opt(
             .with_context(|| format!("falha ao abrir banco '{}'", db_path.display()))?,
     );
 
-    start_daemon_inner(config, bus, clock, octryx_bin).await
+    start_daemon_inner(config, bus, clock, octryx_bin, probe).await
 }
 
 /// Inicializa o daemon com um `EventBus` e `Clock` explícitos (útil em testes).
@@ -133,7 +152,7 @@ pub async fn start_daemon_with_bus(
     bus: Arc<dyn EventBus>,
     clock: Arc<dyn Clock>,
 ) -> Result<DaemonHandle> {
-    start_daemon_inner(config, bus, clock, None).await
+    start_daemon_inner(config, bus, clock, None, Arc::new(OsProbe)).await
 }
 
 async fn start_daemon_inner(
@@ -141,6 +160,7 @@ async fn start_daemon_inner(
     bus: Arc<dyn EventBus>,
     clock: Arc<dyn Clock>,
     octryx_bin: Option<PathBuf>,
+    probe: Arc<dyn ConfinementProbe>,
 ) -> Result<DaemonHandle> {
     let data_dir = config.data_dir;
     let socket_path = data_dir.join("octryxd.sock");
@@ -268,6 +288,13 @@ async fn start_daemon_inner(
         .and_then(octryx_core::api::executable_identity);
     #[cfg(not(unix))]
     let exe_id = None;
+    let daemon_confined = probe.daemon_confined();
+    if daemon_confined {
+        tracing::warn!(
+            "o daemon roda confinado por sandbox (contêiner com no-new-privileges ou outro sandbox): \
+             a marca do kernel não distingue agente de humano; vale só a verificação por árvore de processos"
+        );
+    }
     let ctx = ControlContext {
         service: CoreService::with_clock(Arc::clone(&bus), Arc::clone(&clock)),
         sessions,
@@ -275,6 +302,8 @@ async fn start_daemon_inner(
         data_dir: Arc::new(data_dir),
         exe_path,
         exe_id,
+        probe,
+        daemon_confined,
     };
 
     let sock_for_cleanup = socket_path.clone();
