@@ -519,3 +519,58 @@ fn mcp_and_unknown_profile_do_not_start_octryxd() {
     assert!(!data_dir.join("octryxd.sock").exists());
     assert!(!data_dir.join("octryxd.log").exists());
 }
+
+/// Roda `octryx <perfil> <args>` em pasta vazia, com HOME e data dir temporários.
+fn run_launcher_args(profile: &str, args: &[&str]) -> (std::process::Output, TempDir, PathBuf) {
+    let home = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let data = home.path().join("dados-octryx");
+    let out = Command::new(octryx_bin())
+        .arg("--data-dir")
+        .arg(&data)
+        .arg(profile)
+        .args(args)
+        .current_dir(work.path())
+        .env("HOME", home.path())
+        .env_remove("OCTRYX_DATA_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .expect("rodar octryx");
+    // A pasta de trabalho precisa continuar vazia (nada de octryx.toml nem run).
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+    // Nenhum daemon subiu: o data dir nem chegou a ser criado.
+    assert!(!data.exists(), "data dir não deveria existir");
+    (out, home, data)
+}
+
+#[test]
+fn launcher_help_prints_without_daemon_or_config() {
+    for args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["--resume", "--help"],
+        vec!["--no-sandbox", "-h"],
+        vec!["--model", "opus", "--help"],
+    ] {
+        let (out, _home, _data) = run_launcher_args("claude", &args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for trecho in ["--resume", "--no-sandbox", "octryx claude -- --help", "-- "] {
+            assert!(stdout.contains(trecho), "{args:?} sem '{trecho}': {stdout}");
+        }
+    }
+}
+
+#[test]
+fn launcher_help_is_not_shown_after_double_dash() {
+    // Depois de `--` o argumento é do harness: o launcher segue o fluxo normal. Com um perfil
+    // inexistente ele para antes de falar com qualquer daemon (nunca use `claude` aqui).
+    for args in [vec!["--", "--help"], vec!["--resume", "--", "-h"]] {
+        let (out, _home, _data) = run_launcher_args("perfil-inexistente", &args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("Uso:"), "{args:?}: {stdout}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("perfil desconhecido"), "{args:?}: {stderr}");
+    }
+}

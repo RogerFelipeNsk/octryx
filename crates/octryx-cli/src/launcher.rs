@@ -324,6 +324,37 @@ pub(crate) fn same_workdir(a: &Path, b: &Path) -> bool {
     canon(a) == canon(b)
 }
 
+/// `--help`/`-h` entre os args do perfil, antes de um eventual `--`.
+#[must_use]
+pub(crate) fn wants_launcher_help(extra_args: &[String]) -> bool {
+    extra_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--help" || a == "-h")
+}
+
+/// Texto da ajuda do launcher (`octryx <perfil> --help`).
+#[must_use]
+pub(crate) fn launcher_help(profile: &str) -> String {
+    format!(
+        "Abre um lead com o perfil `{profile}` e anexa o terminal.\n\
+\n\
+Uso: octryx [--no-sandbox] {profile} [--resume [run]] [--no-sandbox] [-- args do harness…]\n\
+\n\
+Opções do launcher:\n\
+  --resume [run], --resume=<run>  retoma um run pausado (sem id, o mais recente desta pasta)\n\
+  --no-sandbox                    abre o lead sem o sandbox do sistema\n\
+  -h, --help                      mostra esta ajuda e sai\n\
+\n\
+Argumentos que o launcher não conhece são repassados ao harness. Para repassar\n\
+algo que colida com as opções acima, ponha depois de `--`:\n\
+  octryx {profile} -- --model opus\n\
+\n\
+Para ver a ajuda do próprio harness:\n\
+  octryx {profile} -- --help\n"
+    )
+}
+
 /// Extrai `--resume` / `--resume=<id>` e `--no-sandbox` dos args extras do launcher.
 /// Após `--`, tudo é repassado sem interpretar.
 #[must_use]
@@ -469,6 +500,10 @@ pub async fn run(
         bail!("informe um perfil (ex.: octryx claude)");
     };
     let extra_args = extra_args.to_vec();
+    if wants_launcher_help(&extra_args) {
+        print!("{}", launcher_help(profile));
+        return Ok(());
+    }
     let (resume, resume_run, no_sandbox_arg, extra_args) = take_launcher_flags(extra_args);
     let no_sandbox = no_sandbox_flag || no_sandbox_arg;
     let resume_run = resume_run
@@ -1004,6 +1039,20 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn help_do_launcher_so_antes_de_double_dash() {
+        let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(wants_launcher_help(&v(&["--help"])));
+        assert!(wants_launcher_help(&v(&["--resume", "-h"])));
+        assert!(wants_launcher_help(&v(&[
+            "--model", "x", "--help", "--", "a"
+        ])));
+        assert!(!wants_launcher_help(&v(&["--", "--help"])));
+        assert!(!wants_launcher_help(&v(&["--resume", "--", "-h"])));
+        assert!(!wants_launcher_help(&v(&["--model", "opus"])));
+        assert!(launcher_help("claude").contains("octryx claude -- --help"));
     }
 
     #[test]
