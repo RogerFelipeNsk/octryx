@@ -173,6 +173,11 @@ impl AttachClient {
     }
 }
 
+/// O arquivo aparece vazio antes de o processo filho gravar nele.
+fn has_content(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
 #[tokio::test]
 async fn session_rpc_methods_errors_and_claude_stop_hook() {
     let data_dir = TempDir::new().unwrap();
@@ -287,7 +292,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
 
     // Aguarda o token ser gravado pelo processo filho
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while !token_dump.exists() && tokio::time::Instant::now() < deadline {
+    while !has_content(&token_dump) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let token = fs::read_to_string(&token_dump).unwrap();
@@ -726,7 +731,7 @@ env_allow = ["PATH", "HOOK_OUT", "OCTRYX_DATA_DIR"]
     assert!(spawn_resp.get("error").is_none(), "{spawn_resp:?}");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !hook_status.exists() && tokio::time::Instant::now() < deadline {
+    while !has_content(&hook_status) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(

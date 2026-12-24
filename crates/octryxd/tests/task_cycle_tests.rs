@@ -653,7 +653,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_NOTIF_OUT"]
     // Aguarda a task passar pelos checks na rodada 2 (REVIEWING/APPROVED após rodada 1 falhar).
     let task_id = TaskId::new("T-CYC-1").unwrap();
     let mut reached_review_or_approved = false;
-    for _ in 0..200 {
+    for _ in 0..650 {
         if let Some(st) = daemon.bus().get_task_state(&task_id).await.unwrap()
             && matches!(st.status, TaskStatus::Reviewing | TaskStatus::Approved)
         {
@@ -663,6 +663,15 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_NOTIF_OUT"]
             break;
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    if !reached_review_or_approved {
+        // Histórico da sessão, para achar a causa quando falha só no CI.
+        let ev = rpc
+            .call("events.list", serde_json::json!({ "limit": 200 }))
+            .await;
+        for e in ev["result"].as_array().into_iter().flatten() {
+            eprintln!("EV {} {} {}", e["ts"], e["subject"], e["payload"]);
+        }
     }
     assert!(
         reached_review_or_approved,
