@@ -185,6 +185,51 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 
 ## Configuration
 
+Run `octryx setup` to choose roles, models, limits and notifications. It writes `~/.config/octryx/config.toml`. Use `octryx setup --project` for the current project. Setup checks the executable paths and runs diagnostics without launching clients, checking login or requesting Keychain access. Changes to an existing file create a private backup alongside it. Keep those backups out of version control.
+
+```sh
+octryx setup --project --yes --lead claude --worker codex --reviewer kiro
+octryx config show
+octryx doctor --no-harness-exec
+```
+
+`config show` labels each field with its source. The project overrides global settings, which override built-in defaults. The loader rejects attempts to relax protected global rules. If no global file exists, a project that supplies its own agents keeps the historical replacement behavior. Review the effective settings before starting a run. Active runs retain their protected configuration snapshot, including strict grants.
+
+### Optional strict profile
+
+The default profile is `standard`. For a project that needs an explicit read list, run the following commands from a human terminal outside a session.
+
+```sh
+octryx sandbox setup
+octryx sandbox check --check 'test -r Cargo.toml'
+octryx sandbox allow read ~/.cargo/registry
+octryx sandbox allow domain index.crates.io
+```
+
+The assistant suggests existing tool directories for Cargo, Node, Gradle, Python and Go. Check each path before confirming. Use `allow write` only for a dedicated directory that the lead or worker can safely modify. The diagnostic uses a disposable home, a read-only project and a system PATH. It only runs commands you supply with `--check`. A successful probe does not establish that a particular authenticated client or build will work. For Node, try `--check 'test -r package.json'`. For Python or Go, check `pyproject.toml` or `go.mod` in the same way. Errors depend on what the command reports.
+
+```toml
+[policy]
+sandbox_profile = "strict"
+
+[sandbox.strict]
+read = []
+write = []
+domains = ["index.crates.io"]
+```
+
+All three lists are required. Strict allows the worktree, necessary Git paths, system tools and selected runtime files. It removes automatic client state grants and uses temporary caches. On macOS it restricts Mach lookups and access to Keychain files. Clients that depend on those services may fail. Do not reset your Keychain to fix a failed login. Strict and proxy mode require the Octryx OS sandbox. A lead using only the native Codex sandbox cannot start in these modes. Use `octryx sessions` to inspect active profiles and `octryx config show` for configured grants. Start a fresh run to apply new permissions.
+
+### Domain approvals and caches
+
+In standard mode, set `isolate_caches = true` under `[policy]` for private temporary build caches. Set `network_domains = ["example.org:443"]` to enable the local HTTP/CONNECT proxy. Omitting this key leaves standard networking unchanged. An empty list starts with no permitted domains. Strict uses `sandbox.strict.domains` within any configured network ceiling. An unqualified host covers ports 80 and 443. Clients must honor the proxy environment variables.
+
+An unlisted destination returns HTTP 403. Check `octryx approvals` for the host and port, then retry after human approval. Grants apply to new connections of the same active run and network policy while its proxy is alive. Each process group gets its own proxy credential. Do not print the environment in logs. Private and reserved destinations remain blocked by the proxy. Checks with `checks_network = "deny"` receive no proxy. Sandboxed checks now start with a limited environment, so builds that rely on daemon environment variables may require changes.
+
+On macOS, Seatbelt limits outbound connections to the loopback proxy and permits the daemon socket for lead and worker. **Linux Landlock restricts TCP by port only** and requires ABI 4 for this feature. Other hosts on that port, UDP and Unix sockets remain outside this restriction. Use an isolated network environment when complete egress control is required.
+
+### Role defaults
+
 You can set default profiles in the project's `octryx.toml`. Both settings are optional.
 
 ```toml
@@ -195,7 +240,7 @@ profile = "codex"
 profile = "kiro"
 ```
 
-In an interactive terminal, run `octryx` with no arguments to see the configured lead and command. Press Enter to cancel or type `s` to start it. Only accept commands you trust. An explicit profile such as `octryx claude` takes precedence. Without a configured lead the CLI still shows help.
+In an interactive terminal, run `octryx` with no arguments to see the configured lead and command. Press Enter to cancel or type `s` to start it. Only accept commands you trust. An explicit profile such as `octryx claude` takes precedence. On first use, the CLI can offer setup.
 
 With a default worker, use `/dispatch <task>` or omit `profile` in the MCP tool `spawn_agent`. The daemon uses the worker profile frozen for this run. `get_playbook` reports it as `default_worker`. An explicit worker profile takes precedence. If neither is present, the daemon asks for a profile before creating a worktree.
 
@@ -208,7 +253,8 @@ With a default worker, use `/dispatch <task>` or omit `profile` in the MCP tool 
 | `[roles.reviewer]` | `profile`: which harness reviews each delivery |
 | `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run, `close_approved_after_minutes` (default 15, `0` = never) closes an idle worker after its task is approved |
 | `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
-| `[policy]` | `deny_patterns`, `ask_patterns`, `destructive_guard`, `undo_checkpoints`, `max_consecutive_denials`, `max_session_denials`, `approval_timeout_seconds`, `lead_sandbox`, `lead_writable`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
+| `[sandbox.strict]` | `read`, `write`, `domains` |
+| `[policy]` | `sandbox_profile`, `network_domains`, `isolate_caches`, `deny_patterns`, `ask_patterns`, `destructive_guard`, `undo_checkpoints`, `max_consecutive_denials`, `max_session_denials`, `approval_timeout_seconds`, `lead_sandbox`, `lead_writable`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
 | `[ui]` | `prefix_key`, `open_workers`, `status_line` |
@@ -439,9 +485,9 @@ What each protection means:
 
 By default, `[policy] lead_sandbox = "os"` wraps the lead with the Octryx OS sandbox (Seatbelt on macOS, Landlock on Linux). `octryx sessions`, `octryx sessions show` and the launcher overlays (`Ctrl-] l` / `Ctrl-] t`) report the active mode as `macos-seatbelt`, `linux-landlock`, `harness` or `none`.
 
-- **Allowed writes:** the repository/worktree root, the common and private Git directories (except `hooks/`, which only macOS can protect), temporary folders, the harness state directories, base and build caches (`.cache`, `Library/Caches`, `.npm`, `.cargo/registry`, `.cargo/git`, `.gradle/*`, `.m2/repository`, `go/pkg/mod`, `.bun/install/cache`, `.yarn/berry/cache`, `Library/pnpm/store`, `.local/share/pnpm/store`), `[agents.<name>] sandbox_writable`, and `[policy] lead_writable`.
+- **Default allowed writes:** the repository/worktree root, the common and private Git directories (except `hooks/`, which only macOS can protect), temporary folders, the harness state directories, base and build caches (`.cache`, `Library/Caches`, `.npm`, `.cargo/registry`, `.cargo/git`, `.gradle/*`, `.m2/repository`, `go/pkg/mod`, `.bun/install/cache`, `.yarn/berry/cache`, `Library/pnpm/store`, `.local/share/pnpm/store`), `[agents.<name>] sandbox_writable`, and `[policy] lead_writable`.
 - **Denied writes:** everything outside those roots, the harness settings in your home (so changing Claude settings from inside a lead does not stick) and, on macOS, the repository's Git `hooks/` directories. Opening a lead with the workdir or Git root at `HOME`, `/` or an ancestor of `HOME` is refused.
-- **Reads and network:** general disk reads (including `~/.ssh` and other sensitive paths) and network access are allowed for the lead; `sandbox_deny_read` and `sandbox_allow_read` do not apply to the lead.
+- **Default reads and network:** general disk reads (including `~/.ssh` and other sensitive paths) and network access are allowed for the lead; `sandbox_deny_read` and `sandbox_allow_read` do not apply to the lead.
 - **`--no-sandbox`:** run `octryx <perfil> --no-sandbox`, `octryx --no-sandbox <perfil>` or `octryx spawn <perfil> --role lead --no-sandbox` to open a single lead run without the Octryx OS sandbox (prints a one-line warning to stderr). The flag is consumed by Octryx; everything after `--` is forwarded untouched to the harness. `--no-sandbox` is refused for workers. Resuming an existing run with the opposite choice fails instead of switching silently, telling you which mode the run uses and how to start a new run.
 - **`lead_writable`:** list extra paths (after expanding `~`) in `[policy] lead_writable` to grant write access to the lead inside the OS sandbox. Set `lead_sandbox = "none"` in `octryx.toml` to disable the lead OS sandbox by default.
 - **Codex lead:** when `codex_lead_sandbox` is `workspace-write` (default) or `read-only`, or when you pass an equivalent Codex flag, the lead stays on Codex's native sandbox (`harness`) because Seatbelt profiles do not nest. With `codex_lead_sandbox = "none"` or `danger-full-access`, Codex enters the Octryx OS sandbox.
@@ -466,7 +512,7 @@ On Linux, Octryx starts each worker, oneshot reviewer and check through `octryx-
 - **How denials work:** Landlock can only allow. Each protected path is excluded by allowing its siblings instead, as they exist when the session starts. A worker cannot create new top-level entries in a folder that contains a protected path. This also applies to a `sandbox_writable` folder that contains a denied read path.
 - **Git:** the worker can write the Git objects, its worktree metadata and its own branch ref. Branches are allowed per folder, so `octryx/worker-a` also allows the other `octryx/*` branches; a branch name without `/` opens all of `refs/heads`. `.git/config`, `.git/hooks`, `refs/heads/main` and `.git/packed-refs.lock` stay protected (Git prints a warning about the lock, the commit still succeeds).
 - **Agent configuration in the worktree:** on macOS the profile denies workers, review and checks writing `octryx.toml`, `octryx-playbook.md`, `.mcp.json`, `.claude/{settings.json,settings.local.json,hooks,agents,commands}`, `.codex`, `.kiro/{settings,hooks,agents}`, `.gemini/settings.json` and `.agents/hooks.json`, and renaming or removing their parent folders. On Linux Landlock cannot deny a subfolder of a writable root without also blocking new files in the worktree root, so the OS does not block these writes. Instead, when a worker delivers, the daemon compares the commit with the task's base and, if it touches any of those paths, opens a request in `octryx approvals` before the checks (approve: continues, for that commit only; deny: the task returns to the worker with your note, same round). The lead cannot decide it. A worker that rewrites the file and reverts it before delivering is not caught on Linux.
-- **Not covered:** the regex rules of the macOS profile, worker/reviewer network, UDP and Unix sockets for checks (with `checks_network = "deny"`, Landlock blocks only TCP `bind` and `connect` and requires ABI 4 / kernel 6.7+), and reads beyond the deny-read list.
+- **Not covered:** the regex rules of the macOS profile, standard worker/reviewer network without a proxy, UDP and Unix sockets for checks (with `checks_network = "deny"`, Landlock blocks only TCP `bind` and `connect` and requires ABI 4 / kernel 6.7+), and reads beyond the deny-read list.
 
 Docker Desktop's shared folders from macOS (`fakeowner`) do not work with Landlock; `scripts/linux/check.sh` copies the tree into the container for that reason.
 
@@ -507,7 +553,7 @@ sandbox_writable = ["~/.my-agent-state"]
 
 `sandbox_allow_read` matches exact paths after expanding `~`, and removes them from both `sandbox_deny_read` and the harness credential denials.
 
-The Seatbelt profile does not restrict network access for workers or the oneshot reviewer, nor CPU use, general disk reads or cloud spend, and it does not cover credentials stored in the macOS Keychain. For task checks only, `checks_network = "deny"` adds `(deny network*)`, blocking all network access including loopback and Unix sockets on macOS (and TCP `bind`/`connect` on Linux with Landlock ABI 4+ / kernel 6.7+, leaving UDP and Unix sockets open). If `checks_network = "deny"` is requested and cannot be enforced (sandbox disabled, unavailable, or Linux kernel without ABI 4), the check does not run and reports why. The OS sandbox limits writes, configured sensitive reads and (when opted in) check network access; it is not a container or a multi-user boundary.
+By default, the Seatbelt profile does not restrict network access for workers or the oneshot reviewer, nor CPU use, general disk reads or cloud spend, and it does not cover credentials stored in the macOS Keychain. For task checks only, `checks_network = "deny"` adds `(deny network*)`, blocking all network access including loopback and Unix sockets on macOS (and TCP `bind`/`connect` on Linux with Landlock ABI 4+ / kernel 6.7+, leaving UDP and Unix sockets open). If `checks_network = "deny"` is requested and cannot be enforced (sandbox disabled, unavailable, or Linux kernel without ABI 4), the check does not run and reports why. The OS sandbox limits writes, configured sensitive reads and (when opted in) check network access; it is not a container or a multi-user boundary.
 
 Add only the extra state folders the harness needs to `sandbox_writable`. Set `worker_sandbox = "none"` to run workers, review and checks without the Octryx OS sandbox.
 

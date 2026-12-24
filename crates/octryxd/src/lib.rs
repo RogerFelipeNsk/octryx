@@ -10,6 +10,7 @@ pub mod error;
 mod git_safe;
 pub mod guardrails;
 pub mod landlock;
+mod network;
 pub mod policy;
 mod resume;
 pub mod rpc;

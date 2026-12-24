@@ -220,6 +220,7 @@ enum SessionSignal {
     Osc(OscSequence),
     Hook(HookEvent, oneshot::Sender<(Option<StateChange>, u64)>),
     FileToolAllowed(String, u64),
+    BackgroundCommandAllowed(u64),
     MessagesConsumed(Vec<EventId>),
     ClientsChanged,
     HumanInput,
@@ -238,6 +239,7 @@ pub(crate) struct ActiveCycleJob {
 }
 
 pub(crate) struct SessionEntry {
+    runtime: Mutex<Option<crate::network::Runtime>>,
     pub(crate) id: SessionId,
     pub(crate) role: SessionRole,
     pub(crate) run_id: Option<RunId>,
@@ -246,6 +248,7 @@ pub(crate) struct SessionEntry {
     pub(crate) pty: OnceLock<Arc<PtySession>>,
     pub(crate) plan: SpawnPlan,
     pub(crate) spec: SessionSpec,
+    session_tmp: Option<PathBuf>,
     pub(crate) adapter: Arc<dyn Adapter + Send + Sync>,
     pub(crate) accepts_input_while_busy: bool,
     pub(crate) trust_entries_to_forget: Vec<TrustEntry>,
@@ -270,6 +273,7 @@ pub(crate) struct SessionEntry {
     pub(crate) state_watch_tx: watch::Sender<SessionState>,
     pub(crate) end_reason_override: Mutex<Option<String>>,
     pub(crate) last_human_input: Mutex<Option<Instant>>,
+    attention_answered: AtomicBool,
     pub(crate) denials: Mutex<crate::denials::DenialState>,
     pub(crate) last_activity_at: Mutex<DateTime<Utc>>,
     pub(crate) activity_notify: Arc<Notify>,
@@ -398,6 +402,7 @@ impl SessionEntry {
     }
 
     fn note_human_input(&self) {
+        self.attention_answered.store(true, Ordering::Release);
         *self
             .last_human_input
             .lock()
@@ -549,6 +554,7 @@ pub(crate) struct SessionServiceInner {
     reviewer_wait_caps: Mutex<WaitCaps>,
     pub(crate) approval_timeout_override: RwLock<Option<Duration>>,
     pub(crate) sandbox_exec_override: RwLock<Option<PathBuf>>,
+    pub(crate) networks: crate::network::Networks,
     pub(crate) approvals: ApprovalQueue,
 }
 
@@ -678,6 +684,7 @@ impl SessionService {
                 reviewer_wait_caps: Mutex::new(HashMap::new()),
                 approval_timeout_override: RwLock::new(None),
                 sandbox_exec_override: RwLock::new(None),
+                networks: Default::default(),
                 approvals: ApprovalQueue::default(),
             }),
         }
@@ -1083,7 +1090,7 @@ impl SessionService {
                     PathBuf::from(DEFAULT_SANDBOX_EXEC)
                 }
             });
-        let (sandbox_plan, sandbox_exec_path, lead_git) = match params.role {
+        let (mut sandbox_plan, sandbox_exec_path, lead_git) = match params.role {
             SessionRole::Lead => {
                 if params.no_sandbox
                     || config.policy.lead_sandbox == octryx_core::LeadSandboxMode::None
@@ -1139,6 +1146,32 @@ impl SessionService {
                 None,
             ),
         };
+        let mut runtime = crate::network::Runtime::start(
+            self,
+            &config,
+            crate::network::Owner {
+                session: session_id.clone(),
+                run: run_id.clone(),
+                task: params.task_id.clone(),
+                role: params.role,
+                workdir: params.workdir.clone(),
+            },
+            sandbox_exec_path.is_some(),
+            false,
+        )
+        .await
+        .map_err(SessionError::SpawnFailed)?;
+        if config.policy.sandbox_profile == octryx_core::SandboxProfile::Strict {
+            let grants = &config.sandbox.strict;
+            sandbox_plan.reason = Some(format!(
+                "strict (leitura={}, escrita={}, domínios={})",
+                grants.read.len(),
+                grants.write.len(),
+                grants.domains.len()
+            ));
+        } else if let Some(domains) = &config.policy.network_domains {
+            sandbox_plan.reason = Some(format!("standard (proxy, domínios={})", domains.len()));
+        }
         let lead_sandbox_active = params.role == SessionRole::Lead && sandbox_exec_path.is_some();
 
         let session_dir = self
@@ -1267,6 +1300,11 @@ impl SessionService {
             allowed_ref.as_deref(),
         );
         let mut inherited_env = build_inherited_env(&params.env);
+        runtime.include_plan(&plan, &spec, &env_map);
+        runtime.apply_env(&mut env_map);
+        let session_tmp = env_map
+            .get("TMPDIR")
+            .and_then(|path| crate::policy::session_tmp_root(Path::new(path)));
         let env_keys: Vec<String> = env_map.keys().cloned().collect();
 
         // Worktree criado com `--no-checkout` (árvore com filtro): falta o checkout inicial.
@@ -1338,7 +1376,7 @@ impl SessionService {
             if sandbox_kind == SandboxKind::Lead {
                 extra_writable.extend(config.policy.lead_writable.iter().cloned());
             }
-            let sandbox_spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
+            let mut sandbox_spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
                 kind: sandbox_kind,
                 workdir: &params.workdir,
                 git,
@@ -1362,6 +1400,7 @@ impl SessionService {
                 deny_network: false,
                 data_dir: &self.inner.data_dir,
             });
+            runtime.apply_spec(&mut sandbox_spec, &config);
             let profile_path = match if sandbox_plan.kind == SessionSandboxKind::LinuxLandlock {
                 write_rules(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
             } else {
@@ -1529,6 +1568,7 @@ impl SessionService {
             .then(|| Duration::from_secs(u64::from(config.run.close_approved_after_minutes) * 60));
         let accepts_input_while_busy = adapter.accepts_input_while_busy();
         let entry = Arc::new(SessionEntry {
+            runtime: Mutex::new(Some(runtime)),
             id: session_id.clone(),
             role: params.role,
             run_id: run_id.clone(),
@@ -1537,6 +1577,7 @@ impl SessionService {
             pty: OnceLock::new(),
             plan: plan.clone(),
             spec: spec.clone(),
+            session_tmp,
             adapter,
             accepts_input_while_busy,
             trust_entries_to_forget,
@@ -1561,6 +1602,7 @@ impl SessionService {
             state_watch_tx,
             end_reason_override: Mutex::new(None),
             last_human_input: Mutex::new(None),
+            attention_answered: AtomicBool::new(false),
             denials: Mutex::new(crate::denials::DenialState::default()),
             last_activity_at: Mutex::new(started_at),
             activity_notify: Arc::new(Notify::new()),
@@ -2759,26 +2801,30 @@ impl SessionService {
                         role: entry.role,
                         sandboxed,
                     };
-                    entry.policy.evaluate_pre_tool_use_with_destructive(
+                    let mut result = entry.policy.evaluate_pre_tool_use_with_destructive(
                         &payload,
                         Some(&token),
                         &ctx,
                         &crate::destructive::SystemGitProbe,
-                    )
+                    );
+                    if entry.role == SessionRole::Worker
+                        && result.0.decision.action != HookAction::Deny
+                        && let Some(deny) = crate::policy::protected_write_denial(
+                            &payload,
+                            &entry.spec.workdir,
+                            &hook_cwd,
+                            entry.session_tmp.as_deref(),
+                        )
+                    {
+                        result.0.decision = deny;
+                    }
+                    result
                 })
                 .await
                 .map_err(|err| {
                     SessionError::InvalidParams(format!("a análise do comando falhou: {err}"))
                 })?
             };
-            // Worker não grava config de agente (F2): negação normal, conta como as demais.
-            if entry.role == SessionRole::Worker
-                && decision_payload.decision.action != HookAction::Deny
-                && let Some(deny) =
-                    crate::policy::protected_write_denial(&raw_payload, &entry.spec.workdir)
-            {
-                decision_payload.decision = deny;
-            }
             // Sessão parada por negações: comando, escrita e MCP de terceiros ficam negados.
             let covered = crate::policy::is_policy_covered_tool(&raw_payload);
             let mut stopped = false;
@@ -2874,6 +2920,15 @@ impl SessionService {
             }
             if final_decision.action == HookAction::Allow && crate::policy::is_file_tool(&tool) {
                 allowed_file_tool = Some(tool);
+            } else if entry.role == SessionRole::Worker
+                && final_decision.action == HookAction::Allow
+                && (tool == "run_command"
+                    || (tool.eq_ignore_ascii_case("bash")
+                        && raw_payload["tool_input"]["run_in_background"] == true))
+            {
+                let _ = entry
+                    .cmd_tx
+                    .send(SessionSignal::BackgroundCommandAllowed(hook_generation));
             }
             Some(final_decision)
         } else {
@@ -5030,8 +5085,10 @@ async fn run_session_supervisor(
     let mut attention_deadline: Option<Instant> = None;
     let mut idle_worker_deadline: Option<Instant> = None;
     let mut idle_worker_notified = false;
+    // O agy não informa o fim de run_command. A autorização só orienta o aviso,
+    // sem alterar o estado da sessão, o prazo ou a contagem de atividade.
+    let mut possible_background_command = false;
     let mut idle_worker_since = Instant::now();
-    let mut attention_since = Instant::now();
     let mut attention_notified = false;
     let mut file_tool_deadline: Option<(Instant, String)> = None;
     let mut reported_turn_failures: HashSet<String> = HashSet::new();
@@ -5075,8 +5132,7 @@ async fn run_session_supervisor(
                     .and_then(|inner| *inner.attention_notice_override.read().ok()?)
                     .map(|v| v.0)
                     .unwrap_or(ATTENTION_NOTICE_AFTER);
-                attention_since = Instant::now();
-                attention_deadline = Some(attention_since + timeout);
+                attention_deadline = Some(Instant::now() + timeout);
                 attention_notified = false;
             }
         } else {
@@ -5202,6 +5258,9 @@ async fn run_session_supervisor(
                     }
                     Some(SessionSignal::Hook(hook_event, reply_tx)) => {
                         hook_generation = hook_generation.wrapping_add(1);
+                        if hook_event.name != "Stop" {
+                            possible_background_command = false;
+                        }
                         file_tool_deadline = None;
                         entry.note_activity(clock.now());
                         let mut newly_captured_native: Option<String> = None;
@@ -5288,7 +5347,10 @@ async fn run_session_supervisor(
                         let delay = weak_inner.upgrade().and_then(|i| *i.attention_notice_override.read().ok()?).map_or(FILE_TOOL_NOTICE_AFTER, |v| v.1);
                         file_tool_deadline = Some((Instant::now() + delay, tool));
                     }
-                    Some(SessionSignal::FileToolAllowed(_, _)) => {}
+                    Some(SessionSignal::BackgroundCommandAllowed(generation)) if generation == hook_generation => {
+                        possible_background_command = true;
+                    }
+                    Some(SessionSignal::FileToolAllowed(_, _) | SessionSignal::BackgroundCommandAllowed(_)) => {}
                     Some(SessionSignal::MessagesConsumed(ids)) => {
                         pending_notifications.retain(|n| !ids.contains(&n.message_id));
                         if pending_notifications.is_empty() && pending_initial_prompt.is_none() {
@@ -5568,7 +5630,12 @@ async fn run_session_supervisor(
                         && matches!(auto_submit_commit(&svc, &task_id, &entry.spec.workdir).await, Ok(None))
                     {
                         let seconds = idle_worker_since.elapsed().as_secs();
-                        svc.publish_runtime_message(lead, Some(&task_id), format!("worker {} da task {} está parado há {} s; pode estar esperando um comando em segundo plano. Pergunte ao worker ou veja com `octryx attach {}`.", entry.id, task_id, seconds, entry.id)).await;
+                        let guidance = if possible_background_command {
+                            "O último comando foi autorizado e pode estar em segundo plano. Confira se terminou"
+                        } else {
+                            "Confira o terminal"
+                        };
+                        svc.publish_runtime_message(lead, Some(&task_id), format!("worker {} da task {} em estado idle há {} s. {guidance} com `octryx attach {}`.", entry.id, task_id, seconds, entry.id)).await;
                     }
                 }
             }
@@ -5576,9 +5643,7 @@ async fn run_session_supervisor(
                 attention_notified = true;
                 // Quem já digitou no terminal viu o pedido: alguns harnesses só mudam de estado
                 // no próximo hook, bem depois da resposta.
-                let answered = entry
-                    .human_input_remaining(attention_since.elapsed())
-                    .is_some();
+                let answered = entry.attention_answered.load(Ordering::Acquire);
                 if current_state == SessionState::NeedsAttention && !answered {
                     let session = entry.id.to_string();
                     let body = format!("sessão {session} parada à espera de resposta no terminal, em geral um pedido de permissão do próprio harness; só o humano responde: `octryx attach {session}`");
@@ -5716,6 +5781,7 @@ async fn run_session_supervisor(
             warn!(session = %entry.id, error = %err, "falha ao remover registro de limpeza de confiança");
         }
     }
+    drop(entry.runtime.lock().expect("session runtime").take());
     if entry.spec.session_dir.exists()
         && let Err(err) = fs::remove_dir_all(&entry.spec.session_dir)
     {
@@ -5989,12 +6055,12 @@ async fn auto_submit_commit(
     let mut args = vec![
         "rev-list".into(),
         "--max-count=1".into(),
-        "HEAD".into(),
+        head.clone(),
         "--not".into(),
         format!("--exclude={branch}"),
         "--branches".into(),
     ];
-    args.extend(state.base_commit);
+    args.extend(state.base_commit.clone());
     let own = git(args).await?;
     if own.is_empty() {
         return Ok(None);
@@ -6004,16 +6070,31 @@ async fn auto_submit_commit(
         .list_task_events(task_id)
         .await
         .map_err(|e| e.to_string())?;
-    let already = events.iter().rev().any(|ev| {
-        ev.subject.as_str().ends_with(".submitted")
-            && ev
-                .payload
-                .get("commit")
-                .and_then(Value::as_str)
-                .is_some_and(|c| c == head)
-    });
-    if already {
-        return Ok(None);
+    let mut first_delivery = true;
+    for event in events
+        .iter()
+        .rev()
+        .filter(|ev| ev.subject.as_str().ends_with(".submitted"))
+    {
+        first_delivery = false;
+        if event.payload.get("commit").and_then(Value::as_str) == Some(head.as_str()) {
+            return Ok(None);
+        }
+    }
+    // Uma correção após revisão pode restaurar a árvore da base de propósito.
+    if first_delivery && let Some(base) = state.base_commit {
+        let trees = git(vec![
+            "rev-parse".into(),
+            format!("{base}^{{tree}}"),
+            format!("{head}^{{tree}}"),
+        ])
+        .await?;
+        let (base_tree, head_tree) = trees
+            .split_once('\n')
+            .ok_or_else(|| "git: resultado inesperado ao comparar árvores".to_string())?;
+        if base_tree == head_tree {
+            return Ok(None);
+        }
     }
     Ok(Some(head))
 }
@@ -6406,6 +6487,11 @@ async fn apply_state_change(
     }
 
     let from = *current_state;
+    // Comece a contar respostas antes de expor o pedido ao terminal. A publicação
+    // assíncrona do evento pode terminar depois que o humano já digitou.
+    if change.state == SessionState::NeedsAttention {
+        entry.attention_answered.store(false, Ordering::Release);
+    }
     *current_state = change.state;
     if change.state == SessionState::Busy
         && entry.pause_instruction_delivered.load(Ordering::Acquire)
@@ -6530,20 +6616,7 @@ pub(crate) fn load_session_config(
     workdir: &Path,
     config_dir: Option<&Path>,
 ) -> Result<OctryxConfig, SessionError> {
-    let path = config_dir.unwrap_or(workdir).join("octryx.toml");
-    match fs::read_to_string(&path) {
-        Ok(raw) => OctryxConfig::from_toml_str(&raw).map_err(|err| {
-            SessionError::SpawnFailed(format!(
-                "octryx.toml inválido em '{}': {err}",
-                path.display()
-            ))
-        }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(OctryxConfig::default()),
-        Err(err) => Err(SessionError::SpawnFailed(format!(
-            "falha ao ler '{}': {err}",
-            path.display()
-        ))),
-    }
+    OctryxConfig::load_project(config_dir.unwrap_or(workdir)).map_err(SessionError::SpawnFailed)
 }
 
 fn build_inherited_env(requested_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {

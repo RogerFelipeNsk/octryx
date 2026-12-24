@@ -50,6 +50,7 @@ fn rules(read: Vec<PathBuf>, write_dirs: Vec<PathBuf>, write_files: Vec<PathBuf>
         write_dirs,
         write_files,
         deny_network: false,
+        proxy_port: None,
     }
 }
 fn system_reads() -> Vec<PathBuf> {
@@ -248,6 +249,10 @@ fn landlock_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_
             &allow_read,
         ),
         deny_network: false,
+        strict: false,
+        proxy_port: None,
+        cache_dir: None,
+        strict_read: Vec::new(),
         data_dir: data.clone(),
     };
     let worker_rules = generate_landlock_rules(&worker_spec).unwrap();
@@ -288,6 +293,25 @@ fn landlock_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_
         String::from_utf8_lossy(&output.stderr)
     );
 
+    // Em strict os diretórios de estado do adapter não liberam credenciais implicitamente.
+    if octryxd::landlock::landlock_supports_tcp() {
+        let strict = SandboxSpec {
+            strict: true,
+            strict_read: vec![neighbor.clone()],
+            cache_dir: Some(scratch.clone()),
+            ..worker_spec
+        };
+        let path = rules_file(&temp, &generate_landlock_rules(&strict).unwrap());
+        let script = format!(
+            "set -e\ncat '{}' >/dev/null\necho ok > '{}/cache'\nif cat '{}'; then exit 43; fi\nexit 0",
+            neighbor.display(),
+            scratch.display(),
+            home.join(".claude/.credentials.json").display()
+        );
+        let output = sh(&path, &script);
+        assert!(output.status.success(), "strict: {output:?}");
+    }
+
     // 2. Checks sem liberações: nega todas as credenciais e padrões, mas lê vizinho.
     let checks_spec = SandboxSpec {
         kind: SandboxKind::Checks,
@@ -300,6 +324,10 @@ fn landlock_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_
         extra_writable: Vec::new(),
         deny_read: resolve_deny_read(SandboxKind::Checks, &home, None, &[], &cfg_deny, &[]),
         deny_network: false,
+        strict: false,
+        proxy_port: None,
+        cache_dir: None,
+        strict_read: Vec::new(),
         data_dir: data,
     };
     let checks_rules = generate_landlock_rules(&checks_spec).unwrap();
@@ -382,9 +410,14 @@ fn landlock_checks_network_allows_and_denies_loopback_tcp() {
         }
     });
 
-    let connect_probe = format!(
-        "python3 -c \"import socket; s = socket.create_connection(('127.0.0.1', {port}), timeout=2); s.close()\""
-    );
+    let probe = |port: u16| {
+        format!(
+            "python3 -c \"import socket; s = socket.create_connection(('127.0.0.1', {port}), timeout=2); s.close()\""
+        )
+    };
+    let connect_probe = probe(port);
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_probe = probe(other.local_addr().unwrap().port());
     let bind_probe =
         "python3 -c \"import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.close()\"";
 
@@ -398,11 +431,20 @@ fn landlock_checks_network_allows_and_denies_loopback_tcp() {
         String::from_utf8_lossy(&allow_out.stderr)
     );
 
+    assert!(sh(&allow_path, &other_probe).status.success());
     let mut deny_rules = allow_rules;
     deny_rules.deny_network = true;
     let deny_path = rules_file(&temp, &deny_rules);
     let deny_connect = sh(&deny_path, &connect_probe);
     let deny_bind = sh(&deny_path, bind_probe);
+    if octryxd::landlock::landlock_supports_tcp() {
+        deny_rules.proxy_port = Some(port);
+        let proxy_path = rules_file(&temp, &deny_rules);
+        let connected = sh(&proxy_path, &connect_probe);
+        assert!(connected.status.success(), "proxy: {connected:?}");
+        assert!(!sh(&proxy_path, &other_probe).status.success());
+        assert!(!sh(&proxy_path, bind_probe).status.success());
+    }
     stop.store(true, Ordering::Release);
     let _ = accept_thread.join();
 

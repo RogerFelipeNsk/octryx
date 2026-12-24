@@ -152,8 +152,7 @@ pub async fn run(client: ControlClient, session_id: String) -> Result<AttachOutc
 pub(crate) fn load_prefix_byte() -> u8 {
     std::env::current_dir()
         .ok()
-        .and_then(|cwd| std::fs::read_to_string(cwd.join("octryx.toml")).ok())
-        .and_then(|raw| OctryxConfig::from_toml_str(&raw).ok())
+        .and_then(|cwd| OctryxConfig::load_project(&cwd).ok())
         .and_then(|cfg| parse_prefix_key(&cfg.ui.prefix_key))
         .unwrap_or(0x1d)
 }

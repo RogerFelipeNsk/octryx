@@ -14,6 +14,8 @@ name = "octryx-sandbox"
 path = "src/bin/octryx-sandbox.rs"
 
 [dependencies]
+tempfile.workspace = true
+octryx-netproxy = { path = "../octryx-netproxy" }
 nix.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
@@ -38,7 +40,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

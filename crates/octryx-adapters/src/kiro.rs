@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use serde_json::json;
 use std::time::Duration;
@@ -114,13 +115,17 @@ impl Adapter for KiroAdapter {
     fn detector(&self, spec: &SessionSpec) -> Box<dyn StateDetector> {
         let fallback = crate::generic::GenericAdapter::new(
             "kiro-cli",
-            r"›\s+ask a question or describe a task",
+            KIRO_PROMPT.as_str(),
             None,
             Duration::from_secs(2),
         )
         .expect("static Kiro detector pattern")
         .detector(spec);
-        Box::new(Deduping::new(KiroDetector { fallback }))
+        Box::new(Deduping::new(KiroDetector {
+            fallback,
+            awaiting_permission: false,
+            exited: false,
+        }))
     }
     fn hook_output(&self, event: &str, decision: Option<&HookDecision>) -> HookOutput {
         if !event.eq_ignore_ascii_case("preToolUse") {
@@ -214,20 +219,71 @@ impl Adapter for KiroAdapter {
     }
 }
 
+static KIRO_PROMPT: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"›\s+ask a question or describe a task").expect("prompt do Kiro")
+});
+
+// Um log de tool_call_approval ou um erro de permissão por si só não é um pedido.
+// Procure as duas opções do menu perto do rodapé, sem gravar o texto da tela.
+fn permission_menu(screen: &dyn ScreenView) -> bool {
+    static OPTIONS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?im)^[^\p{L}\n]*allow once\b[^\n]*(?:\n[^\n]*){0,3}\n[^\p{L}\n]*(?:deny|reject)\b",
+        )
+        .expect("opções de permissão do Kiro")
+    });
+    let (_, rows) = screen.size();
+    let footer = (rows.saturating_sub(8)..rows)
+        .map(|row| screen.row_text(row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    OPTIONS.is_match(&footer) && !KIRO_PROMPT.is_match(&footer)
+}
+
 struct KiroDetector {
+    awaiting_permission: bool,
+    exited: bool,
     fallback: Box<dyn StateDetector>,
 }
 impl StateDetector for KiroDetector {
     fn on_output(&mut self, b: &[u8]) -> Option<StateChange> {
+        if self.awaiting_permission {
+            return None;
+        }
         self.fallback.on_output(b)
     }
     fn on_osc(&mut self, o: &OscSequence) -> Option<StateChange> {
         self.fallback.on_osc(o)
     }
     fn on_screen(&mut self, s: &dyn ScreenView) -> Option<StateChange> {
-        self.fallback.on_screen(s)
+        if self.exited {
+            return None;
+        }
+        if permission_menu(s) {
+            self.awaiting_permission = true;
+            return Some(StateChange {
+                state: SessionState::NeedsAttention,
+                source: StateSource::Screen,
+                detail: "Kiro aguarda permissão para uma ferramenta".into(),
+            });
+        }
+        let was_waiting = std::mem::take(&mut self.awaiting_permission);
+        self.fallback.on_screen(s).or_else(|| {
+            was_waiting.then(|| StateChange {
+                state: if KIRO_PROMPT.is_match(&s.text()) {
+                    SessionState::Idle
+                } else {
+                    SessionState::Busy
+                },
+                source: StateSource::Screen,
+                detail: "Pedido de permissão do Kiro fechado".into(),
+            })
+        })
     }
     fn on_hook(&mut self, e: &crate::hook::HookEvent) -> Option<StateChange> {
+        if self.exited {
+            return None;
+        }
         let state = match e.name.to_ascii_lowercase().as_str() {
             // `agentSpawn` chega no primeiro turno, depois do prompt (medido no 3.8.2): não
             // é sinal de ociosidade.
@@ -235,6 +291,7 @@ impl StateDetector for KiroDetector {
             "userpromptsubmit" => SessionState::Busy,
             _ => return None,
         };
+        self.awaiting_permission = false;
         Some(StateChange {
             state,
             source: StateSource::Hook,
@@ -242,9 +299,13 @@ impl StateDetector for KiroDetector {
         })
     }
     fn on_silence(&mut self, d: Duration) -> Option<StateChange> {
+        if self.awaiting_permission {
+            return None;
+        }
         self.fallback.on_silence(d)
     }
     fn on_exit(&mut self, c: Option<i32>) -> Option<StateChange> {
+        self.exited = true;
         self.fallback.on_exit(c)
     }
 }
@@ -466,6 +527,56 @@ mod tests {
                 ))
             ]
         );
+    }
+
+    #[test]
+    fn kiro_permission_menu_requires_choices_and_recovers_when_closed() {
+        struct Screen(&'static str);
+        impl ScreenView for Screen {
+            fn size(&self) -> (u16, u16) {
+                (80, self.0.lines().count().try_into().unwrap())
+            }
+            fn row_text(&self, row: u16) -> String {
+                self.0.lines().nth(usize::from(row)).unwrap_or("").into()
+            }
+            fn cursor(&self) -> (u16, u16) {
+                (0, 0)
+            }
+        }
+        let mut detector = KiroAdapter.detector(&spec(Path::new("/tmp/example")));
+        let log = Screen("tool_call_approval: Permission denied\nAllow once");
+        assert_eq!(detector.on_screen(&log).unwrap().state, SessionState::Busy);
+        let menu = Screen("fs_write\n❯ 1. Allow once\n  2. Always allow\n  3. Deny");
+        assert_eq!(
+            detector.on_screen(&menu).unwrap().state,
+            SessionState::NeedsAttention
+        );
+        assert!(detector.on_screen(&menu).is_none());
+        assert!(detector.on_output(b"spinner").is_none());
+        assert!(detector.on_silence(Duration::from_secs(60)).is_none());
+        assert_eq!(
+            detector.on_screen(&Screen("Working")).unwrap().state,
+            SessionState::Busy
+        );
+        assert_eq!(
+            detector.on_screen(&menu).unwrap().state,
+            SessionState::NeedsAttention
+        );
+        let prompt = Screen("Allow once\nDeny\n› ask a question or describe a task");
+        assert_eq!(
+            detector.on_screen(&prompt).unwrap().state,
+            SessionState::Idle
+        );
+        assert_eq!(
+            detector.on_screen(&menu).unwrap().state,
+            SessionState::NeedsAttention
+        );
+        assert_eq!(
+            detector.on_screen(&prompt).unwrap().state,
+            SessionState::Idle
+        );
+        detector.on_exit(Some(0));
+        assert!(detector.on_screen(&menu).is_none());
     }
 
     #[test]

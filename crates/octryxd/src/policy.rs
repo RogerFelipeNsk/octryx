@@ -846,18 +846,90 @@ pub(crate) fn is_policy_covered_tool(payload: &Value) -> bool {
 const PROTECTED_WRITE_REASON: &str =
     "configuração de agente é protegida; descreva a mudança ao lead";
 
-/// Nega `Write`/`Edit` (e equivalentes) do worker em caminho protegido do worktree, antes de o
-/// SO devolver só um erro de permissão. `None` para o que não é escrita ou não é protegido.
-pub(crate) fn protected_write_denial(payload: &Value, workdir: &Path) -> Option<HookDecision> {
-    let (tool, input) = extract_tool_and_input(payload);
-    let lower = tool.to_ascii_lowercase();
-    if !(is_write_tool(&lower) || matches!(lower.as_str(), "fs_write" | "str_replace")) {
+/// Resolve links antes de interpretar `..`, aceitando arquivos e pastas ainda por criar.
+/// Um link quebrado ou erro de acesso impede confirmar o destino.
+fn write_destination(path: &Path) -> Option<std::path::PathBuf> {
+    let mut ancestor = path;
+    while let Err(err) = ancestor.symlink_metadata() {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return None;
+        }
+        ancestor.file_name()?;
+        ancestor = ancestor.parent()?;
+    }
+    Some(
+        ancestor
+            .canonicalize()
+            .ok()?
+            .join(path.strip_prefix(ancestor).ok()?),
+    )
+}
+
+/// Fixa a raiz efetiva antes de iniciar o worker. Não autoriza temporários globais.
+pub(crate) fn session_tmp_root(path: &Path) -> Option<std::path::PathBuf> {
+    if !path.is_absolute() {
         return None;
     }
-    let (Some(target), _) = extract_evaluable_and_summary(&tool, input) else {
+    let root = path.canonicalize().ok()?;
+    if !root.is_dir()
+        || root.parent().is_none()
+        || ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]
+            .iter()
+            .any(|shared| root == Path::new(shared))
+    {
         return None;
-    };
-    let target = Path::new(target.trim());
+    }
+    Some(root)
+}
+
+/// No hook do worker, o Kiro só pode escrever no worktree e no TMPDIR efetivo da sessão.
+/// A lista de temporários de comandos inclui também /tmp e não serve para esse controle.
+pub(crate) fn protected_write_denial(
+    payload: &Value,
+    workdir: &Path,
+    cwd: &Path,
+    session_tmp: Option<&Path>,
+) -> Option<HookDecision> {
+    let (tool, input) = extract_tool_and_input(payload);
+    let lower = tool.to_ascii_lowercase();
+    if matches!(lower.as_str(), "fs_write" | "str_replace") {
+        let deny = Some(HookDecision {
+            action: HookAction::Deny,
+            reason: "Use o worktree ou o TMPDIR da sessão. Evite o /tmp compartilhado.".into(),
+            rule: Some("worker_write_scope".into()),
+        });
+        let Some(path) = input
+            .and_then(|obj| obj.get("path"))
+            .and_then(Value::as_str)
+        else {
+            return deny;
+        };
+        if path.trim().is_empty() || path.starts_with(['~', '$']) {
+            return deny;
+        }
+        let absolute = workdir.join(cwd).join(path);
+        let (Ok(root), Some(dest)) = (workdir.canonicalize(), write_destination(&absolute)) else {
+            return deny;
+        };
+        if let Some(protected) = protected_path_denial(&absolute, workdir) {
+            return Some(protected);
+        }
+        if dest.starts_with(&root) && dest != root {
+            return protected_path_denial(&dest, &root);
+        }
+        if session_tmp.is_some_and(|tmp| dest.starts_with(tmp) && dest != tmp) {
+            return None;
+        }
+        return deny;
+    }
+    if !is_write_tool(&lower) {
+        return None;
+    }
+    let (target, _) = extract_evaluable_and_summary(&tool, input);
+    protected_path_denial(Path::new(target?.trim()), workdir)
+}
+
+fn protected_path_denial(target: &Path, workdir: &Path) -> Option<HookDecision> {
     let relative = if target.is_absolute() {
         let resolved = workdir.canonicalize().ok();
         target
@@ -1296,7 +1368,10 @@ mod tests {
 
     #[test]
     fn protected_write_denial_covers_relative_absolute_and_each_tool() {
-        let wd = Path::new("/tmp/octryx-f2-wd");
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        std::fs::create_dir(wd.join("src")).unwrap();
+        let config = wd.join(".codex/config.toml");
         for (tool, key) in [
             ("Write", "file_path"),
             ("Edit", "file_path"),
@@ -1308,11 +1383,13 @@ mod tests {
                 "octryx.toml",
                 "./.claude/hooks/x.sh",
                 "src/../.mcp.json",
-                "/tmp/octryx-f2-wd/.codex/config.toml",
+                config.to_str().unwrap(),
             ] {
                 let d = protected_write_denial(
                     &serde_json::json!({"tool_name":tool,"tool_input":{key:target}}),
                     wd,
+                    wd,
+                    None,
                 )
                 .unwrap_or_else(|| panic!("{tool} {target}"));
                 assert_eq!(d.action, HookAction::Deny);
@@ -1328,9 +1405,74 @@ mod tests {
         ] {
             let payload = serde_json::json!({"tool_name":tool,"tool_input":{"file_path":target,"command":target}});
             assert!(
-                protected_write_denial(&payload, wd).is_none(),
+                protected_write_denial(&payload, wd, wd, None).is_none(),
                 "{tool} {target}"
             );
+        }
+    }
+
+    #[test]
+    fn kiro_worker_write_scope_uses_hook_cwd_and_session_tmp() {
+        let base = tempfile::tempdir().unwrap();
+        let work = base.path().join("work");
+        let tmp = base.path().join("tmp");
+        let sub = work.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        let root = session_tmp_root(&tmp).unwrap();
+        for shared in ["/", "/tmp", "/var/tmp", "relative"] {
+            assert!(session_tmp_root(Path::new(shared)).is_none());
+        }
+        for tool in ["fs_write", "str_replace"] {
+            let check = |path: &Path, temp| {
+                let payload = serde_json::json!({"tool_name":tool,"tool_input":{"path":path}});
+                protected_write_denial(&payload, &work, &sub, temp)
+            };
+            for path in [
+                work.join("new/file"),
+                "../lib.rs".into(),
+                tmp.join("new/file"),
+            ] {
+                assert!(check(&path, Some(&root)).is_none(), "{path:?}");
+            }
+            for path in [
+                "/tmp/example-fixture.kt".into(),
+                "../../outside".into(),
+                base.path().join("work2/file"),
+                tmp.join("../file"),
+                tmp.clone(),
+                "~/file".into(),
+                "".into(),
+            ] {
+                let decision = check(&path, Some(&root)).unwrap();
+                assert_eq!(decision.action, HookAction::Deny, "{path:?}");
+                assert_eq!(decision.rule.as_deref(), Some("worker_write_scope"));
+            }
+            assert!(check(&tmp.join("file"), None).is_some());
+            let payload = serde_json::json!({"tool_name":tool,"tool_input":{}});
+            assert!(protected_write_denial(&payload, &work, &sub, Some(&root)).is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kiro_worker_write_scope_resolves_links_before_parent_components() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let work = base.path().join("work");
+        std::fs::create_dir_all(work.join(".codex")).unwrap();
+        symlink(base.path(), work.join("outside")).unwrap();
+        symlink(base.path().join("missing"), work.join("broken")).unwrap();
+        symlink(work.join(".codex"), work.join("alias")).unwrap();
+        for path in [
+            "outside/new/file",
+            "outside/../file",
+            "broken/new",
+            "alias/config.toml",
+        ] {
+            let payload = serde_json::json!({"tool_name":"fs_write","tool_input":{"path":path}});
+            let decision = protected_write_denial(&payload, &work, &work, None).unwrap();
+            assert_eq!(decision.action, HookAction::Deny, "{path}");
         }
     }
 

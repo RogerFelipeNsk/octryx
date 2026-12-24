@@ -401,6 +401,10 @@ pub(crate) fn sandbox_spec_for_worker(input: WorkerSandboxSpecInput<'_>) -> Sand
         extra_writable,
         deny_read,
         deny_network: input.kind == SandboxKind::Checks && input.deny_network,
+        strict: false,
+        proxy_port: None,
+        cache_dir: None,
+        strict_read: Vec::new(),
         data_dir: input.data_dir.to_path_buf(),
     }
 }

@@ -28,7 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+    # Em reexecuções, use a fila Intel do mesmo macOS. Mantenha a suíte completa.
+    runs-on: ${{ matrix.os == 'macos-26' && github.run_attempt > 1 && 'macos-26-intel' || matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,8 +53,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-nodebug-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-nodebug-${{ env.RUST_TOOLCHAIN }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-nodebug-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-nodebug-${{ env.RUST_TOOLCHAIN }}-
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
