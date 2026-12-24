@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-24
+
 ### Added
 
 - Destructive-command guard (`[policy] destructive_guard`, on by default): command hooks read the structure of shell commands and deny, ask or allow according to what would be deleted. It complements the patterns and the OS sandbox and replaces neither.
@@ -33,7 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Projects that use Git filters such as Git LFS now get a worker worktree with the real file contents: the initial checkout runs with the filters inside the worker's OS sandbox (120 s limit, worktree removed and error returned on failure), `octryx clean` and resume compare filtered files with the index instead of always calling them changed, and the user's `post-checkout` hook stays disabled on `worktree add`.
 - Git commands run by the daemon no longer execute filters, hooks or an fsmonitor configured in the repository.
-
 - The default `ask_patterns` no longer include the generic `rm -r` pattern, now covered by `destructive_guard`. Existing `octryx.toml` files are unchanged, and the `rm` deny pattern stays.
 - The lead now runs inside an OS sandbox by default. It can write in the project, its Git directory, temporary folders, build caches and the harness state, but not in the rest of your home or in other projects. Reads and network stay open. Use `--no-sandbox` for one run, `[policy] lead_writable` for extra folders or `lead_sandbox = "none"` to turn it off. Codex leads keep Codex's own sandbox.
 - `worker_sandbox = "auto"` now refuses to start workers, the reviewer and checks when the OS sandbox is unavailable, instead of continuing unsandboxed. To go back to running without the OS sandbox, set `worker_sandbox = "none"` in `octryx.toml`.
@@ -171,7 +172,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.5...v0.1.7
+[0.1.5]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.1...v0.1.2
