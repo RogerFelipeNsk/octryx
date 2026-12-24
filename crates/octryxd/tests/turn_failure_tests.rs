@@ -472,7 +472,7 @@ async fn worker_stop_failure_notifies_lead_and_suppresses_idle_warning() {
         .filter(|e| {
             e.event.payload["body"]
                 .as_str()
-                .is_some_and(|b| b.contains("parado há"))
+                .is_some_and(|b| b.contains("em estado idle há"))
         })
         .collect();
     assert!(idle_msgs.is_empty(), "{idle_msgs:?}");
@@ -622,7 +622,7 @@ async fn worker_stop_failure_still_auto_submits_existing_commit() {
         !msgs.iter().any(|e| {
             e.event.payload["body"]
                 .as_str()
-                .is_some_and(|b| b.contains("parado há"))
+                .is_some_and(|b| b.contains("em estado idle há"))
         }),
         "não deveria avisar ociosidade após StopFailure: {msgs:?}"
     );

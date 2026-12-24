@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Opt-in strict profiles, guided sandbox diagnostics, explicit path grants and isolated build caches.
 - Local HTTP and CONNECT proxy with scoped credentials and human domain approvals. Linux restricts TCP ports only.
 
+### Fixed
+
+- Skip automatic first deliveries with an unchanged tree when the task has a known base.
+- Check worker file tool destinations against the worktree and effective temporary directory for Kiro.
+- Explain possible background activity in idle notices and suggest fictional test data in sensitive scan feedback.
+
 ### Changed
 
 - Sandboxed checks use a limited environment. Review builds that used daemon environment variables.

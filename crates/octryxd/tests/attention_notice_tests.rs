@@ -191,6 +191,23 @@ async fn scenario(case: u8) {
     .await;
     hook(&mut rpc, &worker, "UserPromptSubmit", json!({})).await;
     if case >= 6 {
+        if case >= 11 {
+            let payload = if case == 11 {
+                json!({"toolCall":{"name":"run_command","args":{"CommandLine":"pwd"}}})
+            } else {
+                json!({"tool_name":"Bash","tool_input":{"command":"pwd","run_in_background":true}})
+            };
+            hook(&mut rpc, &worker, "PreToolUse", payload).await;
+            if case == 13 {
+                hook(
+                    &mut rpc,
+                    &worker,
+                    "PostToolUse",
+                    json!({"tool_name":"Bash"}),
+                )
+                .await;
+            }
+        }
         if case == 10 {
             let worktree = Path::new(spawned["worktree"].as_str().unwrap());
             fs::write(worktree.join("base"), "alterado").unwrap();
@@ -243,7 +260,14 @@ async fn scenario(case: u8) {
                 .iter()
                 .filter(|event| {
                     event.event.payload["body"].as_str().is_some_and(|body| {
-                        body.contains("parado há")
+                        if body.contains("em estado idle há") {
+                            assert_eq!(
+                                body.contains("pode estar em segundo plano"),
+                                matches!(case, 11 | 12),
+                                "{body}"
+                            );
+                        }
+                        body.contains("em estado idle há")
                             && body.contains("TASK-A")
                             && body.contains(&worker_id)
                     })
@@ -252,7 +276,10 @@ async fn scenario(case: u8) {
         };
         let filter = SubjectFilter::parse("msgs.lead-test").unwrap();
         let events = daemon.bus().list(&filter, Some(1), 100).await.unwrap();
-        assert_eq!(count(events), usize::from(case == 6 || case == 8));
+        assert_eq!(
+            count(events),
+            usize::from(case == 6 || case == 8 || case >= 11)
+        );
         if case == 8 {
             hook(&mut rpc, &worker, "UserPromptSubmit", json!({})).await;
             hook(&mut rpc, &worker, "Stop", json!({})).await;
@@ -263,7 +290,11 @@ async fn scenario(case: u8) {
         let events = daemon.bus().list(&filter, Some(1), 100).await.unwrap();
         assert_eq!(
             count(events),
-            if case == 8 { 2 } else { usize::from(case == 6) }
+            if case == 8 {
+                2
+            } else {
+                usize::from(case == 6 || case >= 11)
+            }
         );
         daemon.shutdown().await.unwrap();
         return;
@@ -379,4 +410,19 @@ async fn pausa_suprime_aviso_ocioso() {
 #[tokio::test]
 async fn task_entregue_nao_gera_aviso_ocioso() {
     scenario(10).await;
+}
+
+#[tokio::test]
+async fn aviso_ocioso_orienta_conferir_run_command() {
+    scenario(11).await;
+}
+
+#[tokio::test]
+async fn comando_em_segundo_plano_nao_suprime_aviso() {
+    scenario(12).await;
+}
+
+#[tokio::test]
+async fn hook_posterior_descarta_indicio_de_comando() {
+    scenario(13).await;
 }

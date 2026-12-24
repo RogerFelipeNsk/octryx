@@ -220,6 +220,7 @@ enum SessionSignal {
     Osc(OscSequence),
     Hook(HookEvent, oneshot::Sender<(Option<StateChange>, u64)>),
     FileToolAllowed(String, u64),
+    BackgroundCommandAllowed(u64),
     MessagesConsumed(Vec<EventId>),
     ClientsChanged,
     HumanInput,
@@ -247,6 +248,7 @@ pub(crate) struct SessionEntry {
     pub(crate) pty: OnceLock<Arc<PtySession>>,
     pub(crate) plan: SpawnPlan,
     pub(crate) spec: SessionSpec,
+    session_tmp: Option<PathBuf>,
     pub(crate) adapter: Arc<dyn Adapter + Send + Sync>,
     pub(crate) accepts_input_while_busy: bool,
     pub(crate) trust_entries_to_forget: Vec<TrustEntry>,
@@ -1298,6 +1300,9 @@ impl SessionService {
         let mut inherited_env = build_inherited_env(&params.env);
         runtime.include_plan(&plan, &spec, &env_map);
         runtime.apply_env(&mut env_map);
+        let session_tmp = env_map
+            .get("TMPDIR")
+            .and_then(|path| crate::policy::session_tmp_root(Path::new(path)));
         let env_keys: Vec<String> = env_map.keys().cloned().collect();
 
         // Worktree criado com `--no-checkout` (árvore com filtro): falta o checkout inicial.
@@ -1570,6 +1575,7 @@ impl SessionService {
             pty: OnceLock::new(),
             plan: plan.clone(),
             spec: spec.clone(),
+            session_tmp,
             adapter,
             accepts_input_while_busy,
             trust_entries_to_forget,
@@ -2792,26 +2798,30 @@ impl SessionService {
                         role: entry.role,
                         sandboxed,
                     };
-                    entry.policy.evaluate_pre_tool_use_with_destructive(
+                    let mut result = entry.policy.evaluate_pre_tool_use_with_destructive(
                         &payload,
                         Some(&token),
                         &ctx,
                         &crate::destructive::SystemGitProbe,
-                    )
+                    );
+                    if entry.role == SessionRole::Worker
+                        && result.0.decision.action != HookAction::Deny
+                        && let Some(deny) = crate::policy::protected_write_denial(
+                            &payload,
+                            &entry.spec.workdir,
+                            &hook_cwd,
+                            entry.session_tmp.as_deref(),
+                        )
+                    {
+                        result.0.decision = deny;
+                    }
+                    result
                 })
                 .await
                 .map_err(|err| {
                     SessionError::InvalidParams(format!("a análise do comando falhou: {err}"))
                 })?
             };
-            // Worker não grava config de agente (F2): negação normal, conta como as demais.
-            if entry.role == SessionRole::Worker
-                && decision_payload.decision.action != HookAction::Deny
-                && let Some(deny) =
-                    crate::policy::protected_write_denial(&raw_payload, &entry.spec.workdir)
-            {
-                decision_payload.decision = deny;
-            }
             // Sessão parada por negações: comando, escrita e MCP de terceiros ficam negados.
             let covered = crate::policy::is_policy_covered_tool(&raw_payload);
             let mut stopped = false;
@@ -2907,6 +2917,15 @@ impl SessionService {
             }
             if final_decision.action == HookAction::Allow && crate::policy::is_file_tool(&tool) {
                 allowed_file_tool = Some(tool);
+            } else if entry.role == SessionRole::Worker
+                && final_decision.action == HookAction::Allow
+                && (tool == "run_command"
+                    || (tool.eq_ignore_ascii_case("bash")
+                        && raw_payload["tool_input"]["run_in_background"] == true))
+            {
+                let _ = entry
+                    .cmd_tx
+                    .send(SessionSignal::BackgroundCommandAllowed(hook_generation));
             }
             Some(final_decision)
         } else {
@@ -5063,6 +5082,9 @@ async fn run_session_supervisor(
     let mut attention_deadline: Option<Instant> = None;
     let mut idle_worker_deadline: Option<Instant> = None;
     let mut idle_worker_notified = false;
+    // O agy não informa o fim de run_command. A autorização só orienta o aviso,
+    // sem alterar o estado da sessão, o prazo ou a contagem de atividade.
+    let mut possible_background_command = false;
     let mut idle_worker_since = Instant::now();
     let mut attention_since = Instant::now();
     let mut attention_notified = false;
@@ -5235,6 +5257,9 @@ async fn run_session_supervisor(
                     }
                     Some(SessionSignal::Hook(hook_event, reply_tx)) => {
                         hook_generation = hook_generation.wrapping_add(1);
+                        if hook_event.name != "Stop" {
+                            possible_background_command = false;
+                        }
                         file_tool_deadline = None;
                         entry.note_activity(clock.now());
                         let mut newly_captured_native: Option<String> = None;
@@ -5321,7 +5346,10 @@ async fn run_session_supervisor(
                         let delay = weak_inner.upgrade().and_then(|i| *i.attention_notice_override.read().ok()?).map_or(FILE_TOOL_NOTICE_AFTER, |v| v.1);
                         file_tool_deadline = Some((Instant::now() + delay, tool));
                     }
-                    Some(SessionSignal::FileToolAllowed(_, _)) => {}
+                    Some(SessionSignal::BackgroundCommandAllowed(generation)) if generation == hook_generation => {
+                        possible_background_command = true;
+                    }
+                    Some(SessionSignal::FileToolAllowed(_, _) | SessionSignal::BackgroundCommandAllowed(_)) => {}
                     Some(SessionSignal::MessagesConsumed(ids)) => {
                         pending_notifications.retain(|n| !ids.contains(&n.message_id));
                         if pending_notifications.is_empty() && pending_initial_prompt.is_none() {
@@ -5601,7 +5629,12 @@ async fn run_session_supervisor(
                         && matches!(auto_submit_commit(&svc, &task_id, &entry.spec.workdir).await, Ok(None))
                     {
                         let seconds = idle_worker_since.elapsed().as_secs();
-                        svc.publish_runtime_message(lead, Some(&task_id), format!("worker {} da task {} está parado há {} s; pode estar esperando um comando em segundo plano. Pergunte ao worker ou veja com `octryx attach {}`.", entry.id, task_id, seconds, entry.id)).await;
+                        let guidance = if possible_background_command {
+                            "O último comando foi autorizado e pode estar em segundo plano. Confira se terminou"
+                        } else {
+                            "Confira o terminal"
+                        };
+                        svc.publish_runtime_message(lead, Some(&task_id), format!("worker {} da task {} em estado idle há {} s. {guidance} com `octryx attach {}`.", entry.id, task_id, seconds, entry.id)).await;
                     }
                 }
             }
@@ -6023,12 +6056,12 @@ async fn auto_submit_commit(
     let mut args = vec![
         "rev-list".into(),
         "--max-count=1".into(),
-        "HEAD".into(),
+        head.clone(),
         "--not".into(),
         format!("--exclude={branch}"),
         "--branches".into(),
     ];
-    args.extend(state.base_commit);
+    args.extend(state.base_commit.clone());
     let own = git(args).await?;
     if own.is_empty() {
         return Ok(None);
@@ -6038,16 +6071,31 @@ async fn auto_submit_commit(
         .list_task_events(task_id)
         .await
         .map_err(|e| e.to_string())?;
-    let already = events.iter().rev().any(|ev| {
-        ev.subject.as_str().ends_with(".submitted")
-            && ev
-                .payload
-                .get("commit")
-                .and_then(Value::as_str)
-                .is_some_and(|c| c == head)
-    });
-    if already {
-        return Ok(None);
+    let mut first_delivery = true;
+    for event in events
+        .iter()
+        .rev()
+        .filter(|ev| ev.subject.as_str().ends_with(".submitted"))
+    {
+        first_delivery = false;
+        if event.payload.get("commit").and_then(Value::as_str) == Some(head.as_str()) {
+            return Ok(None);
+        }
+    }
+    // Uma correção após revisão pode restaurar a árvore da base de propósito.
+    if first_delivery && let Some(base) = state.base_commit {
+        let trees = git(vec![
+            "rev-parse".into(),
+            format!("{base}^{{tree}}"),
+            format!("{head}^{{tree}}"),
+        ])
+        .await?;
+        let (base_tree, head_tree) = trees
+            .split_once('\n')
+            .ok_or_else(|| "git: resultado inesperado ao comparar árvores".to_string())?;
+        if base_tree == head_tree {
+            return Ok(None);
+        }
     }
     Ok(Some(head))
 }

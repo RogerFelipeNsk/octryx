@@ -606,6 +606,7 @@ pub(crate) fn write_checks_feedback(
 
     if !payload.sensitive_findings.is_empty() {
         md.push_str("## Varredura de dados sensíveis (D19)\n\n");
+        md.push_str("Remova dados pessoais e credenciais. Para testes, use valores fictícios como `teste@example.com` e `Bearer teste`. Mantenha a varredura ativa.\n\n");
         for finding in &payload.sensitive_findings {
             let _ = writeln!(md, "- `{finding}`");
         }
@@ -2624,6 +2625,27 @@ mod check_prompt_tests {
             failure_signature: None,
         }
     }
+    #[test]
+    fn feedback_sugere_dados_ficticios_so_quando_ha_achados() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".octryx/feedback.md");
+        let mut checks = payload(&[], "");
+        write_checks_feedback(dir.path(), 1, 2, &checks).unwrap();
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("teste@example.com")
+        );
+        checks
+            .sensitive_findings
+            .push("fixture.rs:7 [email]".into());
+        write_checks_feedback(dir.path(), 2, 3, &checks).unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        for expected in ["fixture.rs:7 [email]", "teste@example.com", "Bearer teste"] {
+            assert!(text.contains(expected));
+        }
+    }
+
     fn prompt(task: &Task, checks: Option<&TaskChecksPayload>) -> String {
         build_reviewer_prompt(task, 1, "abc", None, "", "", &[], checks)
     }

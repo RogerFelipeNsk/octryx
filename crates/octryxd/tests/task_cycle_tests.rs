@@ -1090,6 +1090,15 @@ async fn checks_and_review_use_the_commit_the_worktree_started_from() {
 /// do worker. Um commit feito depois é.
 #[tokio::test]
 async fn idle_worker_does_not_deliver_the_commit_it_started_from() {
+    check_idle_worker_delivery(false).await;
+}
+
+#[tokio::test]
+async fn idle_worker_does_not_deliver_a_new_commit_with_the_base_tree() {
+    check_idle_worker_delivery(true).await;
+}
+
+async fn check_idle_worker_delivery(empty_commit: bool) {
     tokio::time::timeout(Duration::from_secs(40), async {
         let data_dir = TempDir::new().unwrap();
         let out_tmp = TempDir::new().unwrap();
@@ -1177,6 +1186,11 @@ async fn idle_worker_does_not_deliver_the_commit_it_started_from() {
         let after = daemon.bus().get_task_state(&task_id).await.unwrap().unwrap();
         assert_eq!(after.status, TaskStatus::InProgress);
         assert_eq!(after.round, before.round);
+
+        if empty_commit {
+            git_in(&spawned.worktree, &["commit", "--quiet", "--allow-empty", "-m", "vazio"]);
+            assert_ne!(git_in(&spawned.worktree, &["rev-parse", "HEAD"]), base);
+        }
 
         let submitted = async || -> Vec<String> {
             daemon
