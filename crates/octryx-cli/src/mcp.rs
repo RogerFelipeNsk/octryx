@@ -387,8 +387,10 @@ fn daemon_call(name: &str, args: &Value, token: &str) -> Result<(&'static str, V
             ))
         }
         tools::SPAWN_AGENT => {
-            let profile = required_str(args, "profile")?;
-            let mut params = json!({ "token": token, "profile": profile });
+            let mut params = json!({ "token": token });
+            if args.get("profile").is_some() {
+                params["profile"] = json!(required_str(args, "profile")?);
+            }
             let obj = params.as_object_mut().expect("objeto");
             if let Some(task_id) = args.get("task_id").and_then(Value::as_str) {
                 obj.insert("task_id".into(), json!(task_id));
@@ -591,15 +593,14 @@ fn catalog_entry(name: &str) -> Option<Value> {
             }),
         ),
         tools::SPAWN_AGENT => (
-            "Sobe um worker num worktree gerenciado (somente lead).",
+            "Sobe um worker num worktree gerenciado (somente lead). Omita profile apenas quando get_playbook indicar default_worker.",
             json!({
                 "type": "object",
                 "properties": {
                     "profile": { "type": "string" },
                     "task_id": { "type": "string" },
                     "prompt": { "type": "string" }
-                },
-                "required": ["profile"]
+                }
             }),
         ),
         tools::STATUS => (
@@ -735,6 +736,19 @@ mod tests {
     fn protocol_negotiation_echoes_supported_and_falls_back() {
         assert_eq!(negotiate_protocol("2025-03-26"), "2025-03-26");
         assert_eq!(negotiate_protocol("nope"), PROTOCOL_DEFAULT);
+    }
+
+    #[test]
+    fn spawn_omits_only_an_unspecified_profile() {
+        let (_, implicit) =
+            daemon_call(tools::SPAWN_AGENT, &json!({"task_id":"A"}), "test").unwrap();
+        assert!(implicit.get("profile").is_none());
+        let (_, explicit) =
+            daemon_call(tools::SPAWN_AGENT, &json!({"profile":"custom"}), "test").unwrap();
+        assert_eq!(explicit["profile"], "custom");
+        for value in [json!(false), json!(""), Value::Null] {
+            assert!(daemon_call(tools::SPAWN_AGENT, &json!({"profile":value}), "test").is_err());
+        }
     }
 
     #[test]

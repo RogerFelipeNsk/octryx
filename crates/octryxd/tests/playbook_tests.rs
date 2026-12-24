@@ -143,7 +143,10 @@ async fn playbook_lifecycle_policy_apply_resume_and_worker_refused() {
         let repo = repo_tmp.path();
         let script = write_fake_agent(out_tmp.path());
         let tok_out = out_tmp.path().join("tok");
-        let toml = base_config(&script, true);
+        let toml = format!(
+            "{}\n[roles.worker]\nprofile = 'worker_fake'\n",
+            base_config(&script, true)
+        );
         init_repo(repo, &toml, Some(b"# Playbook v1\nsegredo-v1\n")).await;
 
         let daemon = start_daemon(DaemonConfig {
@@ -193,6 +196,7 @@ async fn playbook_lifecycle_policy_apply_resume_and_worker_refused() {
         assert!(pb_resp.get("error").is_none(), "{pb_resp:?}");
         let pb: PlaybookResult = serde_json::from_value(pb_resp["result"].clone()).unwrap();
         assert_eq!(pb.source, "project");
+        assert_eq!(pb.default_worker.as_deref(), Some("worker_fake"));
         assert_eq!(pb.content, "# Playbook v1\nsegredo-v1\n");
         assert!(pb.warning.is_none(), "{pb:?}");
         let wf = pb
@@ -203,13 +207,16 @@ async fn playbook_lifecycle_policy_apply_resume_and_worker_refused() {
         assert_eq!(wf.model.as_deref(), Some("m-inicial"));
         assert_eq!(wf.effort.as_deref(), Some("high"));
 
+        // Alterar a preferência local não muda o worker padrão da run em andamento.
+        fs::write(
+            repo.join("octryx.toml"),
+            toml.replace("'worker_fake'", "'ausente'"),
+        )
+        .unwrap();
         // Sobe worker esvaziando TOK_OUT antes.
         fs::write(&tok_out, "").unwrap();
         let ws = rpc
-            .call(
-                METHOD_AGENT_SPAWN,
-                serde_json::json!({ "token": lead_tok, "profile": "worker_fake" }),
-            )
+            .call(METHOD_AGENT_SPAWN, serde_json::json!({ "token": lead_tok }))
             .await;
         assert!(ws.get("error").is_none(), "{ws:?}");
         let worker_tok = wait_for_token(&out_tmp.path().join("tok.worker")).await;

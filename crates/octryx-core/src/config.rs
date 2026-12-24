@@ -364,7 +364,17 @@ pub enum ExecutionMode {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RolesConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead: Option<DefaultRoleConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<DefaultRoleConfig>,
     pub reviewer: ReviewerRoleConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultRoleConfig {
+    pub profile: String,
 }
 
 /// Seção `[roles.reviewer]`.
@@ -589,6 +599,24 @@ impl Default for PolicyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_roles_are_optional_and_round_trip() {
+        let default = OctryxConfig::default();
+        assert!(default.roles.worker.is_none() && default.roles.lead.is_none());
+        let cfg = OctryxConfig::from_toml_str(
+            "[roles.lead]\nprofile = 'codex'\n[roles.worker]\nprofile = 'kiro'",
+        )
+        .unwrap();
+        assert_eq!(cfg.roles.lead.as_ref().unwrap().profile, "codex");
+        assert_eq!(cfg.roles.worker.as_ref().unwrap().profile, "kiro");
+        assert_eq!(cfg.roles.reviewer, default.roles.reviewer);
+        assert_eq!(
+            OctryxConfig::from_toml_str(&cfg.to_toml_string().unwrap()).unwrap(),
+            cfg
+        );
+        assert!(OctryxConfig::from_toml_str("[roles.worker]\nname = 'abc'").is_err());
+    }
 
     #[test]
     fn codex_lead_sandbox_defaults_to_workspace_write_when_absent() {

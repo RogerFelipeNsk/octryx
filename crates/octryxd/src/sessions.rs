@@ -1197,6 +1197,17 @@ impl SessionService {
                 return Err(map_adapter_err(err));
             }
         };
+        if octryx_adapters::reduced_protection(adapter.id(), &spec.extra_args) {
+            let protection = match sandbox_plan.kind {
+                SessionSandboxKind::MacosSeatbelt => "Seatbelt ativo",
+                SessionSandboxKind::LinuxLandlock => "Landlock ativo",
+                SessionSandboxKind::Harness => "sandbox do cliente",
+                SessionSandboxKind::None => "SEM SANDBOX DO OCTRYX",
+            };
+            plan.warnings.push(format!(
+                "ATENÇÃO: as opções informadas reduzem as proteções do cliente ({protection})."
+            ));
+        }
         if !profile.command.is_empty() && adapter.id() != "pty-generic" {
             plan.program = profile.command.clone();
         }
@@ -3172,10 +3183,17 @@ impl SessionService {
         } else {
             crate::runs::aplicar_config_protegida(atual, &lead_entry.config_protegida)
         };
-        if !config.agents.contains_key(&params.profile) {
+        let profile = params
+            .profile
+            .or_else(|| config.roles.worker.map(|r| r.profile))
+            .ok_or_else(|| {
+                SessionError::InvalidParams(
+                    "informe profile ou configure [roles.worker] profile em octryx.toml".into(),
+                )
+            })?;
+        if !config.agents.contains_key(&profile) {
             return Err(SessionError::SpawnFailed(format!(
-                "perfil '{}' não encontrado em octryx.toml / padrões",
-                params.profile
+                "perfil '{profile}' não encontrado em octryx.toml / padrões"
             )));
         }
 
@@ -3318,7 +3336,7 @@ impl SessionService {
 
         let (cols, rows) = lead_entry.pty.get().map_or((120, 40), |pty| pty.size());
         let spawn_params = SessionSpawnParams {
-            profile: params.profile,
+            profile,
             role: SessionRole::Worker,
             workdir: worktree_path.clone(),
             session_id: Some(worker_session_id.clone()),

@@ -41,11 +41,11 @@ Respeite `[run] max_concurrent`.",
     SlashCommand {
         slug: "dispatch",
         description: "Cria uma task e sobe um worker Octryx (lead).",
-        body: "Você é o lead do Octryx. Interprete o argumento como `<perfil> <tarefa>`.\n\
+        body: "Você é o lead do Octryx. Interprete o argumento como `[perfil] <tarefa>`. Consulte `get_playbook`. Sem perfil explícito, se houver `default_worker`, omita `profile` em `spawn_agent`. Caso contrário, pergunte qual perfil usar.\n\
 Monte o contrato da task com: `id` (identificador curto válido), `goal` (a tarefa),\n\
 `acceptance` (critérios verificáveis), `allowed_paths` (globs do que o worker pode alterar)\n\
 e `checks` (por exemplo `scripts/check.sh`).\n\
-Chame a tool MCP `create_task` com esse contrato e em seguida `spawn_agent` com o perfil,\n\
+Chame a tool MCP `create_task` com esse contrato e em seguida `spawn_agent` com o perfil se explícito,\n\
 o `task_id` e um `prompt` que descreva a tarefa.\n\
 Não execute a tarefa você mesmo. Se `create_task` ou `spawn_agent` não existirem, diga que\n\
 este papel não pode despachar workers.",
@@ -130,7 +130,7 @@ const LEAD_BRIEFING: &str = "\
 Você é o LEAD de uma run do Octryx: planeja, delega e acompanha. Workers do Octryx executam as tasks; você não executa o trabalho delegado.
 
 Fluxo:
-1. Delegue com /dispatch <perfil> <tarefa>, ou com as tools MCP do Octryx create_task (contrato: id, goal, acceptance, allowed_paths, checks) e spawn_agent (profile, task_id, prompt). O perfil é o harness do worker (claude, codex, agy, kiro, cursor ou outro definido no octryx.toml). O modelo e o esforço vêm do perfil (`model` e `effort` em [agents.<perfil>]): para usar um modelo específico, escolha o perfil que o define.
+1. Delegue com /dispatch [perfil] <tarefa>, ou com as tools MCP do Octryx create_task (contrato: id, goal, acceptance, allowed_paths, checks) e spawn_agent (profile, task_id, prompt). O perfil é o harness do worker (claude, codex, agy, kiro, cursor ou outro definido no octryx.toml). O modelo e o esforço vêm do perfil (`model` e `effort` em [agents.<perfil>]): para usar um modelo específico, escolha o perfil que o define.
 2. Depois de delegar, espere com a tool wait_for_events (rechame em loop; cada chamada espera até o timeout). Ela acorda quando chega mensagem para você.
 3. Pergunta de worker (kind ask): leia com read_inbox e responda com reply (correlation_id = message_id da pergunta). O worker fica parado esperando essa resposta.
 4. Entrega: o worker commita ou chama submit. O Octryx roda os checks e o revisor sozinho. Reprovação volta ao worker sem você. Você recebe uma mensagem do runtime quando a task é aprovada, escalada ou bloqueada.

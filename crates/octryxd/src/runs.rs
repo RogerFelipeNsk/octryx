@@ -1392,6 +1392,7 @@ impl SessionService {
             source,
             warning,
             profiles,
+            default_worker: cfg.roles.worker.map(|role| role.profile),
         })
     }
     /// Carrega o estado das runs a partir do log de eventos na primeira consulta/operação.

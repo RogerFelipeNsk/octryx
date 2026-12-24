@@ -80,6 +80,9 @@ enum Commands {
     Status,
     /// Diagnostica harnesses, hooks, notificações e o daemon sem alterar configurações.
     Doctor {
+        /// Localiza os clientes no PATH sem executar seus binários para consultar versões.
+        #[arg(long)]
+        no_harness_exec: bool,
         /// Inclui verificações `ok` de hooks e binários duplicados na tabela.
         #[arg(long)]
         verbose: bool,
@@ -354,6 +357,31 @@ enum PolicyAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args_os().len() == 1 && io::stdin().is_terminal() && io::stderr().is_terminal() {
+        let cfg = launcher::load_workdir_config(&std::env::current_dir()?)?;
+        if let Some(role) = cfg.roles.lead {
+            let profile = cfg
+                .agents
+                .get(&role.profile)
+                .context("perfil de [roles.lead] não encontrado")?;
+            // O arquivo do projeto pode vir de um repositório que o usuário acaba de clonar.
+            eprint!(
+                "Abrir o lead {:?} (comando {:?}) definido em octryx.toml? [s/N] ",
+                role.profile, profile.command
+            );
+            io::stderr().flush()?;
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer)?;
+            if matches!(
+                answer.trim().to_ascii_lowercase().as_str(),
+                "s" | "sim" | "y" | "yes"
+            ) {
+                let data_dir = std::env::var_os("OCTRYX_DATA_DIR").map(PathBuf::from);
+                return launcher::run(data_dir, vec![role.profile], false).await;
+            }
+            return Ok(());
+        }
+    }
     let cli = Cli::parse();
     if cli.no_sandbox && !matches!(cli.command, Commands::Launch(_) | Commands::Spawn { .. }) {
         bail!(
@@ -379,8 +407,11 @@ async fn main() -> Result<()> {
             here,
         } => return crate::undo::run(target, paths, apply, here, cli.json),
         Commands::Mcp { .. } => return run_mcp(cli.data_dir).await,
-        Commands::Doctor { verbose } => {
-            let exit_code = doctor::run(cli.data_dir, cli.json, verbose).await?;
+        Commands::Doctor {
+            verbose,
+            no_harness_exec,
+        } => {
+            let exit_code = doctor::run(cli.data_dir, cli.json, verbose, no_harness_exec).await?;
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }

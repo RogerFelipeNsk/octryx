@@ -522,7 +522,7 @@ env_allow = ["PATH", "TOK_OUT"]
             METHOD_AGENT_SPAWN,
             serde_json::to_value(AgentSpawnParams {
                 token: lead_token,
-                profile: "quick_exit".to_string(),
+                profile: Some("quick_exit".to_string()),
                 task_id: None,
                 prompt: None,
             })

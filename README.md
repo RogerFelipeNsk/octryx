@@ -185,11 +185,26 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 
 ## Configuration
 
+You can set default profiles in the project's `octryx.toml`. Both settings are optional.
+
+```toml
+[roles.lead]
+profile = "codex"
+
+[roles.worker]
+profile = "kiro"
+```
+
+In an interactive terminal, run `octryx` with no arguments to see the configured lead and command. Press Enter to cancel or type `s` to start it. Only accept commands you trust. An explicit profile such as `octryx claude` takes precedence. Without a configured lead the CLI still shows help.
+
+With a default worker, use `/dispatch <task>` or omit `profile` in the MCP tool `spawn_agent`. The daemon uses the worker profile frozen for this run. `get_playbook` reports it as `default_worker`. An explicit worker profile takes precedence. If neither is present, the daemon asks for a profile before creating a worktree.
+
 `octryx init` writes every section with its default value. The ones you are most likely to change:
 
 | Section | Keys |
 | --- | --- |
 | `[agents.<name>]` | `command`, `adapter`, `model`, `effort`, `env_allow`, `sandbox_writable`: one profile per harness or per model; the name is what you type after `octryx`. Extra harness flags go on the command line (`octryx codex -c …`) |
+| `[roles.lead]`, `[roles.worker]` | Optional `profile` for interactive launch or dispatch |
 | `[roles.reviewer]` | `profile`: which harness reviews each delivery |
 | `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run, `close_approved_after_minutes` (default 15, `0` = never) closes an idle worker after its task is approved |
 | `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
@@ -228,6 +243,10 @@ Then use `/dispatch agy-helium <task>`, `octryx codex-fast`, or `[roles.reviewer
 - An `octryx.toml` with any `[agents.*]` table replaces the built-in profiles, so keep every profile you use in the file (`octryx init` writes them all).
 
 ## The execution cycle
+
+Before running checks, the daemon asks for human approval if the submitted commit changes agent configuration or common automation files relative to the task base. Approval covers one commit. Denial returns the task to the worker in the same round. The lead cannot approve it.
+
+The review covers root directories `.github/workflows`, `.github/actions`, `.circleci`, `.buildkite`, `ci`, `scripts`, `hooks`, `.githooks` and `.husky`. It also covers common build files at any depth, including `Makefile`, `Dockerfile`, `Cargo.toml`, `build.rs`, `package.json`, `pyproject.toml`, `pom.xml` and Gradle scripts. These paths are matched by name. Other project-specific scripts may still run as part of the checks. Workers can edit automation files before submitting them.
 
 A worker delivers by committing. The `post-commit` hook (or the MCP tool `submit`) signals the core:
 
@@ -273,6 +292,8 @@ Closing an overlay restores the session screen. Watching a worker is not take-ov
 In another terminal, `octryx attach sess-w1` connects to the same PTY. Detach does not end the session.
 
 ## Command policy and approvals
+
+Octryx warns when explicit client arguments reduce protection, including Codex `--yolo` or `--sandbox danger-full-access`, Claude Code `--permission-mode bypassPermissions`, agy `--dangerously-skip-permissions` and Kiro `--trust-all-tools`. The warning shows which sandbox is active and omits the argument values.
 
 Before a worker runs a matching tool, a pre-execution hook asks the core. `[policy]` in `octryx.toml` decides:
 
@@ -342,6 +363,8 @@ octryx runs [--all]
 `octryx sessions` includes `warning` when a harness reports an operational problem. A common cause is a global hook resolving an outdated binary earlier in `PATH` (for example, an old `rtk`); `octryx doctor` helps identify missing or duplicate hook commands.
 
 ## Diagnosing the environment
+
+Use `octryx doctor --no-harness-exec` to locate clients without starting them. The report marks versions as unchecked. This also works with `--json`. The default version checks execute each client's version command, which may access OS services.
 
 Run `octryx doctor` before a run to check harness versions and duplicate binaries in `PATH`, global Claude Code and Codex hooks, the local `[notify]` command, the daemon socket and data directory, pending folder-trust entries, and operational issues:
 

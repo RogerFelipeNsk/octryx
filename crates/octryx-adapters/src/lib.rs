@@ -49,6 +49,49 @@ pub use spec::{
     SessionSpec, approval_timeout_seconds, cli_hook_deadline_secs, pre_exec_hook_timeout_secs,
 };
 
+/// Identifica opções explícitas do usuário sem incluir o restante da linha de
+/// comando no aviso. Não considera flags que o adapter injeta dentro do sandbox.
+#[must_use]
+pub fn reduced_protection(adapter: &str, args: &[String]) -> bool {
+    if adapter == "codex" {
+        return codex::explicit_full_access(args);
+    }
+    args.iter().enumerate().any(|(i, arg)| {
+        let (key, value) = arg.split_once('=').unwrap_or((arg, ""));
+        match (adapter, key) {
+            ("claude-code" | "antigravity", "--dangerously-skip-permissions")
+            | ("antigravity", "-dangerously-skip-permissions")
+            | ("kiro", "--trust-all-tools") => !matches!(value, "false" | "0"),
+            ("claude-code", "--permission-mode") => {
+                value == "bypassPermissions"
+                    || (arg == key && args.get(i + 1).is_some_and(|v| v == "bypassPermissions"))
+            }
+            _ => false,
+        }
+    })
+}
+
+#[test]
+fn reduced_protection_checks_explicit_options_only() {
+    for (adapter, flags, expected) in [
+        ("codex", "--yolo", true),
+        ("codex", "--dangerously-bypass-approvals-and-sandbox", true),
+        ("codex", "--sandbox=danger-full-access", true),
+        ("codex", "-c sandbox_mode='danger-full-access'", true),
+        ("codex", "--sandbox workspace-write", false),
+        ("claude-code", "--permission-mode bypassPermissions", true),
+        ("claude-code", "--permission-mode=default", false),
+        ("claude-code", "--dangerously-skip-permissions", true),
+        ("antigravity", "-dangerously-skip-permissions=true", true),
+        ("kiro", "--trust-all-tools", true),
+        ("kiro", "--trust-all-tools=false", false),
+        ("pty-generic", "--yolo", false),
+    ] {
+        let args: Vec<_> = flags.split_whitespace().map(str::to_string).collect();
+        assert_eq!(reduced_protection(adapter, &args), expected, "{flags}");
+    }
+}
+
 /// Credenciais de harnesses sem adapter próprio (Cursor e Grok), relativas ao `HOME`.
 pub const GENERIC_HARNESS_CREDENTIAL_PATHS: &[&str] =
     &[".config/cursor/auth.json", ".grok/auth.json"];

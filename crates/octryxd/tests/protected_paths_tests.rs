@@ -327,6 +327,36 @@ async fn entrega_com_octryx_toml_espera_o_humano_e_aprovada_segue() {
 }
 
 #[tokio::test]
+async fn automacao_exige_aprovacao_antes_dos_checks() {
+    let mut env = Env::new().await;
+    let commit = env.commit(&[
+        (".github/workflows/ci.yml", "name: example"),
+        (".husky/pre-commit", "exit 0"),
+        ("crates/example/build.rs", "fn main() {}"),
+        ("scripts/check.sh", "exit 0"),
+        ("src/lib.rs", "pub fn v() {}"),
+    ]);
+    env.submit(&commit).await;
+    let req = env.wait_request().await;
+    assert_eq!(
+        req.targets,
+        [
+            ".github/workflows/ci.yml",
+            ".husky/pre-commit",
+            "crates/example/build.rs",
+            "scripts/check.sh"
+        ]
+    );
+    assert!(!env.types().await.contains(&"checking".to_string()));
+    env.decide(&req.approval_id, false, "revise").await;
+    env.wait_type("returned", 1).await;
+    assert_eq!(
+        env.state().await,
+        (octryx_core::TaskStatus::InProgress, 1, 1)
+    );
+}
+
+#[tokio::test]
 async fn negada_volta_ao_worker_com_a_nota_sem_gastar_rodada() {
     let mut env = Env::new().await;
     let commit = env.commit(&[(".mcp.json", "{\"mcpServers\":{}}\n")]);

@@ -654,7 +654,7 @@ impl SessionService {
             task_id: Some(delivery.task_id.clone()),
             tool: PROTECTED_DELIVERY_TOOL.to_string(),
             summary: format!(
-                "entrega da task {} altera configuração de agente ({} arquivo(s))",
+                "entrega da task {} exige revisão de caminhos protegidos ({} arquivo(s))",
                 delivery.task_id,
                 delivery.files.len()
             ),

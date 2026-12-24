@@ -728,7 +728,67 @@ pub(crate) async fn run_submitted_pipeline(params: CycleRunParams) {
     execute_checks_and_review(&params, &core, &contract, round).await;
 }
 
-/// Caminhos protegidos (config de agente e do Octryx) que `commit` altera em relação a `base_ref`:
+// O worker pode editar arquivos de automação, mas precisa de revisão humana
+// antes que os checks executem a versão entregue. A lista é independente das
+// proibições de escrita do sandbox.
+fn requires_delivery_approval(path: &str) -> bool {
+    if octryx_adapters::is_protected_worktree_path(path) {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    let path = lower.as_str();
+    if [
+        ".github/workflows",
+        ".github/actions",
+        ".circleci",
+        ".buildkite",
+        "ci",
+        "scripts",
+        "hooks",
+        ".githooks",
+        ".husky",
+    ]
+    .iter()
+    .any(|dir| {
+        path == *dir
+            || path
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }) {
+        return true;
+    }
+    let file = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        file,
+        ".github"
+            | ".gitlab-ci.yml"
+            | "azure-pipelines.yml"
+            | "jenkinsfile"
+            | ".pre-commit-config.yaml"
+            | "makefile"
+            | "gnumakefile"
+            | "justfile"
+            | "build.rs"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "gradlew"
+            | "gradlew.bat"
+            | "pom.xml"
+            | "cmakelists.txt"
+            | "dockerfile"
+            | "package.json"
+            | "setup.py"
+            | "pyproject.toml"
+            | "cargo.toml"
+            | "build.sh"
+            | "build.ps1"
+    ) || file.starts_with("dockerfile.")
+        || file.ends_with(".mk")
+}
+
+/// Caminhos protegidos que `commit` altera em relação a `base_ref`:
 /// criados, editados, apagados, renomeados ou trocados por link. Erro do git vira `Err`.
 pub(crate) fn protected_paths_changed(
     workdir: &Path,
@@ -752,7 +812,7 @@ pub(crate) fn protected_paths_changed(
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .split('\0')
-        .filter(|path| !path.is_empty() && octryx_adapters::is_protected_worktree_path(path))
+        .filter(|path| !path.is_empty() && requires_delivery_approval(path))
         .map(ToString::to_string)
         .collect())
 }
@@ -849,13 +909,14 @@ async fn return_delivery_to_worker(
         "# Feedback — rodada {} (entrega devolvida pelo humano; mesma rodada)\n\n",
         state.round
     );
-    md.push_str("A entrega altera configuração de agente, que o worker não pode mudar sem aprovação, e o humano negou.\n\n");
+    md.push_str("O humano não aprovou a entrega com alterações em caminhos protegidos.\n\n");
     md.push_str("## Arquivos\n\n");
     for file in files
         .iter()
         .take(crate::approvals::PROTECTED_DELIVERY_MAX_FILES)
     {
-        let _ = writeln!(md, "- `{file}`");
+        let visible = crate::policy::sanitize_command_for_approval(file, None, 4096).0;
+        let _ = writeln!(md, "- `{}`", visible.replace('`', r"\u0060"));
     }
     let _ = write!(
         md,
@@ -875,7 +936,7 @@ async fn return_delivery_to_worker(
         );
     }
     let body = format!(
-        "rodada {}: entrega devolvida, o humano negou a alteração de configuração de agente. Nota: {note_text}. Veja .octryx/feedback.md",
+        "rodada {}: entrega devolvida, o humano negou a alteração em caminhos protegidos. Nota: {note_text}. Veja .octryx/feedback.md",
         state.round
     );
     if let Err(err) = send_worker_message(
@@ -2730,6 +2791,35 @@ mod protected_paths_tests {
                 .unwrap()
                 .contains(&".mcp.json".to_string())
         );
+    }
+
+    #[test]
+    fn automation_paths_are_component_scoped() {
+        for path in [
+            ".github/workflows/ci.yml",
+            ".github/actions/x/action.yml",
+            "ci/run",
+            ".husky/pre-commit",
+            "hooks/post-checkout",
+            ".githooks",
+            "scripts/check.sh",
+            "crate/build.rs",
+            "app/package.json",
+            "Makefile",
+            "Dockerfile.dev",
+        ] {
+            assert!(super::requires_delivery_approval(path), "{path}");
+        }
+        for path in [
+            "scripts-old/a",
+            ".github/workflows-old/a",
+            ".github/ISSUE_TEMPLATE/bug.md",
+            "docs/Makefile.md",
+            "src/build.rs.bak",
+            "src/scripts.rs",
+        ] {
+            assert!(!super::requires_delivery_approval(path), "{path}");
+        }
     }
 
     #[test]

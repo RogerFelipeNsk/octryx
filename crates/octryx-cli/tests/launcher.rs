@@ -229,6 +229,48 @@ fn count_hay(hay: &[u8], needle: &[u8]) -> usize {
 }
 
 #[test]
+fn default_lead_waits_for_confirmation_and_respects_the_data_dir() {
+    for approve in [false, true] {
+        let daemon = FakeMux::start();
+        let dir = daemon.data_dir();
+        std::fs::write(dir.join("octryx.toml"), "[roles.lead]\nprofile = 'codex'\n").unwrap();
+        let session = PtySession::spawn(SpawnSpec {
+            program: octryx_bin().display().to_string(),
+            args: vec![],
+            cwd: dir.to_owned(),
+            env: vec![
+                ("HOME".into(), dir.display().to_string()),
+                ("OCTRYX_DATA_DIR".into(), dir.display().to_string()),
+                ("PATH".into(), dir.display().to_string()),
+            ],
+            cols: 120,
+            rows: 24,
+            raw_log: None,
+            ring_capacity: 65536,
+        })
+        .unwrap();
+        assert!(session.wait_for_ring(Duration::from_secs(5), |b| count_hay(b, b"[s/N]") == 1));
+        assert!(daemon.spawn_params.lock().unwrap().is_none());
+        if approve {
+            session.write(b"s\r").unwrap();
+            assert!(
+                session.wait_for_ring(Duration::from_secs(5), |b| count_hay(b, b"HELLO-LEAD") >= 1)
+            );
+            assert_eq!(
+                daemon.spawn_params.lock().unwrap().as_ref().unwrap()["profile"],
+                "codex"
+            );
+            session.write(&[0x1d, b'd']).unwrap();
+        } else {
+            session.write(b"\r").unwrap();
+        }
+        assert!(session.wait_eof(Duration::from_secs(5)));
+        assert_eq!(session.wait(), Some(0));
+        assert_eq!(daemon.spawn_params.lock().unwrap().is_some(), approve);
+    }
+}
+
+#[test]
 fn launcher_switches_sessions_in_creation_order() {
     let daemon = FakeMux::start();
     let session = spawn_launcher(daemon.data_dir());
