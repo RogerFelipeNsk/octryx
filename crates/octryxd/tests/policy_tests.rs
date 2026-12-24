@@ -133,6 +133,22 @@ async fn call_hook_and_resolve_ask(
     params: Value,
     expected_policy_action: HookAction,
 ) -> HookReportResult {
+    // Cada caso começa com a sessão ativa. Só a pausa por negações pode
+    // ter ficado pendente após o caso anterior.
+    let list: ApprovalListResult = serde_json::from_value(
+        rpc.call(METHOD_APPROVAL_LIST, serde_json::json!({})).await["result"].clone(),
+    )
+    .unwrap();
+    for req in list.pending {
+        assert_eq!(req.tool, "octryx:denial_limit");
+        let resumed = rpc
+            .call(
+                METHOD_APPROVAL_DECIDE,
+                serde_json::json!({"approval_id": req.approval_id, "approve": true}),
+            )
+            .await;
+        assert!(resumed.get("error").is_none(), "{resumed:?}");
+    }
     if expected_policy_action != HookAction::Ask {
         let resp: HookReportResult =
             serde_json::from_value(rpc.call(METHOD_HOOK_REPORT, params).await["result"].clone())

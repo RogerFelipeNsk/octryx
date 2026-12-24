@@ -700,6 +700,10 @@ pub(crate) async fn run_submitted_pipeline(params: CycleRunParams) {
     };
     let core = CoreService::with_clock(Arc::clone(&params.bus), Arc::clone(&params.clock));
 
+    if !protected_paths_gate(&params, &core).await {
+        return;
+    }
+
     let checking_state = match core
         .begin_checking(
             params.task_id.clone(),
@@ -722,6 +726,231 @@ pub(crate) async fn run_submitted_pipeline(params: CycleRunParams) {
 
     let round = checking_state.round;
     execute_checks_and_review(&params, &core, &contract, round).await;
+}
+
+// O worker pode editar arquivos de automação, mas precisa de revisão humana
+// antes que os checks executem a versão entregue. A lista é independente das
+// proibições de escrita do sandbox.
+fn requires_delivery_approval(path: &str) -> bool {
+    if octryx_adapters::is_protected_worktree_path(path) {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    let path = lower.as_str();
+    if [
+        ".github/workflows",
+        ".github/actions",
+        ".circleci",
+        ".buildkite",
+        "ci",
+        "scripts",
+        "hooks",
+        ".githooks",
+        ".husky",
+    ]
+    .iter()
+    .any(|dir| {
+        path == *dir
+            || path
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }) {
+        return true;
+    }
+    let file = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        file,
+        ".github"
+            | ".gitlab-ci.yml"
+            | "azure-pipelines.yml"
+            | "jenkinsfile"
+            | ".pre-commit-config.yaml"
+            | "makefile"
+            | "gnumakefile"
+            | "justfile"
+            | "build.rs"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "gradlew"
+            | "gradlew.bat"
+            | "pom.xml"
+            | "cmakelists.txt"
+            | "dockerfile"
+            | "package.json"
+            | "setup.py"
+            | "pyproject.toml"
+            | "cargo.toml"
+            | "build.sh"
+            | "build.ps1"
+    ) || file.starts_with("dockerfile.")
+        || file.ends_with(".mk")
+}
+
+/// Caminhos protegidos que `commit` altera em relação a `base_ref`:
+/// criados, editados, apagados, renomeados ou trocados por link. Erro do git vira `Err`.
+pub(crate) fn protected_paths_changed(
+    workdir: &Path,
+    base_ref: &str,
+    commit: &str,
+) -> Result<Vec<String>, String> {
+    let range = format!("{base_ref}..{commit}");
+    let out = crate::git_safe::cmd(workdir)
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "-z",
+            &range,
+        ])
+        .output()
+        .map_err(|err| format!("falha ao rodar git diff: {err}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty() && requires_delivery_approval(path))
+        .map(ToString::to_string)
+        .collect())
+}
+
+/// Antes dos checks: entrega que altera caminho protegido espera o humano (F2, D53).
+/// `true` para seguir; `false` quando o ciclo termina aqui (devolvida ao worker ou sem decisão,
+/// com a task ainda `SUBMITTED`). Aprovado vale só para este commit.
+async fn protected_paths_gate(params: &CycleRunParams, core: &CoreService) -> bool {
+    use crate::approvals::{DeliveryDecision, ProtectedDelivery};
+
+    let state = match core.get_task(&params.task_id).await {
+        Ok(state) => state,
+        Err(err) => {
+            warn!(task = %params.task_id, error = %err, "falha ao consultar a entrega");
+            return false;
+        }
+    };
+    let Some(contract) = state.contract_on_base() else {
+        warn!(task = %params.task_id, "entrega sem contrato");
+        return false;
+    };
+    // Sessões sem repositório não têm base. Uma base registrada exige comparação
+    // mesmo se o arquivo .git do worktree desaparecer depois da atribuição.
+    if state.base_commit.is_none() && !params.workdir.join(".git").exists() {
+        return true;
+    }
+    let (workdir, base, commit) = (
+        params.workdir.clone(),
+        contract.base_ref.clone(),
+        params.commit.clone(),
+    );
+    let files =
+        tokio::task::spawn_blocking(move || protected_paths_changed(&workdir, &base, &commit))
+            .await
+            .unwrap_or_else(|err| Err(err.to_string()));
+    let files = match files {
+        Ok(files) if files.is_empty() => return true,
+        Ok(files) => files,
+        Err(err) => {
+            // Sem comparar não dá para afirmar que a entrega é inocente: o humano decide.
+            warn!(task = %params.task_id, error = %err, "falha ao comparar a entrega com a base");
+            vec!["(não foi possível comparar a entrega com a base)".to_string()]
+        }
+    };
+    let decision = params
+        .sessions
+        .request_delivery_approval(&ProtectedDelivery {
+            task_id: &params.task_id,
+            session_id: &params.worker_session_id,
+            run_id: params.run_id.as_ref(),
+            workdir: &params.workdir,
+            commit: &params.commit,
+            files: &files,
+            notify: &params.config.notify,
+        })
+        .await;
+    match decision {
+        Ok(DeliveryDecision::Approved) => true,
+        Ok(DeliveryDecision::Denied(note)) => {
+            return_delivery_to_worker(params, core, &files, note.as_deref()).await;
+            false
+        }
+        Ok(DeliveryDecision::Cancelled) => false,
+        Err(err) => {
+            warn!(task = %params.task_id, error = %err, "falha ao pedir aprovação da entrega");
+            false
+        }
+    }
+}
+
+/// Humano negou: a task volta ao worker na mesma rodada, com a nota dele.
+async fn return_delivery_to_worker(
+    params: &CycleRunParams,
+    core: &CoreService,
+    files: &[String],
+    note: Option<&str>,
+) {
+    let state = match core
+        .return_task_to_worker(
+            params.task_id.clone(),
+            note,
+            Some(params.submitted_event_id),
+        )
+        .await
+    {
+        Ok(state) => state,
+        Err(err) => {
+            warn!(task = %params.task_id, error = %err, "falha ao devolver a entrega ao worker");
+            return;
+        }
+    };
+    let note_text = note.map_or("nenhuma", str::trim);
+    let mut md = format!(
+        "# Feedback — rodada {} (entrega devolvida pelo humano; mesma rodada)\n\n",
+        state.round
+    );
+    md.push_str("O humano não aprovou a entrega com alterações em caminhos protegidos.\n\n");
+    md.push_str("## Arquivos\n\n");
+    for file in files
+        .iter()
+        .take(crate::approvals::PROTECTED_DELIVERY_MAX_FILES)
+    {
+        let visible = crate::policy::sanitize_command_for_approval(file, None, 4096).0;
+        let _ = writeln!(md, "- `{}`", visible.replace('`', r"\u0060"));
+    }
+    let _ = write!(
+        md,
+        "\n## Nota do humano\n\n{note_text}\n\n## Próxima ação\n\nRefaça o commit sem alterar esses arquivos (descreva a mudança ao lead, se for necessária) e entregue de novo.\n"
+    );
+    if let Err(err) = write_feedback_markdown(&params.workdir, &md) {
+        warn!(task = %params.task_id, error = %err, "falha ao gravar .octryx/feedback.md");
+    }
+    if !params
+        .sessions
+        .is_run_pausing_or_paused(params.run_id.as_ref())
+    {
+        params.sessions.on_round_resumed(
+            &params.worker_session_id,
+            &params.task_id,
+            &params.config,
+        );
+    }
+    let body = format!(
+        "rodada {}: entrega devolvida, o humano negou a alteração em caminhos protegidos. Nota: {note_text}. Veja .octryx/feedback.md",
+        state.round
+    );
+    if let Err(err) = send_worker_message(
+        &*params.bus,
+        &*params.clock,
+        &params.worker_session_id,
+        &params.task_id,
+        state.round,
+        body,
+    )
+    .await
+    {
+        warn!(task = %params.task_id, worker = %params.worker_session_id, error = %err, "falha ao notificar worker da devolução");
+    }
 }
 
 /// Retoma o pipeline a partir de `CHECKING` (após pausa/queda que cancelou checks em andamento).
@@ -1962,13 +2191,25 @@ pub(crate) async fn notify_worker_feedback(
     task_id: &TaskId,
     round: u32,
 ) -> Result<(), SessionError> {
+    let body = format!("rodada {round}: veja .octryx/feedback.md");
+    send_worker_message(bus, clock, worker_session_id, task_id, round, body).await
+}
+
+async fn send_worker_message(
+    bus: &dyn EventBus,
+    clock: &dyn Clock,
+    worker_session_id: &SessionId,
+    task_id: &TaskId,
+    round: u32,
+    body: String,
+) -> Result<(), SessionError> {
     let dest = Participant::Agent(worker_session_id.as_str().to_string());
     let subject = Subject::msg(&dest)
         .map_err(|err| SessionError::InvalidParams(format!("destino inválido: {err}")))?;
     let msg = Message {
         kind: MessageKind::Info,
         to: dest,
-        body: format!("rodada {round}: veja .octryx/feedback.md"),
+        body,
         refs: Some(MessageRefs {
             task_id: Some(task_id.clone()),
             files: vec![".octryx/feedback.md".to_string()],
@@ -2461,5 +2702,130 @@ mod checks_retry_tests {
         .await;
         assert!(res.is_none());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod protected_paths_tests {
+    use super::protected_paths_changed;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=Test"])
+            .args(["-c", &format!("user.email={}@{}", "test", "invalid")])
+            .args(args)
+            .env("HOME", dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn detects_edit_creation_deletion_rename_and_symlink_of_protected_paths() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path();
+        git(dir, &["init", "-q", "-b", "main"]);
+        for (path, body) in [
+            ("octryx.toml", "a"),
+            (".claude/settings.json", "a"),
+            (".codex/config.toml", "a"),
+            (".kiro/agents/x.json", "a"),
+            (".claude/notes.md", "a"),
+            ("src/lib.rs", "a"),
+        ] {
+            fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            fs::write(dir.join(path), body).unwrap();
+        }
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "base"]);
+        let base = git(dir, &["rev-parse", "HEAD"]);
+
+        let changed = |expected: &[&str]| {
+            let head = git(dir, &["rev-parse", "HEAD"]);
+            let mut got = protected_paths_changed(dir, &base, &head).unwrap();
+            got.sort();
+            assert_eq!(got, expected);
+        };
+
+        // Entrega sem caminho protegido.
+        fs::write(dir.join("src/lib.rs"), "b").unwrap();
+        fs::write(dir.join(".claude/notes.md"), "b").unwrap();
+        git(dir, &["commit", "-qam", "comum"]);
+        changed(&[]);
+
+        // Apagado.
+        git(dir, &["rm", "-q", "octryx.toml"]);
+        git(dir, &["commit", "-qm", "apaga"]);
+        changed(&["octryx.toml"]);
+
+        // Renomeado: aparecem origem e destino.
+        git(dir, &["mv", ".codex/config.toml", "src/config.toml"]);
+        git(dir, &["commit", "-qm", "renomeia"]);
+        changed(&[".codex/config.toml", "octryx.toml"]);
+
+        // Pasta trocada por link simbólico.
+        git(dir, &["rm", "-rq", ".kiro"]);
+        std::os::unix::fs::symlink("src", dir.join(".kiro")).unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "link"]);
+        changed(&[
+            ".codex/config.toml",
+            ".kiro",
+            ".kiro/agents/x.json",
+            "octryx.toml",
+        ]);
+
+        // Criado.
+        fs::write(dir.join(".mcp.json"), "{}").unwrap();
+        git(dir, &["add", "-f", ".mcp.json"]);
+        git(dir, &["commit", "-qm", "cria"]);
+        assert!(
+            protected_paths_changed(dir, &base, "HEAD")
+                .unwrap()
+                .contains(&".mcp.json".to_string())
+        );
+    }
+
+    #[test]
+    fn automation_paths_are_component_scoped() {
+        for path in [
+            ".github/workflows/ci.yml",
+            ".github/actions/x/action.yml",
+            "ci/run",
+            ".husky/pre-commit",
+            "hooks/post-checkout",
+            ".githooks",
+            "scripts/check.sh",
+            "crate/build.rs",
+            "app/package.json",
+            "Makefile",
+            "Dockerfile.dev",
+        ] {
+            assert!(super::requires_delivery_approval(path), "{path}");
+        }
+        for path in [
+            "scripts-old/a",
+            ".github/workflows-old/a",
+            ".github/ISSUE_TEMPLATE/bug.md",
+            "docs/Makefile.md",
+            "src/build.rs.bak",
+            "src/scripts.rs",
+        ] {
+            assert!(!super::requires_delivery_approval(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn git_failure_is_an_error_not_an_empty_list() {
+        let temp = tempfile::TempDir::new().unwrap();
+        git(temp.path(), &["init", "-q", "-b", "main"]);
+        assert!(protected_paths_changed(temp.path(), "nao-existe", "HEAD").is_err());
     }
 }

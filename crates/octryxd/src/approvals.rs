@@ -27,6 +27,24 @@ pub(crate) const APPROVAL_GRANT_TTL: ChronoDuration = ChronoDuration::minutes(30
 /// Tempo máximo em que um pedido aberto segura os relógios da task/rodada.
 pub(crate) const APPROVAL_WAIT_MAX_DURATION: ChronoDuration = ChronoDuration::hours(24);
 
+/// Nome da "ferramenta" do pedido que abre a parada por negações (ver `denials.rs`).
+pub(crate) const DENIAL_STOP_TOOL: &str = "octryx:denial_limit";
+
+/// Nome da "ferramenta" do pedido de entrega que altera configuração de agente (ver `cycle.rs`).
+pub(crate) const PROTECTED_DELIVERY_TOOL: &str = "octryx:protected_paths";
+
+/// Quantos arquivos o pedido de entrega lista.
+pub(crate) const PROTECTED_DELIVERY_MAX_FILES: usize = 10;
+
+/// Resposta do humano ao pedido de entrega com caminho protegido.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeliveryDecision {
+    Approved,
+    Denied(Option<String>),
+    /// Pedido cancelado sem decisão (pausa, fim da run, encerramento): a task segue `SUBMITTED`.
+    Cancelled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ApprovalKey {
     pub(crate) session_id: SessionId,
@@ -70,6 +88,8 @@ struct PendingApproval {
     tx: Option<oneshot::Sender<ApprovalOutcome>>,
     _wait_guard: Option<ReviewerWaitGuard>,
     hook_allow_carries_reason: bool,
+    /// Pedido de parada por negações: nunca vira liberação de uso único.
+    denial_stop: bool,
 }
 
 struct TakenApproval {
@@ -79,6 +99,7 @@ struct TakenApproval {
     tx: Option<oneshot::Sender<ApprovalOutcome>>,
     _wait_guard: Option<ReviewerWaitGuard>,
     hook_allow_carries_reason: bool,
+    denial_stop: bool,
 }
 
 enum BeginApproval {
@@ -141,9 +162,49 @@ impl ApprovalQueue {
                 tx: Some(tx),
                 _wait_guard: wait_guard,
                 hook_allow_carries_reason,
+                denial_stop: false,
             },
         );
         BeginApproval::Enqueued(rx)
+    }
+
+    /// Abre o pedido de parada por negações (sem hook esperando). `false` se já há um da sessão.
+    fn enqueue_denial_stop(
+        &self,
+        request: ApprovalRequest,
+        run_id: Option<RunId>,
+        wait_guard: Option<ReviewerWaitGuard>,
+    ) -> bool {
+        let mut state = self.state.lock().expect("approval queue mutex poisoned");
+        if state
+            .pending
+            .values()
+            .any(|p| p.denial_stop && p.request.session_id == request.session_id)
+        {
+            return false;
+        }
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let key = ApprovalKey::new(
+            request.session_id.clone(),
+            request.tool.clone(),
+            &request.approval_id,
+            request.workdir.clone(),
+        );
+        state.pending.insert(
+            request.approval_id.clone(),
+            PendingApproval {
+                seq,
+                key,
+                request,
+                run_id,
+                tx: None,
+                _wait_guard: wait_guard,
+                hook_allow_carries_reason: false,
+                denial_stop: true,
+            },
+        );
+        true
     }
 
     fn mark_expired(&self, approval_id: &str) -> Option<(ApprovalRequest, Option<RunId>)> {
@@ -174,6 +235,7 @@ impl ApprovalQueue {
             tx: p.tx,
             _wait_guard: p._wait_guard,
             hook_allow_carries_reason: p.hook_allow_carries_reason,
+            denial_stop: p.denial_stop,
         })
     }
 
@@ -210,6 +272,7 @@ impl ApprovalQueue {
                     tx: p.tx,
                     _wait_guard: p._wait_guard,
                     hook_allow_carries_reason: p.hook_allow_carries_reason,
+                    denial_stop: p.denial_stop,
                 });
             }
         }
@@ -235,6 +298,17 @@ impl ApprovalQueue {
         items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         items.into_iter().map(|(_, _, req)| req).collect()
     }
+}
+
+/// Entrega que altera caminho protegido, para `request_delivery_approval`.
+pub(crate) struct ProtectedDelivery<'a> {
+    pub(crate) task_id: &'a TaskId,
+    pub(crate) session_id: &'a SessionId,
+    pub(crate) run_id: Option<&'a RunId>,
+    pub(crate) workdir: &'a std::path::Path,
+    pub(crate) commit: &'a str,
+    pub(crate) files: &'a [String],
+    pub(crate) notify: &'a octryx_core::config::NotifyConfig,
 }
 
 pub(crate) struct HookAskContext {
@@ -305,7 +379,7 @@ impl SessionService {
         // Hook que morreu antes da resposta também não recebe a decisão: vale como tardia.
         let late_decision = taken.tx.as_ref().is_none_or(oneshot::Sender::is_closed);
 
-        if params.approve && late_decision {
+        if params.approve && late_decision && !taken.denial_stop {
             self.inner.approvals.insert_grant(
                 ApprovalGrant {
                     approval_id: taken.request.approval_id.clone(),
@@ -326,6 +400,23 @@ impl SessionService {
             &outcome,
         )
         .await?;
+
+        if taken.denial_stop {
+            self.finish_denial_stop(
+                &taken.request,
+                taken.run_id.as_ref(),
+                params.approve,
+                note.as_deref(),
+                now,
+            )
+            .await;
+            drop(taken._wait_guard);
+            self.notify_session_activity(&taken.request.session_id);
+            return Ok(outcome);
+        }
+        if !params.approve && late_decision {
+            self.count_late_denial(&taken.request).await;
+        }
 
         let should_send_runtime_msg =
             late_decision || (params.approve && note.is_some() && !taken.hook_allow_carries_reason);
@@ -360,6 +451,7 @@ impl SessionService {
         &self,
         entry: &SessionEntry,
         ctx: HookAskContext,
+        human_denied: &mut bool,
     ) -> Result<HookDecision, SessionError> {
         let timeout = self
             .inner
@@ -524,7 +616,200 @@ impl SessionService {
             }
         };
 
+        *human_denied = !outcome.approved && outcome.decided_by == "human";
         Ok(outcome_to_hook_decision(outcome, ctx.rule))
+    }
+
+    /// Abre o pedido de aprovação de uma entrega que altera caminho protegido e espera o humano.
+    /// O relógio da task fica parado enquanto o pedido está aberto. A chave inclui o commit:
+    /// aprovar vale só para ele. Quem decide é o humano (`approval.decide` é `HumanAction`).
+    pub(crate) async fn request_delivery_approval(
+        &self,
+        delivery: &ProtectedDelivery<'_>,
+    ) -> Result<DeliveryDecision, SessionError> {
+        let visible = |raw: &str| crate::policy::sanitize_command_for_approval(raw, None, 4096).0;
+        let shown: Vec<String> = delivery
+            .files
+            .iter()
+            .take(PROTECTED_DELIVERY_MAX_FILES)
+            .map(|f| visible(f))
+            .collect();
+        let mut command = format!("task: {}\ncommit: {}\n", delivery.task_id, delivery.commit);
+        for file in &shown {
+            command.push_str(file);
+            command.push('\n');
+        }
+        if delivery.files.len() > shown.len() {
+            command.push_str(&format!(
+                "... e mais {} arquivo(s)\n",
+                delivery.files.len() - shown.len()
+            ));
+        }
+        let approval_id = format!("apr-{}", Uuid::new_v4().simple());
+        let requested_at = self.inner.clock.now();
+        let req = ApprovalRequest {
+            approval_id: approval_id.clone(),
+            session_id: delivery.session_id.clone(),
+            role: SessionRole::Worker,
+            task_id: Some(delivery.task_id.clone()),
+            tool: PROTECTED_DELIVERY_TOOL.to_string(),
+            summary: format!(
+                "entrega da task {} exige revisão de caminhos protegidos ({} arquivo(s))",
+                delivery.task_id,
+                delivery.files.len()
+            ),
+            command,
+            command_truncated: false,
+            workdir: delivery.workdir.display().to_string(),
+            rule: Some("protected_paths".to_string()),
+            targets: shown,
+            requested_at,
+            expires_at: requested_at + APPROVAL_WAIT_MAX_DURATION,
+            waiting_decision: true,
+        };
+        let key = ApprovalKey::new(
+            delivery.session_id.clone(),
+            req.tool.clone(),
+            delivery.commit,
+            req.workdir.clone(),
+        );
+        let rx = match self.inner.approvals.begin_or_enqueue(
+            key,
+            req.clone(),
+            delivery.run_id.cloned(),
+            requested_at,
+            // O ciclo avisa o worker por conta própria; sem mensagem extra do runtime.
+            true,
+            || Some(self.approval_wait(delivery.task_id)),
+        ) {
+            BeginApproval::Granted(_) => return Ok(DeliveryDecision::Approved),
+            BeginApproval::Duplicate(existing) => {
+                warn!(approval_id = %existing, task = %delivery.task_id, "entrega já tem pedido aberto");
+                return Ok(DeliveryDecision::Cancelled);
+            }
+            BeginApproval::Enqueued(rx) => rx,
+        };
+        if let Err(err) = self
+            .publish_approval_event(
+                &approval_id,
+                "requested",
+                Some(delivery.task_id),
+                delivery.run_id,
+                &req,
+            )
+            .await
+        {
+            // Sem o evento o pedido não sobreviveria à reconciliação: tira da fila.
+            drop(self.inner.approvals.take_matching_and_drop_grants(
+                |p| p.request.approval_id == approval_id,
+                |_| false,
+            ));
+            return Err(err);
+        }
+        dispatch_notification(
+            delivery.notify,
+            "approval.requested",
+            format!("Octryx: aprovação pedida ({})", delivery.session_id),
+            req.summary.clone(),
+        );
+        Ok(match rx.await {
+            Ok(outcome) if outcome.approved => DeliveryDecision::Approved,
+            Ok(outcome) if outcome.decided_by == "human" => DeliveryDecision::Denied(outcome.note),
+            _ => DeliveryDecision::Cancelled,
+        })
+    }
+
+    /// Abre o pedido de parada por negações. Pedido de worker segura o relógio da task.
+    pub(crate) async fn enqueue_denial_stop(
+        &self,
+        role: SessionRole,
+        run_id: Option<&RunId>,
+        req: ApprovalRequest,
+        task_id: Option<&TaskId>,
+    ) -> bool {
+        let guard = if role == SessionRole::Worker {
+            task_id.map(|tid| self.approval_wait(tid))
+        } else {
+            None
+        };
+        if !self
+            .inner
+            .approvals
+            .enqueue_denial_stop(req.clone(), run_id.cloned(), guard)
+        {
+            return false;
+        }
+        if let Err(err) = self
+            .publish_approval_event(&req.approval_id, "requested", task_id, run_id, &req)
+            .await
+        {
+            warn!(approval_id = %req.approval_id, error = %err, "falha ao publicar pedido de parada por negações");
+            // Sem o evento o pedido não sobreviveria à reconciliação: tira da fila.
+            let taken = self.inner.approvals.take_matching_and_drop_grants(
+                |p| p.request.approval_id == req.approval_id,
+                |_| false,
+            );
+            drop(taken);
+            return false;
+        }
+        true
+    }
+
+    /// Decisão do humano sobre a parada: aprovar libera e zera; negar mantém parado.
+    /// Nos dois casos o agente recebe a nota do humano.
+    async fn finish_denial_stop(
+        &self,
+        req: &ApprovalRequest,
+        run_id: Option<&RunId>,
+        approved: bool,
+        note: Option<&str>,
+        now: DateTime<Utc>,
+    ) {
+        let entry = self
+            .inner
+            .entries
+            .read()
+            .expect("entries rwlock poisoned")
+            .get(&req.session_id)
+            .cloned();
+        if let Some(entry) = entry {
+            let mut st = entry.lock_denials();
+            if approved {
+                st.reset();
+            } else {
+                st.request_denied(now);
+            }
+        }
+        let instruction = note.unwrap_or("nenhuma");
+        let body = if approved {
+            format!(
+                "[octryx] Decisão de aprovação humana recebida.\n\
+decisão: aprovado\n\
+pedido: {}\n\
+escopo: sessão={} liberada da parada por negações; as contagens foram zeradas\n\
+instrução do humano: {instruction}\n\
+próximo passo: siga o trabalho considerando a instrução do humano.",
+                req.approval_id, req.session_id
+            )
+        } else {
+            format!(
+                "[octryx] Decisão de aprovação humana recebida.\n\
+decisão: negado\n\
+pedido: {}\n\
+escopo: sessão={} continua parada por negações\n\
+instrução do humano: {instruction}\n\
+próximo passo: não execute comandos, escrita nem ferramentas de terceiros; não tente o mesmo efeito por outro caminho; explique o que precisava e espere.",
+                req.approval_id, req.session_id
+            )
+        };
+        self.send_approval_runtime_message(
+            &req.session_id,
+            req.task_id.as_ref(),
+            run_id,
+            body,
+            now,
+        )
+        .await;
     }
 
     pub(crate) async fn deny_approvals_for_run(&self, run_id: &RunId, reason: &str) {
@@ -644,6 +929,19 @@ impl SessionService {
                 let _ = tx.send(outcome);
             }
             drop(item._wait_guard);
+            if item.denial_stop {
+                // Sessão segue parada: o próximo comando negado reabre o pedido.
+                let entry = self
+                    .inner
+                    .entries
+                    .read()
+                    .expect("entries rwlock poisoned")
+                    .get(&item.request.session_id)
+                    .cloned();
+                if let Some(entry) = entry {
+                    entry.lock_denials().request_failed();
+                }
+            }
             self.notify_session_activity(&item.request.session_id);
         }
     }
@@ -703,7 +1001,7 @@ impl SessionService {
         }
     }
 
-    async fn publish_approval_event<T: serde::Serialize>(
+    pub(crate) async fn publish_approval_event<T: serde::Serialize>(
         &self,
         approval_id: &str,
         event_name: &str,
@@ -808,6 +1106,7 @@ mod tests {
     use crate::guardrails::TaskEpochHistory;
     use crate::policy::CommandPolicy;
     use octryx_bus::{Clock, ManualClock, SqliteBus};
+    use octryx_core::api::ApprovalDecideParams;
     use octryx_core::config::PolicyConfig;
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -939,6 +1238,66 @@ mod tests {
             ChronoDuration::hours(2)
         );
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn denial_stop_request_pauses_worker_clock_and_never_becomes_grant() {
+        let start = Utc::now();
+        let clock = Arc::new(ManualClock::new(start));
+        let dir = TempDir::new().unwrap();
+        let bus = Arc::new(SqliteBus::open(dir.path().join("octryx.db")).unwrap());
+        let service = SessionService::new(
+            bus,
+            Arc::clone(&clock) as Arc<dyn octryx_bus::Clock>,
+            dir.path().to_path_buf(),
+        );
+        let task_id = TaskId::new("TASK-1").unwrap();
+        let session = SessionId::new("sess-stop").unwrap();
+        let mut req = sample_req(&session, start, false);
+        req.approval_id = "apr-stop".to_string();
+        req.tool = DENIAL_STOP_TOOL.to_string();
+        assert!(
+            service
+                .enqueue_denial_stop(SessionRole::Worker, None, req.clone(), Some(&task_id))
+                .await
+        );
+        // Um só pedido de parada por sessão.
+        assert!(
+            !service
+                .enqueue_denial_stop(SessionRole::Worker, None, req, Some(&task_id))
+                .await
+        );
+
+        clock.advance(ChronoDuration::hours(2));
+        let intervals = service.guardrail_pause_intervals(None, &task_id);
+        let history = TaskEpochHistory::from_task_events(&[], start)
+            .with_pause_intervals(&intervals, clock.now());
+        assert_eq!(history.paused_in_round, ChronoDuration::hours(2));
+
+        // Aprovar solta o relógio e não cria liberação de comando.
+        service
+            .approval_decide(ApprovalDecideParams {
+                approval_id: "apr-stop".to_string(),
+                approve: true,
+                note: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            service
+                .inner
+                .approvals
+                .state
+                .lock()
+                .unwrap()
+                .grants
+                .is_empty()
+        );
+        clock.advance(ChronoDuration::hours(1));
+        let intervals = service.guardrail_pause_intervals(None, &task_id);
+        let history = TaskEpochHistory::from_task_events(&[], start)
+            .with_pause_intervals(&intervals, clock.now());
+        assert_eq!(history.paused_in_round, ChronoDuration::hours(2));
     }
 
     #[test]

@@ -89,6 +89,16 @@ fn every_valid_transition_in_table_updates_state_round_and_revision() {
     assert_eq!(submitted.status, TaskStatus::Submitted);
     assert_eq!(submitted.round, 1);
 
+    // Só o Core devolve a entrega e conserva ambos os contadores.
+    let returned = transition(&submitted, TaskStatus::InProgress, &core, ts_offset(5)).unwrap();
+    assert_eq!(returned.round, submitted.round);
+    assert_eq!(returned.rounds_total, submitted.rounds_total);
+    assert_eq!(returned.revision, submitted.revision + 1);
+    assert!(matches!(
+        transition(&submitted, TaskStatus::InProgress, &human, ts_offset(5)),
+        Err(TransitionError::UnauthorizedActor { .. })
+    ));
+
     // SUBMITTED -> CHECKING
     let checking = transition(&submitted, TaskStatus::Checking, &core, ts_offset(5)).unwrap();
     assert_eq!(checking.status, TaskStatus::Checking);
@@ -298,6 +308,7 @@ fn exhaustive_invalid_transitions_are_rejected() {
         (TaskStatus::InProgress, TaskStatus::Escalated),
         (TaskStatus::InProgress, TaskStatus::InProgress),
         (TaskStatus::InProgress, TaskStatus::Cancelled),
+        (TaskStatus::Submitted, TaskStatus::InProgress),
         (TaskStatus::Submitted, TaskStatus::Checking),
         (TaskStatus::Checking, TaskStatus::ChangesRequested),
         (TaskStatus::Checking, TaskStatus::Reviewing),

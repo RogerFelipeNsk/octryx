@@ -1392,6 +1392,7 @@ impl SessionService {
             source,
             warning,
             profiles,
+            default_worker: cfg.roles.worker.map(|role| role.profile),
         })
     }
     /// Carrega o estado das runs a partir do log de eventos na primeira consulta/operação.
@@ -3851,12 +3852,16 @@ mod config_snapshot_tests {
         alterada.policy.deny_patterns.clear();
         alterada.policy.destructive_guard = false;
         alterada.policy.undo_checkpoints = false;
+        alterada.policy.max_consecutive_denials = 0;
+        alterada.policy.max_session_denials = 5;
         alterada.notify.command = vec!["segredo".into()];
         assert_eq!(
             chaves_protegidas_alteradas(&original, &alterada).unwrap(),
             vec![
                 "policy.deny_patterns",
                 "policy.destructive_guard",
+                "policy.max_consecutive_denials",
+                "policy.max_session_denials",
                 "policy.undo_checkpoints",
                 "notify.command"
             ]

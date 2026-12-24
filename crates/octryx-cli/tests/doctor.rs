@@ -151,6 +151,39 @@ fn check<'a>(checks: &'a [Value], name: &str) -> &'a Value {
 }
 
 #[test]
+fn doctor_can_locate_clients_without_executing_any_of_them() {
+    let tmp = TempDir::new().unwrap();
+    let bin = tmp.path().join("bin");
+    let data = tmp.path().join("data");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&data).unwrap();
+    let names = ["claude", "codex", "agy", "kiro-cli", "cursor-agent"];
+    for name in names {
+        write_exec(&bin.join(name), "#!/bin/sh\n: > \"$HOME/started\"\n");
+    }
+    let output = run_command(
+        Command::new(octryx_bin())
+            .arg("--data-dir")
+            .arg(&data)
+            .args(["--json", "doctor", "--no-harness-exec"])
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("PATH", &bin),
+        PROCESS_TIMEOUT,
+    );
+    let report = checks(&output);
+    for name in names {
+        let row = check(&report, &format!("harness.{name}"));
+        let detail = row["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("--no-harness-exec") && detail.contains(name),
+            "{detail}"
+        );
+    }
+    assert!(!tmp.path().join("started").exists());
+}
+
+#[test]
 fn doctor_reports_versions_hooks_duplicates_and_does_not_change_home() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");

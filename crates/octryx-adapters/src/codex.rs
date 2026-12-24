@@ -487,6 +487,13 @@ fn codex_explicit_sandbox(extra_args: &[String]) -> Option<CodexExplicitSandbox>
     found
 }
 
+pub(super) fn explicit_full_access(args: &[String]) -> bool {
+    matches!(
+        codex_explicit_sandbox(args),
+        Some(CodexExplicitSandbox::DangerFullAccess(_))
+    )
+}
+
 /// Decide se o lead Codex deve rodar sob o sandbox de SO do Octryx (`Ok(())`) ou manter o
 /// sandbox nativo do próprio Codex (`Err(motivo)`).
 pub fn codex_lead_uses_octryx_sandbox(

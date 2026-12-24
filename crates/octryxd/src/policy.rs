@@ -7,6 +7,7 @@ use octryx_core::api::{AgentCommandDecisionPayload, HookAction, HookDecision};
 use octryx_core::config::PolicyConfig;
 use regex::Regex;
 use serde_json::Value;
+use std::path::Path;
 
 use crate::destructive::{self, DestructiveContext, GitProbe};
 
@@ -29,6 +30,8 @@ pub struct CommandPolicy {
     ask: Vec<PolicyRule>,
     destructive_guard: bool,
     undo_checkpoints: bool,
+    max_consecutive_denials: u32,
+    max_session_denials: u32,
 }
 
 impl CommandPolicy {
@@ -55,7 +58,15 @@ impl CommandPolicy {
             ask: compile_list(&cfg.ask_patterns, &defaults.ask_patterns)?,
             destructive_guard: cfg.destructive_guard,
             undo_checkpoints: cfg.undo_checkpoints,
+            max_consecutive_denials: cfg.max_consecutive_denials,
+            max_session_denials: cfg.max_session_denials,
         })
+    }
+
+    /// `[policy] max_consecutive_denials` e `max_session_denials` (`0` desliga cada um).
+    #[must_use]
+    pub fn denial_limits(&self) -> (u32, u32) {
+        (self.max_consecutive_denials, self.max_session_denials)
     }
 
     /// `[policy] undo_checkpoints`: se há checkpoint antes de comando que apaga.
@@ -818,6 +829,56 @@ fn is_command_tool(lower: &str) -> bool {
     )
 }
 
+/// Ferramenta que a política cobre (comando, escrita e MCP de terceiros). Leitura de arquivo,
+/// MCP do Octryx e as demais ferramentas ficam de fora: não contam nem são paradas.
+pub(crate) fn is_policy_covered_tool(payload: &Value) -> bool {
+    let (tool, input) = extract_tool_and_input(payload);
+    if let Some(call) = parse_mcp_call(&tool, input) {
+        return !call.is_own();
+    }
+    let lower = tool.to_ascii_lowercase();
+    is_command_tool(&lower)
+        || is_write_tool(&lower)
+        || matches!(lower.as_str(), "fs_write" | "str_replace")
+}
+
+/// Texto do motivo quando o worker tenta gravar config de agente ou do Octryx (F2).
+const PROTECTED_WRITE_REASON: &str =
+    "configuração de agente é protegida; descreva a mudança ao lead";
+
+/// Nega `Write`/`Edit` (e equivalentes) do worker em caminho protegido do worktree, antes de o
+/// SO devolver só um erro de permissão. `None` para o que não é escrita ou não é protegido.
+pub(crate) fn protected_write_denial(payload: &Value, workdir: &Path) -> Option<HookDecision> {
+    let (tool, input) = extract_tool_and_input(payload);
+    let lower = tool.to_ascii_lowercase();
+    if !(is_write_tool(&lower) || matches!(lower.as_str(), "fs_write" | "str_replace")) {
+        return None;
+    }
+    let (Some(target), _) = extract_evaluable_and_summary(&tool, input) else {
+        return None;
+    };
+    let target = Path::new(target.trim());
+    let relative = if target.is_absolute() {
+        let resolved = workdir.canonicalize().ok();
+        target
+            .strip_prefix(workdir)
+            .ok()
+            .or_else(|| {
+                resolved
+                    .as_deref()
+                    .and_then(|w| target.strip_prefix(w).ok())
+            })?
+            .to_path_buf()
+    } else {
+        target.to_path_buf()
+    };
+    octryx_adapters::is_protected_worktree_path(&relative.to_string_lossy()).then(|| HookDecision {
+        action: HookAction::Deny,
+        reason: PROTECTED_WRITE_REASON.to_string(),
+        rule: Some("protected_paths".to_string()),
+    })
+}
+
 pub(crate) fn is_file_tool(tool: &str) -> bool {
     let lower = tool.to_ascii_lowercase();
     is_write_tool(&lower)
@@ -1231,6 +1292,46 @@ mod tests {
             err_ask.contains("regex inválida na política '(unclosed'"),
             "erro inesperado: {err_ask}"
         );
+    }
+
+    #[test]
+    fn protected_write_denial_covers_relative_absolute_and_each_tool() {
+        let wd = Path::new("/tmp/octryx-f2-wd");
+        for (tool, key) in [
+            ("Write", "file_path"),
+            ("Edit", "file_path"),
+            ("fs_write", "path"),
+            ("str_replace", "path"),
+            ("write_to_file", "TargetFile"),
+        ] {
+            for target in [
+                "octryx.toml",
+                "./.claude/hooks/x.sh",
+                "src/../.mcp.json",
+                "/tmp/octryx-f2-wd/.codex/config.toml",
+            ] {
+                let d = protected_write_denial(
+                    &serde_json::json!({"tool_name":tool,"tool_input":{key:target}}),
+                    wd,
+                )
+                .unwrap_or_else(|| panic!("{tool} {target}"));
+                assert_eq!(d.action, HookAction::Deny);
+                assert!(d.reason.contains("descreva a mudança ao lead"));
+            }
+        }
+        for (tool, target) in [
+            ("Write", "src/lib.rs"),
+            ("Write", ".claude/notes.md"),
+            ("Write", "/tmp/outro/octryx.toml"),
+            ("Read", "octryx.toml"),
+            ("Bash", "octryx.toml"),
+        ] {
+            let payload = serde_json::json!({"tool_name":tool,"tool_input":{"file_path":target,"command":target}});
+            assert!(
+                protected_write_denial(&payload, wd).is_none(),
+                "{tool} {target}"
+            );
+        }
     }
 
     #[test]

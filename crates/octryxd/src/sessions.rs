@@ -270,6 +270,7 @@ pub(crate) struct SessionEntry {
     pub(crate) state_watch_tx: watch::Sender<SessionState>,
     pub(crate) end_reason_override: Mutex<Option<String>>,
     pub(crate) last_human_input: Mutex<Option<Instant>>,
+    pub(crate) denials: Mutex<crate::denials::DenialState>,
     pub(crate) last_activity_at: Mutex<DateTime<Utc>>,
     pub(crate) activity_notify: Arc<Notify>,
     pub(crate) watchdog_cancel: Mutex<Option<watch::Sender<bool>>>,
@@ -1196,6 +1197,17 @@ impl SessionService {
                 return Err(map_adapter_err(err));
             }
         };
+        if octryx_adapters::reduced_protection(adapter.id(), &spec.extra_args) {
+            let protection = match sandbox_plan.kind {
+                SessionSandboxKind::MacosSeatbelt => "Seatbelt ativo",
+                SessionSandboxKind::LinuxLandlock => "Landlock ativo",
+                SessionSandboxKind::Harness => "sandbox do cliente",
+                SessionSandboxKind::None => "SEM SANDBOX DO OCTRYX",
+            };
+            plan.warnings.push(format!(
+                "ATENÇÃO: as opções informadas reduzem as proteções do cliente ({protection})."
+            ));
+        }
         if !profile.command.is_empty() && adapter.id() != "pty-generic" {
             plan.program = profile.command.clone();
         }
@@ -1549,6 +1561,7 @@ impl SessionService {
             state_watch_tx,
             end_reason_override: Mutex::new(None),
             last_human_input: Mutex::new(None),
+            denials: Mutex::new(crate::denials::DenialState::default()),
             last_activity_at: Mutex::new(started_at),
             activity_notify: Arc::new(Notify::new()),
             watchdog_cancel: Mutex::new(None),
@@ -2686,6 +2699,9 @@ impl SessionService {
         let event = parse_hook(&params.harness, &params.event, &payload_bytes)
             .map_err(|err| SessionError::InvalidParams(err.to_string()))?;
         let is_pre_tool_use = event.name == "PreToolUse";
+        if event.name == "UserPromptSubmit" {
+            self.note_prompt_submitted(&entry);
+        }
         let raw_payload = event.payload.clone();
 
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -2730,7 +2746,7 @@ impl SessionService {
                 )
             };
             // A análise pode consultar o git: fora das threads que atendem o daemon.
-            let (decision_payload, targets, discards) = {
+            let (mut decision_payload, targets, discards) = {
                 let entry = Arc::clone(&entry);
                 let payload = raw_payload.clone();
                 let token = params.token.clone();
@@ -2755,6 +2771,21 @@ impl SessionService {
                     SessionError::InvalidParams(format!("a análise do comando falhou: {err}"))
                 })?
             };
+            // Worker não grava config de agente (F2): negação normal, conta como as demais.
+            if entry.role == SessionRole::Worker
+                && decision_payload.decision.action != HookAction::Deny
+                && let Some(deny) =
+                    crate::policy::protected_write_denial(&raw_payload, &entry.spec.workdir)
+            {
+                decision_payload.decision = deny;
+            }
+            // Sessão parada por negações: comando, escrita e MCP de terceiros ficam negados.
+            let covered = crate::policy::is_policy_covered_tool(&raw_payload);
+            let mut stopped = false;
+            if covered && let Some(stop) = self.denial_stop_gate(&entry).await {
+                decision_payload.decision = stop;
+                stopped = true;
+            }
             publish_agent_event(
                 &*self.inner.bus,
                 &session_id,
@@ -2766,7 +2797,10 @@ impl SessionService {
             .await?;
             let tool = decision_payload.tool.clone();
             let task_id_undo = task_id.clone();
-            let final_decision = if decision_payload.decision.action == HookAction::Ask {
+            let policy_denied = decision_payload.decision.action == HookAction::Deny;
+            let denial_summary = decision_payload.summary.clone();
+            let mut human_denied = false;
+            let mut final_decision = if decision_payload.decision.action == HookAction::Ask {
                 let (raw_command, hook_workdir) =
                     crate::policy::extract_raw_command_and_workdir(&raw_payload);
                 let workdir =
@@ -2799,11 +2833,33 @@ impl SessionService {
                         rule: decision_payload.decision.rule,
                         targets: targets.iter().map(|t| visible(t)).collect(),
                     },
+                    &mut human_denied,
                 )
                 .await?
             } else {
                 decision_payload.decision
             };
+            if covered && !stopped {
+                // Só regra, guarda e negação do humano contam; espera, prazo e erro não.
+                let mask = |raw: &str| {
+                    crate::policy::sanitize_command_for_approval(raw, Some(&params.token), 200).0
+                };
+                if final_decision.action == HookAction::Allow {
+                    if let Some(stop) = self.denial_allowed(&entry) {
+                        final_decision = stop;
+                    }
+                } else if policy_denied || human_denied {
+                    self.count_denial(
+                        &entry,
+                        crate::denials::RecentDenial {
+                            tool: mask(&tool),
+                            summary: mask(&denial_summary),
+                            reason: mask(&final_decision.reason),
+                        },
+                    )
+                    .await;
+                }
+            }
             if discards
                 && final_decision.action == HookAction::Allow
                 && entry.policy.undo_checkpoints()
@@ -3127,10 +3183,17 @@ impl SessionService {
         } else {
             crate::runs::aplicar_config_protegida(atual, &lead_entry.config_protegida)
         };
-        if !config.agents.contains_key(&params.profile) {
+        let profile = params
+            .profile
+            .or_else(|| config.roles.worker.map(|r| r.profile))
+            .ok_or_else(|| {
+                SessionError::InvalidParams(
+                    "informe profile ou configure [roles.worker] profile em octryx.toml".into(),
+                )
+            })?;
+        if !config.agents.contains_key(&profile) {
             return Err(SessionError::SpawnFailed(format!(
-                "perfil '{}' não encontrado em octryx.toml / padrões",
-                params.profile
+                "perfil '{profile}' não encontrado em octryx.toml / padrões"
             )));
         }
 
@@ -3273,7 +3336,7 @@ impl SessionService {
 
         let (cols, rows) = lead_entry.pty.get().map_or((120, 40), |pty| pty.size());
         let spawn_params = SessionSpawnParams {
-            profile: params.profile,
+            profile,
             role: SessionRole::Worker,
             workdir: worktree_path.clone(),
             session_id: Some(worker_session_id.clone()),
@@ -4014,7 +4077,7 @@ impl SessionService {
         Ok(())
     }
 
-    async fn publish_runtime_message(
+    pub(crate) async fn publish_runtime_message(
         &self,
         recipient: &SessionId,
         task_id: Option<&TaskId>,
@@ -6032,6 +6095,7 @@ async fn deliver_initial_prompt(entry: &SessionEntry, pending_initial_prompt: &m
     let Some(pty) = entry.pty.get() else {
         return;
     };
+    entry.lock_denials().mark_daemon_inject();
     if let Err(err) = pty.paste(&prompt, true) {
         warn!(session = %entry.id, error = %err, "falha ao injetar prompt inicial no PTY");
     }
@@ -6050,6 +6114,7 @@ async fn flush_pending_notifications(
         return Vec::new();
     };
     let text = format_notification(pending_notifications);
+    entry.lock_denials().mark_daemon_inject();
     if let Err(err) = pty.paste(&text, true) {
         warn!(session = %entry.id, error = %err, "falha ao injetar notificação no PTY");
         return Vec::new();

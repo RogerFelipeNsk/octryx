@@ -185,15 +185,30 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 
 ## Configuration
 
+You can set default profiles in the project's `octryx.toml`. Both settings are optional.
+
+```toml
+[roles.lead]
+profile = "codex"
+
+[roles.worker]
+profile = "kiro"
+```
+
+In an interactive terminal, run `octryx` with no arguments to see the configured lead and command. Press Enter to cancel or type `s` to start it. Only accept commands you trust. An explicit profile such as `octryx claude` takes precedence. Without a configured lead the CLI still shows help.
+
+With a default worker, use `/dispatch <task>` or omit `profile` in the MCP tool `spawn_agent`. The daemon uses the worker profile frozen for this run. `get_playbook` reports it as `default_worker`. An explicit worker profile takes precedence. If neither is present, the daemon asks for a profile before creating a worktree.
+
 `octryx init` writes every section with its default value. The ones you are most likely to change:
 
 | Section | Keys |
 | --- | --- |
 | `[agents.<name>]` | `command`, `adapter`, `model`, `effort`, `env_allow`, `sandbox_writable`: one profile per harness or per model; the name is what you type after `octryx`. Extra harness flags go on the command line (`octryx codex -c …`) |
+| `[roles.lead]`, `[roles.worker]` | Optional `profile` for interactive launch or dispatch |
 | `[roles.reviewer]` | `profile`: which harness reviews each delivery |
 | `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run, `close_approved_after_minutes` (default 15, `0` = never) closes an idle worker after its task is approved |
 | `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
-| `[policy]` | `deny_patterns`, `ask_patterns`, `destructive_guard`, `undo_checkpoints`, `approval_timeout_seconds`, `lead_sandbox`, `lead_writable`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
+| `[policy]` | `deny_patterns`, `ask_patterns`, `destructive_guard`, `undo_checkpoints`, `max_consecutive_denials`, `max_session_denials`, `approval_timeout_seconds`, `lead_sandbox`, `lead_writable`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
 | `[ui]` | `prefix_key`, `open_workers`, `status_line` |
@@ -228,6 +243,10 @@ Then use `/dispatch agy-helium <task>`, `octryx codex-fast`, or `[roles.reviewer
 - An `octryx.toml` with any `[agents.*]` table replaces the built-in profiles, so keep every profile you use in the file (`octryx init` writes them all).
 
 ## The execution cycle
+
+Before running checks, the daemon asks for human approval if the submitted commit changes agent configuration or common automation files relative to the task base. Approval covers one commit. Denial returns the task to the worker in the same round. The lead cannot approve it.
+
+The review covers root directories `.github/workflows`, `.github/actions`, `.circleci`, `.buildkite`, `ci`, `scripts`, `hooks`, `.githooks` and `.husky`. It also covers common build files at any depth, including `Makefile`, `Dockerfile`, `Cargo.toml`, `build.rs`, `package.json`, `pyproject.toml`, `pom.xml` and Gradle scripts. These paths are matched by name. Other project-specific scripts may still run as part of the checks. Workers can edit automation files before submitting them.
 
 A worker delivers by committing. The `post-commit` hook (or the MCP tool `submit`) signals the core:
 
@@ -274,6 +293,8 @@ In another terminal, `octryx attach sess-w1` connects to the same PTY. Detach do
 
 ## Command policy and approvals
 
+Octryx warns when explicit client arguments reduce protection, including Codex `--yolo` or `--sandbox danger-full-access`, Claude Code `--permission-mode bypassPermissions`, agy `--dangerously-skip-permissions` and Kiro `--trust-all-tools`. The warning shows which sandbox is active and omits the argument values.
+
 Before a worker runs a matching tool, a pre-execution hook asks the core. `[policy]` in `octryx.toml` decides:
 
 - **deny** — blocked (destructive git, `sudo`, touching harness config dirs, …);
@@ -287,6 +308,8 @@ With `[policy] destructive_guard = true` (the default, frozen per run), command 
 - **allow**: a worker's own worktree, temporary folders, and files in a lead's project that are ignored or committed without changes.
 
 With `[policy] undo_checkpoints = true` (the default, frozen per run, needs `destructive_guard`), an allowed command that deletes or discards something inside the project, directly or after your approval, first gets a snapshot of the worktree, untracked files included, in `refs/octryx/undo/<session>/<n>` (message: the masked command). Restore with `git restore --source=<ref> --worktree -- <path>`. The index and the branch are not touched, a snapshot identical to the last one is skipped, the 20 newest per session are kept, and a failure or more than 5 s only logs a warning: the command still runs. Each one publishes `agents.<id>.undo_checkpoint`.
+
+An agent that insists after being denied is stopped. `[policy] max_consecutive_denials` (default 3) and `max_session_denials` (default 20) count `deny` rules, the destructive guard and your own `deny`; `0` turns each off and both are frozen per run (`octryx policy show` lists them). A request still waiting or past its deadline, a hook error and a repeat of an open request do not count; an allowed command, write or third-party MCP tool resets the consecutive count only. At the limit, commands, writes and third-party MCP tools get a short fixed denial, while file reads and Octryx's own MCP tools keep working. One request opens in `octryx approvals` (also in the launcher and the notification) with the session, the limit and the last 5 denials, masked. Approving it resets both counts and gives the agent your note; denying keeps the session stopped, and a new request opens only if the agent tries again after 5 minutes. It never becomes a one-use grant. A worker's lead gets one message per stop, and the task clock stays paused while the request is open. A lead's consecutive count also resets when you type a new message in its terminal (harnesses with a prompt hook only). The event `agents.<id>.denial_limit` is published once per stop.
 
 `octryx undo` lists those snapshots, newest first, and works with the daemon stopped (git only). `octryx undo <session>/<n> [paths…]` shows what would change; add `--apply` to restore the files that vanished or changed since the snapshot into the worktree the snapshot came from (recorded in the commit body as `Octryx-Worktree:`; it must still be a worktree of the same repository, and `--here` applies to the current one instead, required for snapshots without that line). The snapshot keeps the exact bytes on disk: no Git LFS filter, `core.autocrlf` or attribute conversion, while the global `core.excludesFile` is honored. It saves the current state as a new snapshot first (so the undo can be undone), never deletes files created later, never touches the index, the branch or commits, and refuses `..`, absolute paths and symlinks, and `--apply` from inside an Octryx session. It cannot recover files ignored by git or anything outside the project. Snapshots stay in the local Git object database, so an untracked file that holds a secret and is not ignored is stored there too; plain `git push` does not send them, `git push --mirror` does. Drop them with `git update-ref -d <ref>`.
 
@@ -341,6 +364,8 @@ octryx runs [--all]
 
 ## Diagnosing the environment
 
+Use `octryx doctor --no-harness-exec` to locate clients without starting them. The report marks versions as unchecked. This also works with `--json`. The default version checks execute each client's version command, which may access OS services.
+
 Run `octryx doctor` before a run to check harness versions and duplicate binaries in `PATH`, global Claude Code and Codex hooks, the local `[notify]` command, the daemon socket and data directory, pending folder-trust entries, and operational issues:
 
 - **Stale daemon binary (`daemon.binary`)**: warns when the running `octryxd` has a different version or executable identity than the installed binary, or when an older daemon does not report it, and suggests `octryx stop --all` followed by reopening.
@@ -383,7 +408,7 @@ Octryx is a **local, same-user** runtime. It is not a container or a multi-tenan
 - The core, not the lead, transitions task state. Worker-written messages are marked as data, not instructions.
 - Command policy (deny / ask / allow) plus harness-side deny lists. Human approval for `ask`.
 - Workers in managed worktrees get their own branch. Merge to the main line is a human step after `approved`.
-- On macOS (Seatbelt) and Linux (Landlock), the lead, every worker, the oneshot reviewer and task checks run inside the OS sandbox (Codex leads stay on Codex's native sandbox by default; see [OS sandbox for the lead](#os-sandbox-for-the-lead)). Workers and checks can write in the worktree; the reviewer cannot. Workers can update only their own managed branch in the shared Git directory.
+- On macOS (Seatbelt) and Linux (Landlock), the lead, every worker, the oneshot reviewer and task checks run inside the OS sandbox (Codex leads stay on Codex's native sandbox by default; see [OS sandbox for the lead](#os-sandbox-for-the-lead)). Workers and checks can write in the worktree, except agent and Octryx configuration files (see [Landlock on Linux](#landlock-on-linux) for the Linux limit); the reviewer cannot. Workers can update only their own managed branch in the shared Git directory.
 - `env_allow` per profile; reviewer sessions are oneshot and read-only.
 - Secret and personal-data scan on every delivery (`scripts/check-sensitive.sh` equivalent). Example paths such as `/Users/example/project` are allowed in docs and tests.
 - Process groups and `octryx stop --all` so children are not left behind.
@@ -440,6 +465,7 @@ On Linux, Octryx starts each worker, oneshot reviewer and check through `octryx-
 - **Requirements:** Landlock ABI 2 or newer (kernel 5.19+) and `octryx-sandbox` next to `octryxd`. With `lead_sandbox = "os"`, `worker_sandbox = "auto"` or `worker_sandbox = "os"`, a missing requirement refuses the spawn (use `--no-sandbox` / `lead_sandbox = "none"` for the lead, or `worker_sandbox = "none"` for workers, review and checks).
 - **How denials work:** Landlock can only allow. Each protected path is excluded by allowing its siblings instead, as they exist when the session starts. A worker cannot create new top-level entries in a folder that contains a protected path. This also applies to a `sandbox_writable` folder that contains a denied read path.
 - **Git:** the worker can write the Git objects, its worktree metadata and its own branch ref. Branches are allowed per folder, so `octryx/worker-a` also allows the other `octryx/*` branches; a branch name without `/` opens all of `refs/heads`. `.git/config`, `.git/hooks`, `refs/heads/main` and `.git/packed-refs.lock` stay protected (Git prints a warning about the lock, the commit still succeeds).
+- **Agent configuration in the worktree:** on macOS the profile denies workers, review and checks writing `octryx.toml`, `octryx-playbook.md`, `.mcp.json`, `.claude/{settings.json,settings.local.json,hooks,agents,commands}`, `.codex`, `.kiro/{settings,hooks,agents}`, `.gemini/settings.json` and `.agents/hooks.json`, and renaming or removing their parent folders. On Linux Landlock cannot deny a subfolder of a writable root without also blocking new files in the worktree root, so the OS does not block these writes. Instead, when a worker delivers, the daemon compares the commit with the task's base and, if it touches any of those paths, opens a request in `octryx approvals` before the checks (approve: continues, for that commit only; deny: the task returns to the worker with your note, same round). The lead cannot decide it. A worker that rewrites the file and reverts it before delivering is not caught on Linux.
 - **Not covered:** the regex rules of the macOS profile, worker/reviewer network, UDP and Unix sockets for checks (with `checks_network = "deny"`, Landlock blocks only TCP `bind` and `connect` and requires ABI 4 / kernel 6.7+), and reads beyond the deny-read list.
 
 Docker Desktop's shared folders from macOS (`fakeowner`) do not work with Landlock; `scripts/linux/check.sh` copies the tree into the container for that reason.

@@ -499,7 +499,11 @@ async fn run_accept_and_scheduler_loop(
         }
     }
 
-    drop(lock_file);
+    // Um filho entre fork e exec ainda pode ter uma cópia do descritor.
+    // Libere o lock antes de concluir shutdown, mesmo se essa cópia existir.
+    if let Err(err) = lock_file.unlock() {
+        fatal_error.get_or_insert_with(|| anyhow::anyhow!("falha ao liberar lock: {err}"));
+    }
     match fatal_error {
         Some(err) => Err(err),
         None => Ok(()),

@@ -61,12 +61,17 @@ impl DoctorCheck {
 }
 
 /// Roda o diagnóstico e devolve o código de saída da CLI (0 ou 1).
-pub async fn run(data_dir: Option<PathBuf>, json: bool, verbose: bool) -> Result<i32> {
+pub async fn run(
+    data_dir: Option<PathBuf>,
+    json: bool,
+    verbose: bool,
+    no_harness_exec: bool,
+) -> Result<i32> {
     let data_dir = resolve_data_dir(data_dir)?;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut checks = Vec::new();
 
-    check_harnesses(&path, &mut checks).await;
+    check_harnesses(&path, &mut checks, no_harness_exec).await;
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut hook_commands = Vec::new();
@@ -389,7 +394,11 @@ async fn check_sandbox(checks: &mut Vec<DoctorCheck>) {
     checks.extend(evaluate_sandbox_checks(lead_sandbox, worker_sandbox, probe));
 }
 
-async fn check_harnesses(path: &std::ffi::OsStr, checks: &mut Vec<DoctorCheck>) {
+async fn check_harnesses(
+    path: &std::ffi::OsStr,
+    checks: &mut Vec<DoctorCheck>,
+    no_harness_exec: bool,
+) {
     for name in HARNESS_NAMES {
         let check_name = format!("harness.{name}");
         let candidates = executable_candidates(name, path);
@@ -401,6 +410,17 @@ async fn check_harnesses(path: &std::ffi::OsStr, checks: &mut Vec<DoctorCheck>) 
             ));
             continue;
         };
+        if no_harness_exec {
+            checks.push(DoctorCheck::new(
+                check_name,
+                CheckStatus::Ok,
+                format!(
+                    "{} — versão não consultada (--no-harness-exec)",
+                    binary.display()
+                ),
+            ));
+            continue;
+        }
         let adapter_id = *name;
         let adapter_id = if adapter_id == "kiro-cli" {
             "kiro"

@@ -47,3 +47,9 @@ ox.py --data-dir /tmp/example-octryx-data events 'runs.*.paused'
 ```
 
 Never use a production checkout or allow a test notification command to run arbitrary shell commands.
+
+## Offline proxy checks
+
+Run `cargo test --locked --offline -p octryx-netproxy` after fetching dependencies. The tests use Rust TCP clients on loopback, a fake resolver and local servers. The CONNECT test sends a synthetic TLS record prefix and verifies the exact bytes received by the server. It does not verify any installed client or complete a TLS handshake.
+
+Keep proxy tests independent of installed AI clients and system credential stores. A temporary HOME and network restrictions alone do not isolate the macOS Keychain. Use a disposable VM with a separate test account for checks that require a real client.

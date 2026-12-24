@@ -933,6 +933,25 @@ impl CoreService {
         .await
     }
 
+    /// Transiciona `SUBMITTED -> IN_PROGRESS` (`tasks.<id>.returned`): o humano negou a entrega
+    /// que alterava config de agente. A rodada não muda.
+    pub async fn return_task_to_worker(
+        &self,
+        task_id: TaskId,
+        note: Option<&str>,
+        causation_id: Option<EventId>,
+    ) -> Result<TaskState, CoreServiceError> {
+        self.apply_core_transition(
+            task_id,
+            TaskStatus::InProgress,
+            "returned",
+            causation_id,
+            serde_json::json!({ "reason": "protected_paths", "note": note }),
+            |_| {},
+        )
+        .await
+    }
+
     /// Transiciona `CHECKING -> REVIEWING` (`tasks.<id>.checks.passed`) e grava `last_diff_hash`.
     pub async fn record_checks_passed(
         &self,

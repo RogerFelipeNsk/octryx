@@ -544,6 +544,8 @@ pub struct PlaybookResult {
     pub warning: Option<String>,
     /// Perfis da configuração congelada da run.
     pub profiles: Vec<PlaybookProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_worker: Option<String>,
 }
 
 /// Parâmetros de `msg.send`.
@@ -705,8 +707,9 @@ pub struct AgentTaskUpdateBaseResult {
 pub struct AgentSpawnParams {
     /// Token do lead.
     pub token: String,
-    /// Perfil do worker.
-    pub profile: String,
+    /// Sem perfil explícito, usa roles.worker da run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Task atribuída, quando houver.
     #[serde(default)]
     pub task_id: Option<TaskId>,

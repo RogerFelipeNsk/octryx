@@ -294,7 +294,7 @@ pub fn render_takeover_overlay(
     )
 }
 
-fn load_workdir_config(workdir: &Path) -> Result<OctryxConfig> {
+pub(crate) fn load_workdir_config(workdir: &Path) -> Result<OctryxConfig> {
     let path = workdir.join("octryx.toml");
     match std::fs::read_to_string(&path) {
         Ok(raw) => OctryxConfig::from_toml_str(&raw)
