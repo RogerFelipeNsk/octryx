@@ -76,7 +76,7 @@ async fn hook(rpc: &mut Rpc, token: &str, event: &str, payload: Value) {
     )
     .await;
 }
-async fn type_in_terminal(socket: &Path, session: &str) {
+async fn attach_terminal(socket: &Path, session: &str) -> tokio::net::unix::OwnedWriteHalf {
     let (reader, mut writer) = UnixStream::connect(socket).await.unwrap().into_split();
     let request = json!({"jsonrpc":"2.0","id":1,"method":METHOD_SESSION_ATTACH,
         "params":{"session_id":session,"cols":80,"rows":24}});
@@ -89,6 +89,12 @@ async fn type_in_terminal(socket: &Path, session: &str) {
         .read_until(b'\n', &mut answer)
         .await
         .unwrap();
+    let reply: Value = serde_json::from_slice(&answer).unwrap();
+    assert!(reply.get("result").is_some(), "{reply}");
+    writer
+}
+
+async fn type_in_terminal(mut writer: tokio::net::unix::OwnedWriteHalf) {
     writer
         .write_all(&AttachFrame::Data(b"1".to_vec()).encode())
         .await
@@ -299,6 +305,13 @@ async fn scenario(case: u8) {
         daemon.shutdown().await.unwrap();
         return;
     }
+    // A conexão RPC pode demorar mais que os 200 ms simulados. Prepare o
+    // terminal antes de abrir o pedido e envie a resposta somente depois.
+    let terminal = if case == 5 {
+        Some(attach_terminal(daemon.socket_path(), &worker_id).await)
+    } else {
+        None
+    };
     if case < 2 || case == 5 {
         hook(
             &mut rpc,
@@ -310,8 +323,8 @@ async fn scenario(case: u8) {
         if case == 1 {
             hook(&mut rpc, &worker, "Stop", json!({})).await;
         }
-        if case == 5 {
-            type_in_terminal(daemon.socket_path(), &worker_id).await;
+        if let Some(writer) = terminal {
+            type_in_terminal(writer).await;
         }
     } else {
         let tool = if case == 3 { "Bash" } else { "Read" };
@@ -361,6 +374,26 @@ async fn scenario(case: u8) {
                 .unwrap()
                 .contains("pode estar esperando")
         );
+    }
+    if case == 5 {
+        // A resposta anterior não pode suprimir um novo pedido sem resposta.
+        hook(&mut rpc, &worker, "Stop", json!({})).await;
+        hook(&mut rpc, &worker, "UserPromptSubmit", json!({})).await;
+        hook(
+            &mut rpc,
+            &worker,
+            "Notification",
+            json!({"notification_type":"permission_prompt"}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while fs::read_to_string(&notified).unwrap_or_default().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("o segundo pedido precisa gerar aviso");
+        assert_eq!(fs::read_to_string(&notified).unwrap().lines().count(), 1);
     }
     daemon.shutdown().await.unwrap();
 }

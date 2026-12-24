@@ -97,13 +97,13 @@ fn run_octryx(data_dir: &Path, cwd: &Path, args: &[&str]) -> Output {
         .expect("executar octryx")
 }
 
-fn spawn_daemon(data_dir: &Path) -> ChildGuard {
+fn spawn_daemon(binary: &Path, data_dir: &Path) -> ChildGuard {
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(data_dir.join("octryxd.log"))
         .unwrap();
-    let child = Command::new(octryxd_bin())
+    let child = Command::new(binary)
         .arg("--data-dir")
         .arg(data_dir)
         .stdin(Stdio::null())
@@ -205,6 +205,8 @@ fn wait_for_pending_approval(data_dir: &Path, cwd: &Path, timeout: Duration) -> 
 
 #[tokio::test]
 async fn e2e_exec009_security_approvals_and_git_guard_with_real_octryx_cli() {
+    // A compilação é pré-requisito do teste. Os 30 s medem o cenário completo.
+    let daemon_bin = octryxd_bin();
     tokio::time::timeout(Duration::from_secs(30), async {
         // Diretório curto em /tmp para respeitar SUN_LEN do Unix socket.
         let data_dir_tmp = tempfile::Builder::new()
@@ -403,7 +405,7 @@ env_allow = ["PATH"]
         assert!(run_git(repo, &["commit", "--quiet", "-m", "init"]).status.success());
         assert!(run_git(repo, &["checkout", "--quiet", "-b", "base"]).status.success());
 
-        let mut daemon = spawn_daemon(data_dir);
+        let mut daemon = spawn_daemon(&daemon_bin, data_dir);
         let sock = data_dir.join("octryxd.sock");
 
         let lead_tok_file = data_dir.join("lead.tok");

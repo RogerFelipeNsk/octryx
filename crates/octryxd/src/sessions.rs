@@ -273,6 +273,7 @@ pub(crate) struct SessionEntry {
     pub(crate) state_watch_tx: watch::Sender<SessionState>,
     pub(crate) end_reason_override: Mutex<Option<String>>,
     pub(crate) last_human_input: Mutex<Option<Instant>>,
+    attention_answered: AtomicBool,
     pub(crate) denials: Mutex<crate::denials::DenialState>,
     pub(crate) last_activity_at: Mutex<DateTime<Utc>>,
     pub(crate) activity_notify: Arc<Notify>,
@@ -401,6 +402,7 @@ impl SessionEntry {
     }
 
     fn note_human_input(&self) {
+        self.attention_answered.store(true, Ordering::Release);
         *self
             .last_human_input
             .lock()
@@ -1600,6 +1602,7 @@ impl SessionService {
             state_watch_tx,
             end_reason_override: Mutex::new(None),
             last_human_input: Mutex::new(None),
+            attention_answered: AtomicBool::new(false),
             denials: Mutex::new(crate::denials::DenialState::default()),
             last_activity_at: Mutex::new(started_at),
             activity_notify: Arc::new(Notify::new()),
@@ -5086,7 +5089,6 @@ async fn run_session_supervisor(
     // sem alterar o estado da sessão, o prazo ou a contagem de atividade.
     let mut possible_background_command = false;
     let mut idle_worker_since = Instant::now();
-    let mut attention_since = Instant::now();
     let mut attention_notified = false;
     let mut file_tool_deadline: Option<(Instant, String)> = None;
     let mut reported_turn_failures: HashSet<String> = HashSet::new();
@@ -5130,8 +5132,7 @@ async fn run_session_supervisor(
                     .and_then(|inner| *inner.attention_notice_override.read().ok()?)
                     .map(|v| v.0)
                     .unwrap_or(ATTENTION_NOTICE_AFTER);
-                attention_since = Instant::now();
-                attention_deadline = Some(attention_since + timeout);
+                attention_deadline = Some(Instant::now() + timeout);
                 attention_notified = false;
             }
         } else {
@@ -5642,9 +5643,7 @@ async fn run_session_supervisor(
                 attention_notified = true;
                 // Quem já digitou no terminal viu o pedido: alguns harnesses só mudam de estado
                 // no próximo hook, bem depois da resposta.
-                let answered = entry
-                    .human_input_remaining(attention_since.elapsed())
-                    .is_some();
+                let answered = entry.attention_answered.load(Ordering::Acquire);
                 if current_state == SessionState::NeedsAttention && !answered {
                     let session = entry.id.to_string();
                     let body = format!("sessão {session} parada à espera de resposta no terminal, em geral um pedido de permissão do próprio harness; só o humano responde: `octryx attach {session}`");
@@ -6488,6 +6487,11 @@ async fn apply_state_change(
     }
 
     let from = *current_state;
+    // Comece a contar respostas antes de expor o pedido ao terminal. A publicação
+    // assíncrona do evento pode terminar depois que o humano já digitou.
+    if change.state == SessionState::NeedsAttention {
+        entry.attention_answered.store(false, Ordering::Release);
+    }
     *current_state = change.state;
     if change.state == SessionState::Busy
         && entry.pause_instruction_delivered.load(Ordering::Acquire)
