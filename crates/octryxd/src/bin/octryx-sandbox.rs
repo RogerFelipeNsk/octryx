@@ -49,6 +49,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !octryxd::landlock::landlock_abi().is_some_and(|abi| abi >= 2) {
         return Err("kernel não oferece Landlock ABI 2 ou superior".into());
     }
+    if rules.proxy_port == Some(0) || (rules.proxy_port.is_some() && !rules.deny_network) {
+        return Err("regras de proxy TCP inválidas".into());
+    }
     if rules.deny_network && !octryxd::landlock::landlock_supports_tcp() {
         return Err(
             "kernel não oferece Landlock ABI 4 ou superior (necessário para bloquear TCP)".into(),
@@ -73,7 +76,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         let mut rights = AccessFs::from_read(abi);
-        if path.is_file() {
+        if !path.is_dir() {
             rights &= AccessFs::from_file(abi);
         }
         ruleset = ruleset.add_rule(PathBeneath::new(fd, rights))?;
@@ -96,11 +99,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if rules.deny_network {
         // Ruleset separado para não alterar o CompatLevel usado nas regras de arquivos.
-        let net_status = Ruleset::default()
+        let mut network = Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)?
-            .create()?
-            .restrict_self()?;
+            .create()?;
+        if let Some(port) = rules.proxy_port {
+            network = network.add_rule(landlock::NetPort::new(port, AccessNet::ConnectTcp))?;
+        }
+        let net_status = network.restrict_self()?;
         if net_status.ruleset != RulesetStatus::FullyEnforced {
             return Err("restrição de rede TCP do Landlock não foi aplicada".into());
         }

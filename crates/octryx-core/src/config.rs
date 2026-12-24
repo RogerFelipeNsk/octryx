@@ -1,6 +1,7 @@
 //! Tipos e serialização TOML para configuração do projeto em `octryx.toml` (§17, D23).
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +66,7 @@ pub struct OctryxConfig {
     pub mcp: McpConfig,
     /// Política de comandos (D26) e de modais de inicialização (D27).
     pub policy: PolicyConfig,
+    pub sandbox: SandboxConfig,
     /// Notificações ao humano (Fase 4a).
     pub notify: NotifyConfig,
     /// Execução dos checks (Fase 4a).
@@ -140,13 +142,112 @@ impl Default for OctryxConfig {
             roles: RolesConfig::default(),
             mcp: McpConfig::default(),
             policy: PolicyConfig::default(),
+            sandbox: SandboxConfig::default(),
             notify: NotifyConfig::default(),
             checks: ChecksConfig::default(),
         }
     }
 }
 
+/// Origem de cada campo efetivo (`default`, `global` ou `project`).
+pub type ConfigSources = BTreeMap<String, String>;
+
+fn read_layer(path: &Path, preview: Option<&str>) -> Result<toml::Table, String> {
+    let contents;
+    let raw = match preview {
+        Some(raw) => raw,
+        None => {
+            contents = match std::fs::read_to_string(path) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                    return Ok(toml::Table::new());
+                }
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            };
+            &contents
+        }
+    };
+    toml::from_str(raw).map_err(|e: toml::de::Error| format!("{}: {}", path.display(), e.message()))
+}
+
+fn overlay(base: &mut toml::Table, next: toml::Table) {
+    for (key, value) in next {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(existing)), toml::Value::Table(table)) => {
+                overlay(existing, table)
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+fn record_sources(table: &toml::Table, prefix: &str, origin: &str, sources: &mut ConfigSources) {
+    for (key, value) in table {
+        let name = format!("{prefix}{key}");
+        if let Some(children) = value.as_table() {
+            record_sources(children, &format!("{name}."), origin, sources);
+        } else {
+            sources.insert(name, origin.into());
+        }
+    }
+}
+
 impl OctryxConfig {
+    #[must_use]
+    pub fn global_path(home: &Path) -> PathBuf {
+        home.join(".config/octryx/config.toml")
+    }
+
+    pub fn load_project(workdir: &Path) -> Result<Self, String> {
+        let home = std::env::home_dir()
+            .filter(|p| p.is_absolute())
+            .ok_or("cannot determine home directory for global Octryx policy")?;
+        Self::load_project_in(workdir, &home)
+    }
+
+    pub fn load_project_in(workdir: &Path, home: &Path) -> Result<Self, String> {
+        Self::load_with_sources(workdir, home).map(|(cfg, _)| cfg)
+    }
+
+    pub fn load_with_sources(workdir: &Path, home: &Path) -> Result<(Self, ConfigSources), String> {
+        Self::preview(workdir, home, None, None)
+    }
+
+    /// Valida antes de gravar. `None` lê do disco e `Some("")` simula ausência.
+    pub fn preview(
+        workdir: &Path,
+        home: &Path,
+        global: Option<&str>,
+        project: Option<&str>,
+    ) -> Result<(Self, ConfigSources), String> {
+        let global_path = Self::global_path(home);
+        let project_path = workdir.join("octryx.toml");
+        let global = read_layer(&global_path, global)?;
+        let project = read_layer(&project_path, project)?;
+        let mut merged = toml::Table::new();
+        let mut sources = ConfigSources::new();
+        if !global.is_empty() {
+            // Sem arquivo global, manter a substituição histórica da tabela de agentes.
+            merged.insert(
+                "agents".into(),
+                toml::Value::try_from(Self::default().agents).map_err(|e| e.to_string())?,
+            );
+            overlay(&mut merged, global.clone());
+        }
+        let baseline =
+            Self::decode(&merged).map_err(|e| format!("{}: {e}", global_path.display()))?;
+        overlay(&mut merged, project.clone());
+        let cfg = Self::decode(&merged).map_err(|e| format!("{}: {e}", project_path.display()))?;
+        check_global_security(&global, &baseline, &cfg)?;
+        let effective = toml::Table::try_from(&cfg).map_err(|e| e.to_string())?;
+        record_sources(&effective, "", "default", &mut sources);
+        record_sources(&global, "", "global", &mut sources);
+        record_sources(&project, "", "project", &mut sources);
+        Ok((cfg, sources))
+    }
+
     /// Serializa a configuração em formato TOML legível.
     pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
         toml::to_string_pretty(self)
@@ -154,7 +255,34 @@ impl OctryxConfig {
 
     /// Faz o parse de um documento `octryx.toml`.
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(raw)
+        let table: toml::Table = toml::from_str(raw)?;
+        Self::decode(&table)
+    }
+
+    fn decode(table: &toml::Table) -> Result<Self, toml::de::Error> {
+        use serde::de::Error;
+        let cfg: Self = table.clone().try_into()?;
+        if cfg.policy.sandbox_profile == SandboxProfile::Strict {
+            if let Some(allowed) = &cfg.policy.network_domains
+                && !subset(&cfg.sandbox.strict.domains, allowed)
+            {
+                return Err(toml::de::Error::custom(
+                    "sandbox.strict.domains cannot expand policy.network_domains. Run octryx sandbox setup",
+                ));
+            }
+            let strict = table.get("sandbox").and_then(|v| v.get("strict"));
+            if ["read", "write", "domains"]
+                .iter()
+                .any(|key| strict.and_then(|v| v.get(*key)).is_none())
+                || cfg.policy.lead_sandbox == LeadSandboxMode::None
+                || cfg.policy.worker_sandbox == WorkerSandboxMode::None
+            {
+                return Err(toml::de::Error::custom(
+                    "strict requires OS sandboxing and [sandbox.strict] read, write, domains. Run octryx sandbox setup",
+                ));
+            }
+        }
+        Ok(cfg)
     }
 
     /// Gera o conteúdo TOML padrão criado por `octryx init` (decisão D23 / §17).
@@ -165,6 +293,18 @@ impl OctryxConfig {
             .expect("configuração padrão deve serializar em TOML");
         // O padrão fica comentado: o usuário descomenta para trocar (`read-only` ou `none`).
         raw.replace(
+            "[sandbox.strict]\nread = []\nwrite = []\ndomains = []",
+            "# Run octryx sandbox setup to configure [sandbox.strict].",
+        )
+        .replace(
+            "sandbox_profile = \"standard\"",
+            "# sandbox_profile = \"standard\"",
+        )
+        .replace(
+            "isolate_caches = false",
+            "# isolate_caches = false\n# network_domains = [] # Deny all domains. Omit to inherit.",
+        )
+        .replace(
             "codex_lead_sandbox = \"workspace-write\"",
             "# codex_lead_sandbox = \"workspace-write\"  # or \"read-only\" or \"none\"",
         )
@@ -413,10 +553,37 @@ impl Default for McpConfig {
     }
 }
 
+/// Perfil de isolamento de processos.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxProfile {
+    #[default]
+    Standard,
+    Strict,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub strict: StrictConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StrictConfig {
+    pub read: Vec<String>,
+    pub write: Vec<String>,
+    pub domains: Vec<String>,
+}
+
 /// Seção `[policy]` (D26, D27).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
+    pub sandbox_profile: SandboxProfile,
+    pub isolate_caches: bool,
+    /// Ausente permite acesso irrestrito. Uma lista vazia bloqueia toda a rede.
+    pub network_domains: Option<Vec<String>>,
     /// Regex (sobre o comando ou alvo) que sempre bloqueiam.
     pub deny_patterns: Vec<String>,
     /// Regex que exigem aprovação humana.
@@ -561,6 +728,9 @@ impl Default for PolicyConfig {
     fn default() -> Self {
         let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
         Self {
+            sandbox_profile: SandboxProfile::Standard,
+            isolate_caches: false,
+            network_domains: None,
             deny_patterns: v(&[
                 r"\bgit\b[^|;&\n]*\spush\b",
                 r"\bgit\s+reset\s+--hard\b",
@@ -596,9 +766,283 @@ impl Default for PolicyConfig {
     }
 }
 
+fn subset(items: &[String], allowed: &[String]) -> bool {
+    items.iter().all(|item| allowed.contains(item))
+}
+
+fn check_global_security(
+    explicit: &toml::Table,
+    baseline: &OctryxConfig,
+    effective: &OctryxConfig,
+) -> Result<(), String> {
+    let conflict = |field: &str| {
+        format!(
+            "octryx.toml cannot weaken global {field}. Review the global policy before changing project permissions."
+        )
+    };
+    let g = &baseline.policy;
+    let p = &effective.policy;
+    let has = |field: &str| explicit.get("policy").and_then(|v| v.get(field)).is_some();
+    let sandbox_rules = has("sandbox_deny_read") || g.network_domains.is_some() || g.isolate_caches;
+    let codex_level = |mode| match mode {
+        CodexSandboxMode::None => 0,
+        CodexSandboxMode::WorkspaceWrite => 1,
+        CodexSandboxMode::ReadOnly => 2,
+    };
+    let disabled_or_higher = |old, new| old != 0 && (new == 0 || new > old);
+    for (key, weaker) in [
+        (
+            "sandbox_profile",
+            g.sandbox_profile == SandboxProfile::Strict
+                && p.sandbox_profile != SandboxProfile::Strict,
+        ),
+        ("isolate_caches", g.isolate_caches && !p.isolate_caches),
+        (
+            "lead_sandbox",
+            g.lead_sandbox != LeadSandboxMode::None && p.lead_sandbox == LeadSandboxMode::None,
+        ),
+        (
+            "worker_sandbox",
+            g.worker_sandbox != WorkerSandboxMode::None
+                && p.worker_sandbox == WorkerSandboxMode::None,
+        ),
+        (
+            "codex_lead_sandbox",
+            codex_level(p.codex_lead_sandbox) < codex_level(g.codex_lead_sandbox),
+        ),
+        (
+            "checks_network",
+            g.checks_network == ChecksNetworkMode::Deny
+                && p.checks_network != ChecksNetworkMode::Deny,
+        ),
+        (
+            "destructive_guard",
+            g.destructive_guard && !p.destructive_guard,
+        ),
+        (
+            "undo_checkpoints",
+            g.undo_checkpoints && !p.undo_checkpoints,
+        ),
+        (
+            "max_auto_responses",
+            p.max_auto_responses > g.max_auto_responses,
+        ),
+        (
+            "approval_timeout_seconds",
+            p.approval_timeout_seconds > g.approval_timeout_seconds,
+        ),
+        (
+            "max_consecutive_denials",
+            disabled_or_higher(g.max_consecutive_denials, p.max_consecutive_denials),
+        ),
+        (
+            "max_session_denials",
+            disabled_or_higher(g.max_session_denials, p.max_session_denials),
+        ),
+        ("deny_patterns", !subset(&g.deny_patterns, &p.deny_patterns)),
+        ("ask_patterns", !subset(&g.ask_patterns, &p.ask_patterns)),
+        (
+            "trusted_workdirs",
+            !subset(&p.trusted_workdirs, &g.trusted_workdirs),
+        ),
+        ("lead_writable", !subset(&p.lead_writable, &g.lead_writable)),
+        (
+            "sandbox_deny_read",
+            !subset(&g.sandbox_deny_read, &p.sandbox_deny_read),
+        ),
+        (
+            "sandbox_allow_read",
+            !subset(&p.sandbox_allow_read, &g.sandbox_allow_read),
+        ),
+        (
+            "network_domains",
+            !subset(
+                p.network_domains.as_deref().unwrap_or_default(),
+                g.network_domains.as_deref().unwrap_or_default(),
+            ),
+        ),
+    ] {
+        if weaker
+            && (has(key)
+                || (key == "sandbox_allow_read" && has("sandbox_deny_read"))
+                || (sandbox_rules && matches!(key, "lead_sandbox" | "worker_sandbox")))
+        {
+            return Err(conflict(&format!("policy.{key}")));
+        }
+    }
+    let global = &baseline.sandbox.strict;
+    let project = &effective.sandbox.strict;
+    for (key, before, after) in [
+        ("read", &global.read, &project.read),
+        ("write", &global.write, &project.write),
+        ("domains", &global.domains, &project.domains),
+    ] {
+        if explicit
+            .get("sandbox")
+            .and_then(|v| v.get("strict"))
+            .and_then(|v| v.get(key))
+            .is_some()
+            && !subset(after, before)
+        {
+            return Err(conflict(&format!("sandbox.strict.{key}")));
+        }
+    }
+    for (name, profile) in &baseline.agents {
+        if explicit
+            .get("agents")
+            .and_then(|v| v.get(name))
+            .and_then(|v| v.get("sandbox_writable"))
+            .is_some()
+            && !subset(
+                &effective.agents[name].sandbox_writable,
+                &profile.sandbox_writable,
+            )
+        {
+            return Err(conflict(&format!("agents.{name}.sandbox_writable")));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preview(global: &str, project: &str) -> Result<(OctryxConfig, ConfigSources), String> {
+        let home = std::env::temp_dir().join(ulid::Ulid::generate().to_string());
+        OctryxConfig::preview(&home.join("project"), &home, Some(global), Some(project))
+    }
+
+    #[test]
+    fn layers_attribute_values_and_preview_without_writing() {
+        let home = std::env::temp_dir().join(ulid::Ulid::generate().to_string());
+        let workdir = home.join("project");
+        let path = OctryxConfig::global_path(&home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        assert_eq!(
+            OctryxConfig::load_project_in(&workdir, &home).unwrap(),
+            OctryxConfig::default()
+        );
+        std::fs::write(
+            &path,
+            "[run]\nmax_concurrent=6\nbudget_minutes=60\n[agents.codex]\nmodel='global'",
+        )
+        .unwrap();
+        std::fs::write(
+            workdir.join("octryx.toml"),
+            "[run]\nbudget_minutes=30\n[agents.codex]\neffort='high'",
+        )
+        .unwrap();
+        let (cfg, origin) = OctryxConfig::load_with_sources(&workdir, &home).unwrap();
+        assert_eq!(cfg.run.max_concurrent, 6);
+        assert_eq!(cfg.run.budget_minutes, 30);
+        assert_eq!(cfg.agents["codex"].model.as_deref(), Some("global"));
+        assert_eq!(origin["run.max_concurrent"], "global");
+        assert_eq!(origin["run.budget_minutes"], "project");
+        assert_eq!(origin["agents.codex.effort"], "project");
+        assert_eq!(origin["agents.codex.command"], "default");
+        let (proposed, _) = OctryxConfig::preview(&workdir, &home, None, Some("")).unwrap();
+        assert_eq!(proposed.run.budget_minutes, 60);
+        assert_eq!(OctryxConfig::load_project_in(&workdir, &home).unwrap(), cfg);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn project_only_keeps_legacy_agent_map_and_absent_network_policy() {
+        let raw = "[agents.custom]\ncommand='tool'\nadapter='pty-generic'";
+        let cfg = preview("", raw).unwrap().0;
+        assert_eq!(cfg, OctryxConfig::from_toml_str(raw).unwrap());
+        assert_eq!(cfg.agents.len(), 1);
+        assert_eq!(cfg.policy.network_domains, None);
+    }
+
+    #[test]
+    fn project_may_narrow_explicit_global_permissions() {
+        let global = "[policy]\nnetwork_domains=['example.org']\ndeny_patterns=['one']\nmax_session_denials=4";
+        let project =
+            "[policy]\nnetwork_domains=[]\ndeny_patterns=['one','two']\nmax_session_denials=1";
+        let (cfg, _) = preview(global, project).unwrap();
+        assert_eq!(cfg.policy.network_domains, Some(vec![]));
+        assert_eq!(cfg.policy.deny_patterns, ["one", "two"]);
+        assert_eq!(
+            OctryxConfig::from_toml_str(&cfg.to_toml_string().unwrap()).unwrap(),
+            cfg
+        );
+    }
+
+    #[test]
+    fn explicit_global_security_cannot_be_relaxed() {
+        for (global, project) in [
+            (
+                "policy.checks_network='deny'",
+                "policy.checks_network='allow'",
+            ),
+            ("policy.worker_sandbox='os'", "policy.worker_sandbox='none'"),
+            (
+                "policy.codex_lead_sandbox='read-only'",
+                "policy.codex_lead_sandbox='workspace-write'",
+            ),
+            (
+                "policy.max_session_denials=2",
+                "policy.max_session_denials=0",
+            ),
+            (
+                "policy.undo_checkpoints=true",
+                "policy.undo_checkpoints=false",
+            ),
+            ("policy.isolate_caches=true", "policy.isolate_caches=false"),
+            ("policy.deny_patterns=['one']", "policy.deny_patterns=[]"),
+            (
+                "policy.sandbox_deny_read=['~/secret']",
+                "policy.sandbox_allow_read=['~/secret']",
+            ),
+            (
+                "policy.network_domains=[]",
+                "policy.network_domains=['example.org']",
+            ),
+            ("policy.network_domains=[]", "policy.lead_sandbox='none'"),
+            (
+                "agents.codex.sandbox_writable=[]",
+                "agents.codex.sandbox_writable=['/']",
+            ),
+        ] {
+            let err = preview(global, project).unwrap_err();
+            assert!(err.contains("cannot weaken"), "{global} / {project}: {err}");
+        }
+        assert!(preview("policy.worker_sandbox='typo'", "policy.worker_sandbox='os'").is_err());
+    }
+
+    #[test]
+    fn strict_is_explicit_and_fails_closed() {
+        let incomplete = "policy.sandbox_profile='strict'";
+        let complete = format!("{incomplete}\n[sandbox.strict]\nread=[]\nwrite=[]\ndomains=[]");
+        for raw in [
+            incomplete,
+            &format!("{incomplete}\n[sandbox.strict]\nread=[]\nwrite=[]"),
+        ] {
+            let err = OctryxConfig::from_toml_str(raw).unwrap_err();
+            assert!(err.to_string().contains("octryx sandbox setup"));
+        }
+        let wider = complete.replace("domains=[]", "domains=['example.org']");
+        assert!(preview("policy.network_domains=[]", &wider).is_err());
+        assert!(
+            preview(
+                &complete,
+                "policy.sandbox_profile='standard'\npolicy.network_domains=['example.org']"
+            )
+            .is_err()
+        );
+        let cfg = preview(&complete, "").unwrap().0;
+        assert_eq!(cfg.policy.sandbox_profile, SandboxProfile::Strict);
+        assert_eq!(
+            OctryxConfig::from_toml_str(&cfg.to_toml_string().unwrap()).unwrap(),
+            cfg
+        );
+        assert!(preview(&complete, "policy.sandbox_profile='standard'").is_err());
+        assert!(preview(&complete, "sandbox.strict.write=['/']").is_err());
+        assert!(preview(&complete, "policy.worker_sandbox='none'").is_err());
+    }
 
     #[test]
     fn default_roles_are_optional_and_round_trip() {
@@ -685,6 +1129,7 @@ mod tests {
     #[test]
     fn init_template_comments_the_codex_lead_sandbox_default() {
         let template = OctryxConfig::default_template_toml();
+        assert!(!template.contains("\n[sandbox.strict]"));
         assert!(template.contains("# codex_lead_sandbox = \"workspace-write\""));
         assert!(template.contains("# or \"read-only\" or \"none\""));
         assert!(!template.contains("\ncodex_lead_sandbox"));

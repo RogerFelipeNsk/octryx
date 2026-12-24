@@ -1269,3 +1269,108 @@ async fn daemon_checks_network_deny_blocks_tcp_without_affecting_worker() {
     .await
     .expect("daemon checks_network os test timed out");
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn strict_worker_pty_uses_private_cache_and_proxy_without_reading_sibling() {
+    #[cfg(target_os = "linux")]
+    if !octryxd::landlock::landlock_supports_tcp() {
+        // Sem ABI 4 o launcher recusa a execução. O teste de sucesso exige controle TCP.
+        return;
+    }
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("data");
+    let workdir = root.path().join("work");
+    let home = root.path().join("fixture-home");
+    for path in [&workdir, &home, &data_dir] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(home.join("private-fixture"), "synthetic").unwrap();
+    fs::write(workdir.join("input"), "fixture\n").unwrap();
+    let script = workdir.join("fake.sh");
+    write_exec(
+        &script,
+        r#"#!/bin/sh
+fail() { printf '%s' "$1" > verdict; exit 1; }
+[ -t 0 ] || fail pty
+read -r input < input && [ "$input" = fixture ] || fail workdir
+case "$TMPDIR" in */octryx-cache-*/tmp) ;; *) fail tmpdir ;; esac
+printf 'example\n' > "$TMPDIR/probe" || fail tmp-write
+read -r probe < "$TMPDIR/probe" && [ "$probe" = example ] || fail tmp-read
+/bin/cat input >/dev/null || fail reader
+if /bin/cat ../fixture-home/private-fixture >/dev/null 2>&1; then fail secret; fi
+case "$HTTPS_PROXY" in http://octryx:?*@127.0.0.1:[0-9]*) ;; *) fail proxy ;; esac
+[ "$HTTP_PROXY" = "$HTTPS_PROXY" ] && [ "$https_proxy" = "$HTTP_PROXY" ] || fail proxy-env
+printf '%s' "$TMPDIR" > cache-location
+printf ok > verdict
+"#,
+    );
+    fs::write(
+        workdir.join("octryx.toml"),
+        format!(
+            r#"
+[notify]
+command = []
+[policy]
+sandbox_profile = "strict"
+worker_sandbox = "os"
+lead_sandbox = "os"
+[sandbox.strict]
+read = []
+write = []
+domains = ["example.invalid"]
+[agents.fake]
+command = "{}"
+adapter = "pty-generic"
+env_allow = ["HOME", "PATH"]
+"#,
+            script.display()
+        ),
+    )
+    .unwrap();
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir,
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    daemon
+        .sessions()
+        .set_sandbox_exec_path_for_test(Some(env!("CARGO_BIN_EXE_octryx-sandbox").into()));
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let spawned = spawn_worker(
+        &mut rpc,
+        &workdir,
+        "worker-strict",
+        BTreeMap::from([("HOME".to_owned(), home.display().to_string())]),
+    )
+    .await;
+    assert!(
+        spawned.get("error").is_none(),
+        "falha ao iniciar worker strict"
+    );
+    let verdict = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(result) = fs::read_to_string(workdir.join("verdict"))
+                && !result.is_empty()
+            {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("worker strict não produziu veredito");
+    assert_eq!(verdict, "ok");
+    let tmp = fs::read_to_string(workdir.join("cache-location")).unwrap();
+    daemon.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Path::new(&tmp).exists() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("cache do worker permaneceu após o encerramento");
+}

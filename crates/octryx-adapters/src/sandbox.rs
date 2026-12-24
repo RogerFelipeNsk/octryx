@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const HOME_BEHAVIOR_PATHS: &[&str] = &[
+    ".config/octryx/config.toml",
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".claude/CLAUDE.md",
@@ -101,7 +102,18 @@ pub struct LandlockRules {
     /// Quando `true`, o lançador bloqueia `bind`/`connect` TCP via Landlock ABI 4+.
     #[serde(default)]
     pub deny_network: bool,
+    /// Exceção para conexão TCP. O Landlock filtra a porta, não o endereço.
+    #[serde(default)]
+    pub proxy_port: Option<u16>,
 }
+
+const SHARED_CACHES: &[&str] = &[
+    ".cache",
+    "Library/Caches",
+    ".npm",
+    ".cargo/registry",
+    ".cargo/git",
+];
 
 const LEAD_BUILD_CACHES: &[&str] = &[
     ".gradle/caches",
@@ -179,16 +191,105 @@ pub struct SandboxSpec {
     /// Nunca é aplicado a `Worker` nem a `Reviewer`.
     pub deny_network: bool,
     pub data_dir: PathBuf,
+    pub strict: bool,
+    pub proxy_port: Option<u16>,
+    pub cache_dir: Option<PathBuf>,
+    pub strict_read: Vec<PathBuf>,
+}
+
+impl SandboxSpec {
+    fn network(&self) -> std::io::Result<(bool, Option<u16>)> {
+        if self.proxy_port == Some(0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "porta de proxy inválida",
+            ));
+        }
+        if self.kind == SandboxKind::Checks && self.deny_network {
+            return Ok((true, None));
+        }
+        Ok((self.strict || self.proxy_port.is_some(), self.proxy_port))
+    }
+
+    fn read_roots(&self, system: &[&str]) -> std::io::Result<Vec<PathBuf>> {
+        let mut roots = vec![self.workdir.clone()];
+        roots.extend(self.strict_read.iter().cloned());
+        roots.extend(self.extra_writable.iter().cloned());
+        roots.extend(self.cache_dir.iter().cloned());
+        if let Some(git) = &self.git {
+            roots.push(absolute_path(&self.workdir, &git.common_dir));
+        }
+        if let Some(git) = &self.lead_git {
+            roots.push(git.repo_root.clone());
+            roots.push(absolute_path(&self.workdir, &git.common_dir));
+            if let Some(private) = &git.private_dir {
+                roots.push(absolute_path(&self.workdir, private));
+            }
+        }
+        let home = canonical_or_nearest(&self.home)?;
+        let data = canonical_or_nearest(&self.data_dir)?;
+        for root in &mut roots {
+            *root = canonical_or_nearest(root)?;
+            if home.starts_with(&*root) || data.starts_with(&*root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "raiz de leitura ampla demais para strict: {}",
+                        root.display()
+                    ),
+                ));
+            }
+        }
+        roots.extend(system.iter().map(PathBuf::from));
+        Ok(roots)
+    }
 }
 
 /// Gera o perfil Seatbelt; caminhos ausentes são resolvidos pelo ancestral existente mais próximo.
 pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     let mut out = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
     let mut writable = Vec::new();
-    writable.push((PathBuf::from("/dev"), false));
-    writable.push((PathBuf::from("/private/tmp"), false));
-    writable.push((PathBuf::from("/private/var/folders"), false));
-    writable.extend(spec.tmp_dirs.iter().cloned().map(|path| (path, false)));
+    if spec.strict {
+        // O carregador do macOS exige acesso literal a /, sem liberar descendentes.
+        out.push_str("(deny file-read*)\n(allow file-read* (literal \"/\"))\n(deny mach-lookup)\n");
+        // A resolução de /var/folders (TMPDIR), /tmp e /etc exige metadados dos links.
+        out.push_str(
+            "(allow file-read-metadata (literal \"/var\") (literal \"/tmp\") (literal \"/etc\"))\n",
+        );
+        for path in spec.read_roots(&[
+            "/bin",
+            "/sbin",
+            "/usr/bin",
+            "/usr/sbin",
+            "/usr/lib",
+            "/usr/libexec",
+            "/usr/share",
+            "/System/Library",
+            "/private/var/select/sh",
+            "/private/etc/hosts",
+            "/private/etc/resolv.conf",
+            "/dev/null",
+            "/dev/zero",
+            "/dev/random",
+            "/dev/urandom",
+            "/dev/tty",
+            "/dev/fd",
+        ])? {
+            out.push_str(&format!(
+                "(allow file-read* (subpath \"{}\"))\n",
+                sbpl_escape(&path.to_string_lossy())
+            ));
+        }
+    }
+    if spec.strict || spec.cache_dir.is_some() {
+        writable.push((PathBuf::from("/dev/null"), true));
+        writable.push((PathBuf::from("/dev/tty"), true));
+    } else {
+        writable.push((PathBuf::from("/dev"), false));
+        writable.push((PathBuf::from("/private/tmp"), false));
+        writable.push((PathBuf::from("/private/var/folders"), false));
+        writable.extend(spec.tmp_dirs.iter().cloned().map(|path| (path, false)));
+    }
 
     match spec.kind {
         SandboxKind::Worker | SandboxKind::Checks => {
@@ -217,18 +318,14 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
         }
         writable.extend(git_write_paths(spec, git)?);
     }
-    for cache in [
-        ".cache",
-        "Library/Caches",
-        ".npm",
-        ".cargo/registry",
-        ".cargo/git",
-    ] {
-        writable.push((spec.home.join(cache), false));
-    }
-    if spec.kind == SandboxKind::Lead {
-        for cache in LEAD_BUILD_CACHES {
+    if !spec.strict && spec.cache_dir.is_none() {
+        for cache in SHARED_CACHES {
             writable.push((spec.home.join(cache), false));
+        }
+        if spec.kind == SandboxKind::Lead {
+            for cache in LEAD_BUILD_CACHES {
+                writable.push((spec.home.join(cache), false));
+            }
         }
     }
     writable.extend(
@@ -241,10 +338,7 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     for (path, literal) in writable {
         push_allow(&mut out, &path, literal)?;
     }
-    if matches!(
-        spec.kind,
-        SandboxKind::Lead | SandboxKind::Worker | SandboxKind::Reviewer
-    ) {
+    if !spec.strict && spec.kind != SandboxKind::Checks {
         for path in &spec.state_dirs {
             match path {
                 SandboxPath::Subpath(path) => push_allow(&mut out, path, false)?,
@@ -259,6 +353,9 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
         push_deny(&mut out, &spec.home.join(path))?;
     }
     push_deny(&mut out, &spec.data_dir)?;
+    if let Some(cache) = &spec.cache_dir {
+        push_allow(&mut out, cache, false)?;
+    }
     if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Checks) {
         push_allow_within_data_dir(&mut out, &spec.data_dir, &spec.workdir, false)?;
         if let Some(git) = &spec.git {
@@ -300,34 +397,88 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     if spec.kind != SandboxKind::Lead {
         push_protected_worktree_denies(&mut out, &spec.workdir)?;
     }
-    match spec.kind {
-        SandboxKind::Lead => {}
-        SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => {
-            for path in &spec.deny_read {
-                push_read_deny(&mut out, path)?;
-            }
+    if spec.cache_dir.is_some() {
+        for cache in SHARED_CACHES.iter().chain(LEAD_BUILD_CACHES) {
+            push_deny(&mut out, &spec.home.join(cache))?;
         }
     }
-    if spec.deny_network && spec.kind == SandboxKind::Checks {
+    if spec.strict || spec.kind != SandboxKind::Lead {
+        for path in &spec.deny_read {
+            push_read_deny(&mut out, path)?;
+        }
+    }
+    if spec.strict {
+        // Cobre também HOME sintético e acessos por caminhos explicitamente liberados.
+        out.push_str(
+            r##"(deny file-read* file-write* (regex #"(^|/)Library/Keychains(/|$)"))
+"##,
+        );
+    }
+    let (deny_network, proxy_port) = spec.network()?;
+    if deny_network {
         out.push_str("(deny network*)\n");
+        if matches!(spec.kind, SandboxKind::Lead | SandboxKind::Worker) {
+            // Hooks e MCP usam apenas o socket de controle. Não reabra o diretório de dados.
+            let socket = canonical_or_nearest(&spec.data_dir)?.join("octryxd.sock");
+            out.push_str(&format!(
+                "(allow network-outbound (remote unix-socket (literal \"{}\")))\n",
+                sbpl_escape(&socket.to_string_lossy())
+            ));
+        }
+        if let Some(port) = proxy_port {
+            out.push_str(&format!(
+                "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+            ));
+        }
     }
     Ok(out)
 }
 
 /// Gera permissões Landlock com a mesma entrada usada para o perfil Seatbelt.
 pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std::io::Error> {
-    let mut read = match spec.kind {
-        SandboxKind::Lead => cover(Path::new("/"), &[])?,
-        SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => {
-            cover(Path::new("/"), &spec.deny_read)?
+    let (deny_network, proxy_port) = spec.network()?;
+    let mut read = if spec.strict {
+        let mut granted = Vec::new();
+        for path in spec.read_roots(&[
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/usr/bin",
+            "/usr/sbin",
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/libexec",
+            "/usr/share",
+            "/etc/ld.so.cache",
+            "/etc/hosts",
+            "/etc/resolv.conf",
+            "/etc/nsswitch.conf",
+            "/etc/ssl/certs",
+            "/dev/null",
+            "/dev/zero",
+            "/dev/urandom",
+            "/dev/random",
+        ])? {
+            granted.extend(cover(&path, &spec.deny_read)?);
         }
+        granted
+    } else if spec.kind == SandboxKind::Lead {
+        cover(Path::new("/"), &[])?
+    } else {
+        cover(Path::new("/"), &spec.deny_read)?
     };
 
-    let mut roots: Vec<PathBuf> = ["/dev", "/tmp", "/var/tmp", "/dev/shm"]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
-    roots.extend(spec.tmp_dirs.iter().cloned());
+    let mut roots = if spec.strict || spec.cache_dir.is_some() {
+        vec![PathBuf::from("/dev/null")]
+    } else {
+        let mut roots: Vec<_> = ["/dev", "/tmp", "/var/tmp", "/dev/shm"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        roots.extend(spec.tmp_dirs.iter().cloned());
+        roots
+    };
     match spec.kind {
         SandboxKind::Worker | SandboxKind::Checks => roots.push(spec.workdir.clone()),
         SandboxKind::Lead => {
@@ -343,19 +494,18 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
         }
         SandboxKind::Reviewer => {}
     }
-    for cache in [".cache", ".npm", ".cargo/registry", ".cargo/git"] {
-        roots.push(spec.home.join(cache));
-    }
-    if spec.kind == SandboxKind::Lead {
-        for cache in LEAD_BUILD_CACHES {
+    if !spec.strict && spec.cache_dir.is_none() {
+        for cache in [".cache", ".npm", ".cargo/registry", ".cargo/git"] {
             roots.push(spec.home.join(cache));
+        }
+        if spec.kind == SandboxKind::Lead {
+            for cache in LEAD_BUILD_CACHES {
+                roots.push(spec.home.join(cache));
+            }
         }
     }
     roots.extend(spec.extra_writable.iter().cloned());
-    if matches!(
-        spec.kind,
-        SandboxKind::Lead | SandboxKind::Worker | SandboxKind::Reviewer
-    ) {
+    if !spec.strict && spec.kind != SandboxKind::Checks {
         for item in &spec.state_dirs {
             match item {
                 SandboxPath::Subpath(p) => roots.push(p.clone()),
@@ -394,10 +544,7 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
         write_dirs.extend(cover(&root, &write_denied)?);
     }
     // Literal state paths grant access to the existing file only.
-    if matches!(
-        spec.kind,
-        SandboxKind::Lead | SandboxKind::Worker | SandboxKind::Reviewer
-    ) {
+    if !spec.strict && spec.kind != SandboxKind::Checks {
         for item in &spec.state_dirs {
             if let SandboxPath::Literal(path) = item
                 && path.is_file()
@@ -436,10 +583,30 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
             }
         }
     }
+    if let Some(cache) = &spec.cache_dir {
+        write_dirs.extend(existing_canonical(cache)?);
+    }
+    // Uma regra de escrita Landlock concede também leitura, inclusive nas reaberturas.
+    if spec.strict || spec.cache_dir.is_some() {
+        let mut denied = spec.deny_read.clone();
+        if spec.cache_dir.is_some() {
+            denied.extend(
+                SHARED_CACHES
+                    .iter()
+                    .chain(LEAD_BUILD_CACHES)
+                    .map(|path| spec.home.join(path)),
+            );
+        }
+        let mut filtered = Vec::new();
+        for root in write_dirs.drain(..).chain(write_files.drain(..)) {
+            filtered.extend(cover(&root, &denied)?);
+        }
+        write_dirs = filtered;
+    }
     // Landlock directory rights cannot be attached to files. Coverage can produce either.
     let mut covered = Vec::new();
     for path in write_dirs.drain(..) {
-        if path.is_file() {
+        if path.is_file() || path == Path::new("/dev/null") {
             write_files.push(path);
         } else if path.is_dir() {
             covered.push(path);
@@ -454,7 +621,8 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
         read,
         write_dirs,
         write_files,
-        deny_network: spec.deny_network && spec.kind == SandboxKind::Checks,
+        deny_network,
+        proxy_port,
     })
 }
 
@@ -551,6 +719,10 @@ fn cover(root: &Path, denied: &[PathBuf]) -> Result<Vec<PathBuf>, std::io::Error
             }
             Err(error) => return Err(error),
         };
+        // Uma permissão para um irmão não deve seguir um link para fora da raiz.
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            continue;
+        }
         let path = entry.path();
         let canonical = match path.canonicalize() {
             Ok(path) => path,
@@ -619,8 +791,176 @@ mod landlock_rule_tests {
             extra_writable: vec![],
             deny_read: vec![root.join("home/.ssh")],
             deny_network: false,
+            strict: false,
+            proxy_port: None,
+            cache_dir: None,
+            strict_read: Vec::new(),
             data_dir: root.join("data"),
         }
+    }
+
+    fn strict_fixture(root: &Path) -> SandboxSpec {
+        let mut spec = input(root);
+        spec.strict = true;
+        spec.state_dirs
+            .push(SandboxPath::Subpath(root.join("home/.codex")));
+        spec.cache_dir = Some(root.join("data/cache/session"));
+        spec.strict_read.push(root.join("allowed"));
+        spec.strict_read.push(root.join("data/session/mcp.json"));
+        for dir in [
+            "data/work",
+            "data/session",
+            "data/cache/session",
+            "data/cache/other",
+            "allowed/Library/Keychains",
+            "home/.cache",
+            "home/.ssh",
+            "home/.codex",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for path in [
+            "allowed/example",
+            "data/session/mcp.json",
+            "data/session/pty.raw.log",
+            "allowed/Library/Keychains/fake",
+            "home/.cache/example",
+            "home/.codex/auth.json",
+            "data/cache/other/example",
+        ] {
+            std::fs::write(root.join(path), "fixture").unwrap();
+        }
+        spec
+    }
+
+    #[test]
+    fn strict_read_cache_and_network_are_scoped() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut spec = strict_fixture(&root);
+        for kind in [
+            SandboxKind::Lead,
+            SandboxKind::Worker,
+            SandboxKind::Reviewer,
+            SandboxKind::Checks,
+        ] {
+            spec.kind = kind;
+            let rules = generate_landlock_rules(&spec).unwrap();
+            assert!(rules.deny_network);
+            assert_eq!(rules.proxy_port, None);
+            assert!(rules.read.contains(&root.join("allowed")));
+            assert!(rules.read.contains(&root.join("data/session/mcp.json")));
+            assert!(
+                !rules
+                    .read
+                    .iter()
+                    .any(|p| root.join("data/session/pty.raw.log").starts_with(p))
+            );
+            assert!(rules.write_dirs.contains(&root.join("data/cache/session")));
+            for path in ["data/cache/other", "home/.cache", "home/.ssh"] {
+                assert!(
+                    !rules
+                        .read
+                        .iter()
+                        .chain(&rules.write_dirs)
+                        .any(|grant| root.join(path).starts_with(grant))
+                );
+            }
+            let profile = generate_profile(&spec).unwrap();
+            assert!(profile.contains("(deny mach-lookup)"));
+            assert_eq!(
+                profile.contains("octryxd.sock"),
+                matches!(kind, SandboxKind::Lead | SandboxKind::Worker)
+            );
+            assert!(profile.contains("(deny network*)"));
+            assert!(!profile.contains(&format!(
+                "(allow file-write* (subpath \"{}",
+                root.join("home/.cache").display()
+            )));
+        }
+        spec.proxy_port = Some(12345);
+        assert_eq!(
+            generate_landlock_rules(&spec).unwrap().proxy_port,
+            Some(12345)
+        );
+        spec.deny_network = true;
+        assert!(generate_landlock_rules(&spec).unwrap().proxy_port.is_none());
+        assert!(!generate_profile(&spec).unwrap().contains("localhost:"));
+        spec.proxy_port = Some(0);
+        assert!(generate_landlock_rules(&spec).is_err());
+        assert!(generate_profile(&spec).is_err());
+        spec.proxy_port = None;
+        spec.strict_read.push(PathBuf::from("/"));
+        assert!(generate_landlock_rules(&spec).is_err());
+        assert!(generate_profile(&spec).is_err());
+    }
+
+    #[test]
+    fn session_cache_excludes_global_cache_even_in_adapter_state() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut spec = strict_fixture(&root);
+        spec.strict = false;
+        spec.state_dirs
+            .push(SandboxPath::Subpath(root.join("home/.cache")));
+        let rules = generate_landlock_rules(&spec).unwrap();
+        assert!(rules.write_dirs.contains(&root.join("data/cache/session")));
+        assert!(
+            !rules
+                .write_dirs
+                .iter()
+                .any(|grant| root.join("home/.cache").starts_with(grant))
+        );
+        let profile = generate_profile(&spec).unwrap();
+        let cache_path = format!("(subpath \"{}\")", root.join("home/.cache").display());
+        assert!(
+            profile
+                .rfind(&format!("(deny file-write* {cache_path}"))
+                .unwrap()
+                > profile
+                    .rfind(&format!("(allow file-write* {cache_path}"))
+                    .unwrap()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn strict_seatbelt_enforces_fake_files_and_proxy() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut spec = strict_fixture(&root);
+        let _daemon =
+            std::os::unix::net::UnixListener::bind(root.join("data/octryxd.sock")).unwrap();
+        let _sibling =
+            std::os::unix::net::UnixListener::bind(root.join("data/other.sock")).unwrap();
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        spec.proxy_port = Some(proxy.local_addr().unwrap().port());
+        let profile = generate_profile(&spec).unwrap();
+        let result = std::process::Command::new("/usr/bin/sandbox-exec")
+            .env_clear()
+            .env("HOME", &spec.home)
+            .current_dir(&spec.workdir)
+            .args(["-p", &profile, "/bin/sh", "-c", r#"
+                set -e
+                /bin/cat "$1/allowed/example" "$1/data/session/mcp.json"
+                echo ok > "$1/data/cache/session/ok"
+                echo ok > "$1/data/work/ok"
+                for file in data/session/pty.raw.log allowed/Library/Keychains/fake home/.codex/auth.json home/.cache/example data/cache/other/example; do
+                    if /bin/cat "$1/$file"; then exit 10; fi
+                    if (echo bad > "$1/$file"); then exit 11; fi
+                done
+                /usr/bin/nc -z -w 2 127.0.0.1 "$2"
+                if /usr/bin/nc -z -w 2 127.0.0.1 "$3"; then exit 12; fi
+                /usr/bin/nc -U -w 1 "$1/data/octryxd.sock" </dev/null
+                if /usr/bin/nc -U -w 1 "$1/data/other.sock" </dev/null; then exit 13; fi
+                exit 0
+            "#, "fixture"])
+            .arg(&root)
+            .arg(proxy.local_addr().unwrap().port().to_string())
+            .arg(other.local_addr().unwrap().port().to_string())
+            .output().unwrap();
+        assert!(result.status.success(), "{result:?}");
     }
 
     #[test]
@@ -1006,6 +1346,10 @@ mod landlock_rule_tests {
             extra_writable: vec![extra.clone()],
             deny_read: vec![home.join(".ssh")],
             deny_network: true,
+            strict: false,
+            proxy_port: None,
+            cache_dir: None,
+            strict_read: Vec::new(),
             data_dir: data.clone(),
         };
         let rules = generate_landlock_rules(&lead_spec).unwrap();
@@ -1353,6 +1697,10 @@ mod tests {
             extra_writable: Vec::new(),
             deny_read: default_deny_read(&root.join("home")),
             deny_network: false,
+            strict: false,
+            proxy_port: None,
+            cache_dir: None,
+            strict_read: Vec::new(),
             data_dir: root.join("data"),
         }
     }
@@ -2649,6 +2997,10 @@ mod tests {
             extra_writable: vec![extra.clone()],
             deny_read: default_deny_read(&home),
             deny_network: false,
+            strict: false,
+            proxy_port: None,
+            cache_dir: None,
+            strict_read: Vec::new(),
             data_dir: data.clone(),
         };
         let profile_path = root.join("lead.sb");
@@ -2770,6 +3122,10 @@ mod tests {
             extra_writable: vec![],
             deny_read: vec![],
             deny_network: false,
+            strict: false,
+            proxy_port: None,
+            cache_dir: None,
+            strict_read: Vec::new(),
             data_dir: data,
         };
         let profile_path = root.join("lead-wt.sb");

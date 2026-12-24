@@ -14,7 +14,8 @@ pub mod subject;
 pub use config::{
     AgentProfile, ChecksNetworkMode, CodexSandboxMode, DaemonConfig, ExecutionMode,
     GuardrailsConfig, LeadSandboxMode, McpConfig, OctryxConfig, OpenWorkersMode, PauseConfig,
-    ReviewerRoleConfig, RolesConfig, RunConfig, UiConfig, WorkerSandboxMode,
+    ReviewerRoleConfig, RolesConfig, RunConfig, SandboxConfig, SandboxProfile, StrictConfig,
+    UiConfig, WorkerSandboxMode,
 };
 
 pub use domain::{

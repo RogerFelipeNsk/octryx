@@ -88,7 +88,29 @@ struct CycleSandbox {
     profile_path: PathBuf,
 }
 
+async fn cycle_runtime(
+    params: &CycleRunParams,
+    role: SessionRole,
+) -> Result<crate::network::Runtime, String> {
+    crate::network::Runtime::start(
+        &params.sessions,
+        &params.config,
+        crate::network::Owner {
+            session: params.worker_session_id.clone(),
+            task: Some(params.task_id.clone()),
+            run: params.run_id.clone(),
+            role,
+            workdir: params.workdir.clone(),
+        },
+        params.config.policy.worker_sandbox != WorkerSandboxMode::None,
+        role == SessionRole::Worker
+            && params.config.policy.checks_network == ChecksNetworkMode::Deny,
+    )
+    .await
+}
+
 fn prepare_cycle_sandbox(
+    runtime: &crate::network::Runtime,
     params: &CycleRunParams,
     kind: SandboxKind,
     env: &BTreeMap<String, String>,
@@ -155,7 +177,7 @@ fn prepare_cycle_sandbox(
         .get("TMPDIR")
         .filter(|path| !path.is_empty())
         .map(Path::new);
-    let spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
+    let mut spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
         kind,
         workdir: &params.workdir,
         git: None,
@@ -169,6 +191,7 @@ fn prepare_cycle_sandbox(
         deny_network: deny_checks_network,
         data_dir: &params.data_dir,
     });
+    runtime.apply_spec(&mut spec, &params.config);
     let profile_tag = match kind {
         SandboxKind::Lead => "lead",
         SandboxKind::Worker => "worker",
@@ -183,7 +206,7 @@ fn prepare_cycle_sandbox(
     };
 
     let mut sandbox_env = BTreeMap::new();
-    for key in ["HOME", "TMPDIR"] {
+    for key in ["HOME", "TMPDIR", "PATH", "LANG", "USER", "TERM", "SHELL"] {
         if let Some(value) = effective_env.get(key) {
             sandbox_env.insert(key.to_string(), value.clone());
         }
@@ -198,6 +221,7 @@ fn prepare_cycle_sandbox(
         sandbox_env.extend(git_sandbox_env(&effective_env));
     }
 
+    runtime.apply_env(&mut sandbox_env);
     Ok(Some(CycleSandbox {
         wrapper: CommandWrapper {
             program: exec_path,
@@ -211,6 +235,7 @@ fn prepare_cycle_sandbox(
                 vec!["-f".to_string(), profile_path.display().to_string()]
             },
             env: sandbox_env,
+            clear_env: true,
         },
         profile_path,
     }))
@@ -995,7 +1020,9 @@ async fn run_checks_once(
     params: &CycleRunParams,
     req: &ChecksRequest,
 ) -> Result<octryx_checks::ChecksOutcome, String> {
+    let runtime = cycle_runtime(params, SessionRole::Worker).await?;
     let sandbox = prepare_cycle_sandbox(
+        &runtime,
         params,
         SandboxKind::Checks,
         &params.inherited_env,
@@ -1811,7 +1838,16 @@ async fn execute_reviewer_attempt(
     let extra_writable = profile_info
         .map(|(profile, _)| profile.sandbox_writable.as_slice())
         .unwrap_or(&[]);
+    let mut runtime = cycle_runtime(params, SessionRole::Reviewer)
+        .await
+        .inspect_err(|_| {
+            let _ = cleanup(&plan, &spec);
+            let _ = fs::remove_dir_all(&session_dir);
+        })?;
+    runtime.include_plan(&plan, &spec, &env_map);
+    runtime.apply_env(&mut env_map);
     let reviewer_sandbox = match prepare_cycle_sandbox(
+        &runtime,
         params,
         SandboxKind::Reviewer,
         &env_map,
@@ -2313,9 +2349,17 @@ mod sandbox_tests {
 
         for kind in [SandboxKind::Checks, SandboxKind::Reviewer] {
             assert!(
-                prepare_cycle_sandbox(&params, kind, &BTreeMap::new(), None, &[], false)
-                    .unwrap()
-                    .is_none(),
+                prepare_cycle_sandbox(
+                    &Default::default(),
+                    &params,
+                    kind,
+                    &BTreeMap::new(),
+                    None,
+                    &[],
+                    false
+                )
+                .unwrap()
+                .is_none(),
                 "worker_sandbox=none não deve envolver {kind:?} em sandbox-exec"
             );
         }
@@ -2355,6 +2399,7 @@ mod sandbox_tests {
         };
 
         let err = match prepare_cycle_sandbox(
+            &Default::default(),
             &params,
             SandboxKind::Checks,
             &BTreeMap::new(),
@@ -2372,6 +2417,7 @@ mod sandbox_tests {
         // O revisor nunca herda checks_network=deny.
         assert!(
             prepare_cycle_sandbox(
+                &Default::default(),
                 &params,
                 SandboxKind::Reviewer,
                 &BTreeMap::new(),
@@ -2389,6 +2435,7 @@ mod sandbox_tests {
             .sessions
             .set_sandbox_exec_path_for_test(Some(root.path().join("missing-sandbox-bin")));
         let err = match prepare_cycle_sandbox(
+            &Default::default(),
             &params,
             SandboxKind::Checks,
             &BTreeMap::new(),

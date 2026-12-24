@@ -238,6 +238,7 @@ pub(crate) struct ActiveCycleJob {
 }
 
 pub(crate) struct SessionEntry {
+    runtime: Mutex<Option<crate::network::Runtime>>,
     pub(crate) id: SessionId,
     pub(crate) role: SessionRole,
     pub(crate) run_id: Option<RunId>,
@@ -549,6 +550,7 @@ pub(crate) struct SessionServiceInner {
     reviewer_wait_caps: Mutex<WaitCaps>,
     pub(crate) approval_timeout_override: RwLock<Option<Duration>>,
     pub(crate) sandbox_exec_override: RwLock<Option<PathBuf>>,
+    pub(crate) networks: crate::network::Networks,
     pub(crate) approvals: ApprovalQueue,
 }
 
@@ -678,6 +680,7 @@ impl SessionService {
                 reviewer_wait_caps: Mutex::new(HashMap::new()),
                 approval_timeout_override: RwLock::new(None),
                 sandbox_exec_override: RwLock::new(None),
+                networks: Default::default(),
                 approvals: ApprovalQueue::default(),
             }),
         }
@@ -1083,7 +1086,7 @@ impl SessionService {
                     PathBuf::from(DEFAULT_SANDBOX_EXEC)
                 }
             });
-        let (sandbox_plan, sandbox_exec_path, lead_git) = match params.role {
+        let (mut sandbox_plan, sandbox_exec_path, lead_git) = match params.role {
             SessionRole::Lead => {
                 if params.no_sandbox
                     || config.policy.lead_sandbox == octryx_core::LeadSandboxMode::None
@@ -1139,6 +1142,32 @@ impl SessionService {
                 None,
             ),
         };
+        let mut runtime = crate::network::Runtime::start(
+            self,
+            &config,
+            crate::network::Owner {
+                session: session_id.clone(),
+                run: run_id.clone(),
+                task: params.task_id.clone(),
+                role: params.role,
+                workdir: params.workdir.clone(),
+            },
+            sandbox_exec_path.is_some(),
+            false,
+        )
+        .await
+        .map_err(SessionError::SpawnFailed)?;
+        if config.policy.sandbox_profile == octryx_core::SandboxProfile::Strict {
+            let grants = &config.sandbox.strict;
+            sandbox_plan.reason = Some(format!(
+                "strict (leitura={}, escrita={}, domínios={})",
+                grants.read.len(),
+                grants.write.len(),
+                grants.domains.len()
+            ));
+        } else if let Some(domains) = &config.policy.network_domains {
+            sandbox_plan.reason = Some(format!("standard (proxy, domínios={})", domains.len()));
+        }
         let lead_sandbox_active = params.role == SessionRole::Lead && sandbox_exec_path.is_some();
 
         let session_dir = self
@@ -1267,6 +1296,8 @@ impl SessionService {
             allowed_ref.as_deref(),
         );
         let mut inherited_env = build_inherited_env(&params.env);
+        runtime.include_plan(&plan, &spec, &env_map);
+        runtime.apply_env(&mut env_map);
         let env_keys: Vec<String> = env_map.keys().cloned().collect();
 
         // Worktree criado com `--no-checkout` (árvore com filtro): falta o checkout inicial.
@@ -1338,7 +1369,7 @@ impl SessionService {
             if sandbox_kind == SandboxKind::Lead {
                 extra_writable.extend(config.policy.lead_writable.iter().cloned());
             }
-            let sandbox_spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
+            let mut sandbox_spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
                 kind: sandbox_kind,
                 workdir: &params.workdir,
                 git,
@@ -1362,6 +1393,7 @@ impl SessionService {
                 deny_network: false,
                 data_dir: &self.inner.data_dir,
             });
+            runtime.apply_spec(&mut sandbox_spec, &config);
             let profile_path = match if sandbox_plan.kind == SessionSandboxKind::LinuxLandlock {
                 write_rules(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
             } else {
@@ -1529,6 +1561,7 @@ impl SessionService {
             .then(|| Duration::from_secs(u64::from(config.run.close_approved_after_minutes) * 60));
         let accepts_input_while_busy = adapter.accepts_input_while_busy();
         let entry = Arc::new(SessionEntry {
+            runtime: Mutex::new(Some(runtime)),
             id: session_id.clone(),
             role: params.role,
             run_id: run_id.clone(),
@@ -5716,6 +5749,7 @@ async fn run_session_supervisor(
             warn!(session = %entry.id, error = %err, "falha ao remover registro de limpeza de confiança");
         }
     }
+    drop(entry.runtime.lock().expect("session runtime").take());
     if entry.spec.session_dir.exists()
         && let Err(err) = fs::remove_dir_all(&entry.spec.session_dir)
     {
@@ -6530,20 +6564,7 @@ pub(crate) fn load_session_config(
     workdir: &Path,
     config_dir: Option<&Path>,
 ) -> Result<OctryxConfig, SessionError> {
-    let path = config_dir.unwrap_or(workdir).join("octryx.toml");
-    match fs::read_to_string(&path) {
-        Ok(raw) => OctryxConfig::from_toml_str(&raw).map_err(|err| {
-            SessionError::SpawnFailed(format!(
-                "octryx.toml inválido em '{}': {err}",
-                path.display()
-            ))
-        }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(OctryxConfig::default()),
-        Err(err) => Err(SessionError::SpawnFailed(format!(
-            "falha ao ler '{}': {err}",
-            path.display()
-        ))),
-    }
+    OctryxConfig::load_project(config_dir.unwrap_or(workdir)).map_err(SessionError::SpawnFailed)
 }
 
 fn build_inherited_env(requested_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+### Added
+
+- Global and project setup, per-field sources in `octryx config show` and private configuration backups.
+- Opt-in strict profiles, guided sandbox diagnostics, explicit path grants and isolated build caches.
+- Local HTTP and CONNECT proxy with scoped credentials and human domain approvals. Linux restricts TCP ports only.
+
+### Changed
+
+- Sandboxed checks use a limited environment. Review builds that used daemon environment variables.
+- Improved Kiro permission menu detection and guidance for agent tools. Setup skips client execution and login probes.
+
 ## [0.1.8] - 2026-12-24
 
 This release includes the changes from the untagged 0.1.6 and 0.1.7 builds listed below. If you're upgrading from 0.1.5, finish or pause active runs before restarting the daemon. Check `octryx doctor --no-harness-exec` for sandbox support and review your project's policy settings.
@@ -196,7 +209,8 @@ This release includes the changes from the untagged 0.1.6 and 0.1.7 builds liste
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.5...v0.1.8
 [0.1.5]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.3...v0.1.4

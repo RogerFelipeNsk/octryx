@@ -295,13 +295,7 @@ pub fn render_takeover_overlay(
 }
 
 pub(crate) fn load_workdir_config(workdir: &Path) -> Result<OctryxConfig> {
-    let path = workdir.join("octryx.toml");
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => OctryxConfig::from_toml_str(&raw)
-            .with_context(|| format!("octryx.toml inválido em '{}'", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(OctryxConfig::default()),
-        Err(err) => Err(err).with_context(|| format!("falha ao ler '{}'", path.display())),
-    }
+    OctryxConfig::load_project(workdir).map_err(anyhow::Error::msg)
 }
 
 fn require_known_profile(profile: &str, workdir: &Path) -> Result<()> {

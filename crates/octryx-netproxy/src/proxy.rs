@@ -449,10 +449,9 @@ async fn serve(
     };
     let session = authed.session.clone();
     if !authed.rules.matches(&auth.host, auth.port) {
-        let first = shared
-            .lock()
-            .get_mut(&session)
-            .is_some_and(|s| s.denied.insert(auth.host.clone()));
+        let first = shared.lock().get_mut(&session).is_some_and(|s| {
+            s.denied.len() < 64 && s.denied.insert(format!("{}:{}", auth.host, auth.port))
+        });
         tracing::debug!(session = %session, host = %auth.host, port = auth.port, "domínio fora da lista");
         if first {
             (shared.on_denied)(&session, &auth.host, auth.port);

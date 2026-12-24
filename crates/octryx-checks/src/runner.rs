@@ -21,6 +21,7 @@ pub struct CommandWrapper {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub clear_env: bool,
 }
 
 /// Executa `command` em `workdir` via `sh -c`, com grupo de processo próprio e `timeout`.
@@ -89,6 +90,9 @@ pub fn run_command_with_timeout_cancellable_and_wrapper(
             .arg("/bin/sh")
             .arg("-c")
             .arg(command);
+        if wrapper.clear_env {
+            cmd.env_clear();
+        }
         cmd.envs(&wrapper.env);
         cmd
     } else {

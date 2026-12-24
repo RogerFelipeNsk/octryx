@@ -743,7 +743,7 @@ pub(crate) fn mudancas_protegidas(
     let a = serde_json::to_value(anterior)?;
     let b = serde_json::to_value(atual)?;
     let mut saida = Vec::new();
-    for chave in ["policy", "notify", "agents", "roles"] {
+    for chave in ["policy", "notify", "agents", "roles", "sandbox"] {
         visitar(chave, &a[chave], &b[chave], &mut saida);
     }
     Ok(saida)
@@ -758,6 +758,7 @@ pub(crate) fn aplicar_config_protegida(
     atual.notify = snapshot.notify.clone();
     atual.agents = snapshot.agents.clone();
     atual.roles = snapshot.roles.clone();
+    atual.sandbox = snapshot.sandbox.clone();
     atual
 }
 

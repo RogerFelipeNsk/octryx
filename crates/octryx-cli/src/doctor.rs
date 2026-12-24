@@ -288,27 +288,53 @@ fn evaluate_sandbox_checks(
 }
 
 async fn check_sandbox(checks: &mut Vec<DoctorCheck>) {
-    let config_path = PathBuf::from("octryx.toml");
-    let (lead_sandbox, worker_sandbox) = match fs::read_to_string(&config_path) {
-        Ok(raw) => match OctryxConfig::from_toml_str(&raw) {
-            Ok(config) => (config.policy.lead_sandbox, config.policy.worker_sandbox),
-            Err(error) => {
-                checks.push(DoctorCheck::new(
-                    "sandbox",
-                    CheckStatus::Erro,
-                    format!("octryx.toml inválido: {error}"),
-                ));
-                return;
-            }
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            (LeadSandboxMode::default(), WorkerSandboxMode::default())
+    let (lead_sandbox, worker_sandbox) = match OctryxConfig::load_project(std::path::Path::new("."))
+    {
+        Ok(config) => {
+            let strict = config.policy.sandbox_profile == octryx_core::SandboxProfile::Strict;
+            let grants = &config.sandbox.strict;
+            let domains = if strict {
+                Some(&grants.domains)
+            } else {
+                config.policy.network_domains.as_ref()
+            };
+            let mode = if strict {
+                format!(
+                    "strict, leitura={:?}, escrita={:?}",
+                    grants.read, grants.write
+                )
+            } else {
+                String::from("standard")
+            };
+            let net = match domains {
+                Some(list) => match octryx_netproxy::DomainRules::new(list) {
+                    Ok(_) => format!("proxy, domínios={list:?}"),
+                    Err(err) => {
+                        checks.push(DoctorCheck::new(
+                            "sandbox.network",
+                            CheckStatus::Erro,
+                            err.to_string(),
+                        ));
+                        return;
+                    }
+                },
+                None => "sem proxy".to_owned(),
+            };
+            checks.push(DoctorCheck::new(
+                "sandbox.profile",
+                CheckStatus::Ok,
+                format!(
+                    "{mode}, {net}, caches isolados={}",
+                    strict || config.policy.isolate_caches
+                ),
+            ));
+            (config.policy.lead_sandbox, config.policy.worker_sandbox)
         }
         Err(error) => {
             checks.push(DoctorCheck::new(
                 "sandbox",
                 CheckStatus::Erro,
-                format!("não foi possível ler octryx.toml: {error}"),
+                format!("octryx.toml inválido: {error}"),
             ));
             return;
         }
@@ -623,7 +649,7 @@ fn check_duplicate_binaries(
     }
 }
 
-fn executable_candidates(name: &str, path: &std::ffi::OsStr) -> Vec<PathBuf> {
+pub(crate) fn executable_candidates(name: &str, path: &std::ffi::OsStr) -> Vec<PathBuf> {
     let command_path = Path::new(name);
     if command_path.components().count() > 1 || command_path.is_absolute() {
         return unique_executables([command_path.to_path_buf()]);
@@ -720,27 +746,7 @@ fn shell_words(command: &str) -> Vec<String> {
 }
 
 fn check_notify(checks: &mut Vec<DoctorCheck>) {
-    let path = PathBuf::from("octryx.toml");
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            checks.push(DoctorCheck::new(
-                "notify",
-                CheckStatus::Ok,
-                "octryx.toml ausente; sem notificação configurada neste diretório",
-            ));
-            return;
-        }
-        Err(error) => {
-            checks.push(DoctorCheck::new(
-                "notify",
-                CheckStatus::Erro,
-                format!("não foi possível ler octryx.toml: {error}"),
-            ));
-            return;
-        }
-    };
-    let config = match OctryxConfig::from_toml_str(&content) {
+    let config = match OctryxConfig::load_project(std::path::Path::new(".")) {
         Ok(config) => config,
         Err(error) => {
             checks.push(DoctorCheck::new(

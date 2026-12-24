@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-adapters"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "octryx-core",
  "regex",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-bus"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "futures",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-checks"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "globset",
  "octryx-core",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-cli"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -772,21 +772,24 @@ dependencies = [
  "directories",
  "nix 0.32.0",
  "octryx-adapters",
+ "octryx-confinement",
  "octryx-core",
+ "octryx-netproxy",
  "octryx-pty",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml_edit",
 ]
 
 [[package]]
 name = "octryx-confinement"
-version = "0.1.8"
+version = "0.2.0"
 
 [[package]]
 name = "octryx-core"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "globset",
@@ -800,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-netproxy"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -811,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-pty"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "nix 0.32.0",
  "octryx-core",
@@ -824,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "octryxd"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -838,6 +841,7 @@ dependencies = [
  "octryx-checks",
  "octryx-confinement",
  "octryx-core",
+ "octryx-netproxy",
  "octryx-pty",
  "regex",
  "rusqlite",
@@ -1350,6 +1354,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_edit"
+version = "0.25.21+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
 name = "toml_parser"
 version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1666,6 +1685,9 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "winreg"

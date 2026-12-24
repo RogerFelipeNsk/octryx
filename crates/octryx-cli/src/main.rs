@@ -8,6 +8,8 @@ mod launcher;
 mod mcp;
 mod prefix;
 mod raw;
+mod sandbox_setup;
+mod setup;
 mod shell_init;
 mod stop;
 mod term;
@@ -70,6 +72,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Configura os perfis e os limites do usuário ou projeto, sem abrir clientes.
+    Setup(setup::Args),
+    /// Consulta a configuração efetiva e a origem de cada campo.
+    Config {
+        #[command(subcommand)]
+        action: setup::ConfigAction,
+    },
+    /// Configura e verifica o sandbox.
+    Sandbox(sandbox_setup::Args),
     /// Cria `octryx.toml` no diretório atual com a configuração padrão (§17).
     Init {
         /// Sobrescreve `octryx.toml` caso já exista.
@@ -366,7 +377,7 @@ async fn main() -> Result<()> {
                 .context("perfil de [roles.lead] não encontrado")?;
             // O arquivo do projeto pode vir de um repositório que o usuário acaba de clonar.
             eprint!(
-                "Abrir o lead {:?} (comando {:?}) definido em octryx.toml? [s/N] ",
+                "Abrir o lead {:?} (comando {:?}) definido na configuração efetiva? [s/N] ",
                 role.profile, profile.command
             );
             io::stderr().flush()?;
@@ -381,6 +392,10 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
+        if setup::offer_first_run()? {
+            let data_dir = std::env::var_os("OCTRYX_DATA_DIR").map(PathBuf::from);
+            return setup::run(setup::Args::default(), data_dir, false).await;
+        }
     }
     let cli = Cli::parse();
     if cli.no_sandbox && !matches!(cli.command, Commands::Launch(_) | Commands::Spawn { .. }) {
@@ -389,6 +404,11 @@ async fn main() -> Result<()> {
         );
     }
     match cli.command {
+        Commands::Setup(args) => return setup::run(args, cli.data_dir, cli.json).await,
+        Commands::Config {
+            action: setup::ConfigAction::Show,
+        } => return setup::show(cli.json),
+        Commands::Sandbox(args) => return sandbox_setup::run(args, cli.data_dir).await,
         Commands::Init { force } => return run_init(force, cli.json),
         Commands::Hook {
             deadline_secs,
@@ -432,7 +452,10 @@ async fn main() -> Result<()> {
     let mut client = ControlClient::connect(&data_dir).await?;
 
     match cli.command {
-        Commands::Init { .. }
+        Commands::Setup(_)
+        | Commands::Config { .. }
+        | Commands::Sandbox(_)
+        | Commands::Init { .. }
         | Commands::Hook { .. }
         | Commands::Signal { .. }
         | Commands::ShellInit { .. }
@@ -1249,6 +1272,12 @@ fn format_session_line(info: &SessionInfo) -> String {
         .as_deref()
         .map_or_else(String::new, |warning| format!("  warning={warning}"));
     let sandbox = crate::launcher::sandbox_kind_label(info.sandbox.kind);
+    let sandbox = match info.sandbox.reason.as_deref() {
+        Some(mode) if mode.starts_with("strict (") || mode.starts_with("standard (proxy") => {
+            format!("{sandbox} {mode}")
+        }
+        _ => sandbox.to_owned(),
+    };
     format!(
         "{}  {}  {}  {}  sandbox={sandbox}  pid={pid}  attached={}{}",
         info.session_id,

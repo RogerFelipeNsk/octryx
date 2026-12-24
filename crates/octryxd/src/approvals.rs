@@ -620,6 +620,83 @@ impl SessionService {
         Ok(outcome_to_hook_decision(outcome, ctx.rule))
     }
 
+    pub(crate) async fn cancel_domain(&self, id: &str) {
+        let taken = self
+            .inner
+            .approvals
+            .take_matching_and_drop_grants(|p| p.request.approval_id == id, |_| false);
+        self.cancel_taken_approvals(taken, "conexão de proxy encerrada", "core")
+            .await;
+    }
+
+    pub(crate) async fn request_domain(
+        &self,
+        owner: &crate::network::Owner,
+        target: &str,
+        notify: &octryx_core::config::NotifyConfig,
+    ) -> Result<Option<(String, oneshot::Receiver<ApprovalOutcome>)>, SessionError> {
+        let requested_at = self.inner.clock.now();
+        let approval_id = format!("apr-{}", Uuid::new_v4().simple());
+        let req = ApprovalRequest {
+            approval_id: approval_id.clone(),
+            session_id: owner.session.clone(),
+            role: owner.role,
+            task_id: owner.task.clone(),
+            tool: "octryx:network".into(),
+            summary: format!(
+                "Liberar {target} para novas conexões desta run? A tentativa atual foi bloqueada."
+            ),
+            command: target.into(),
+            command_truncated: false,
+            workdir: owner.workdir.display().to_string(),
+            rule: Some("network_domains".into()),
+            targets: vec![target.into()],
+            requested_at,
+            expires_at: requested_at + APPROVAL_WAIT_MAX_DURATION,
+            waiting_decision: true,
+        };
+        // A capacidade só pode nascer da resposta ao pedido original do proxy.
+        let key = ApprovalKey::new(
+            owner.session.clone(),
+            req.tool.clone(),
+            &approval_id,
+            req.workdir.clone(),
+        );
+        let BeginApproval::Enqueued(rx) = self.inner.approvals.begin_or_enqueue(
+            key,
+            req.clone(),
+            owner.run.clone(),
+            requested_at,
+            true,
+            || owner.task.as_ref().map(|id| self.approval_wait(id)),
+        ) else {
+            return Ok(None);
+        };
+        if let Err(err) = self
+            .publish_approval_event(
+                &approval_id,
+                "requested",
+                owner.task.as_ref(),
+                owner.run.as_ref(),
+                &req,
+            )
+            .await
+        {
+            drop(self.inner.approvals.take_matching_and_drop_grants(
+                |p| p.request.approval_id == approval_id,
+                |_| false,
+            ));
+            return Err(err);
+        }
+        dispatch_notification(
+            notify,
+            "approval.requested",
+            format!("Octryx: aprovação pedida ({})", owner.session),
+            req.summary,
+        );
+        Ok(Some((approval_id, rx)))
+    }
+
     /// Abre o pedido de aprovação de uma entrega que altera caminho protegido e espera o humano.
     /// O relógio da task fica parado enquanto o pedido está aberto. A chave inclui o commit:
     /// aprovar vale só para ele. Quem decide é o humano (`approval.decide` é `HumanAction`).
