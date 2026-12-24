@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- CLIs without a dedicated adapter no longer show as waiting for permission, and miss their messages, when a program prints a `Permission denied` error. Recent Git versions print one on commits inside the Linux sandbox.
 - Claude Code workers no longer stop at the "Trust this folder?" question of Claude 2.1.356.
 - The default deny and ask patterns no longer block a command only because `grep`/`rg` search for, or `git commit -m` mentions, text like `git push`. Custom patterns still see the whole command.
 

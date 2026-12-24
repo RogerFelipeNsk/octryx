@@ -6,6 +6,7 @@
 //! vira `NeedsAttention` e o silêncio não o derruba.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use octryx_core::{OscSequence, ScreenView, SessionState, StateChange, StateSource};
@@ -106,6 +107,14 @@ impl Adapter for GenericAdapter {
 /// Quantas linhas em volta do cursor / no rodapé entram na regex de permissão.
 const PERMISSION_WINDOW: u16 = 8;
 
+/// Mensagem de erro de programas ("... Permission denied"), que não é um pedido de permissão.
+/// Aceita a quebra de linha da tela no meio do texto.
+static PERMISSION_DENIED: LazyLock<Regex> = LazyLock::new(|| {
+    let word = |w: &str| w.chars().map(String::from).collect::<Vec<_>>().join(r"\n?");
+    Regex::new(&format!(r"(?i){}\s*{}", word("permission"), word("denied")))
+        .expect("regex constante válida")
+});
+
 fn permission_region(screen: &dyn ScreenView) -> String {
     let (_, rows) = screen.size();
     if rows == 0 {
@@ -177,7 +186,7 @@ impl StateDetector for GenericDetector {
         }
         let text = screen.text();
         if let Some(permission) = &self.permission
-            && permission.is_match(&permission_region(screen))
+            && permission.is_match(&PERMISSION_DENIED.replace_all(&permission_region(screen), ""))
         {
             let detail = format!("permissão /{}/", permission.as_str());
             return self.emit(SessionState::NeedsAttention, StateSource::Screen, detail);
