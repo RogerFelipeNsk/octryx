@@ -138,8 +138,10 @@ impl TaskEpochHistory {
             .iter()
             .rposition(|ev| {
                 ev.event_type == "started"
-                    || (matches!(ev.event_type.as_str(), "resumed" | "review_resumed")
-                        && ev.source == Participant::Human)
+                    || (matches!(
+                        ev.event_type.as_str(),
+                        "resumed" | "review_resumed" | "checks_resumed"
+                    ) && ev.source == Participant::Human)
             })
             .unwrap_or(0);
 
@@ -157,10 +159,10 @@ impl TaskEpochHistory {
 
         for ev in slice {
             match ev.event_type.as_str() {
-                "started" | "resumed" => {
+                "started" | "resumed" | "reassigned" => {
                     round_started_at = ev.ts;
                 }
-                "review_resumed" if ev.source == Participant::Human => {
+                "review_resumed" | "checks_resumed" if ev.source == Participant::Human => {
                     round_started_at = ev.ts;
                 }
                 "checks.passed" => {

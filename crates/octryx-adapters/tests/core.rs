@@ -496,3 +496,61 @@ impl ScreenView for CursorLines {
         self.cursor
     }
 }
+
+struct Rows(Vec<String>);
+
+impl ScreenView for Rows {
+    fn size(&self) -> (u16, u16) {
+        (80, 24)
+    }
+    fn row_text(&self, row: u16) -> String {
+        self.0.get(usize::from(row)).cloned().unwrap_or_default()
+    }
+    fn cursor(&self) -> (u16, u16) {
+        (u16::try_from(self.0.len()).unwrap_or(0), 0)
+    }
+}
+
+/// O git 2.5x imprime este erro ao commitar num worktree com o `.git` principal protegido.
+#[test]
+fn generic_permission_denied_error_is_not_a_permission_prompt() {
+    let adapter = GenericAdapter::new(
+        "sh",
+        r"(?m)[$#>❯]\s*$",
+        Some(r"(?i)permission|Allow\?|confirm"),
+        Duration::from_millis(1000),
+    )
+    .unwrap();
+    let spec = spec(Path::new("/tmp"), Path::new("/tmp"));
+    let state = |text: &str| {
+        let rows = text.lines().map(str::to_string).collect();
+        adapter
+            .detector(&spec)
+            .on_screen(&Rows(rows))
+            .map(|change| change.state)
+    };
+    let error = "error: Unable to create '/repo/.git/packed-refs.lock': ";
+    for denied in [
+        "Permission denied",
+        "Permiss\nion denied",
+        "Permission\ndenied",
+    ] {
+        assert_eq!(
+            state(&format!("$ {error}{denied}")),
+            Some(SessionState::Busy)
+        );
+        assert_eq!(
+            state(&format!("{error}{denied}\n$ ")),
+            Some(SessionState::Idle)
+        );
+        // Um pedido de verdade depois do erro continua valendo.
+        assert_eq!(
+            state(&format!("{error}{denied}\nThis needs your permission")),
+            Some(SessionState::NeedsAttention)
+        );
+    }
+    assert_eq!(
+        state("Permission required to run rm"),
+        Some(SessionState::NeedsAttention)
+    );
+}

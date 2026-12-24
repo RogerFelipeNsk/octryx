@@ -83,7 +83,7 @@ agent=".kiro/agents/$name.json"
 [ -f "$agent" ] || { echo "sem agente $agent" > fake-error; sleep 30; exit 1; }
 hook() {
   trigger="$1"; payload="$2"
-  cmd=$(grep -o "\"command\": \"[^\"]*hook kiro $trigger\"" "$agent" | sed 's/^"command": "//; s/"$//')
+  cmd=$(grep -o "\"command\": \"[^\"]*hook [^\"]*kiro $trigger\"" "$agent" | sed 's/^"command": "//; s/"$//')
   [ -n "$cmd" ] || { echo "sem hook $trigger" > fake-error; return; }
   printf '%s' "$payload" | sh -c "$cmd" > "$trigger.out" 2> "$trigger.err"
   echo $? > "$trigger.rc"
@@ -230,7 +230,7 @@ sleep 30
         let spawned = rpc.call(METHOD_SESSION_SPAWN, serde_json::json!({"profile":"codex","role":"worker","workdir":work,"session_id":"codex-fake","cols":80,"rows":24})).await;
         assert!(spawned.get("error").is_none(), "{spawned:?}");
         wait_for(&work.join("allow.rc")).await;
-        assert!(fs::read_to_string(work.join("generated-hook")).unwrap().contains("hook codex PreToolUse"));
+        assert!(fs::read_to_string(work.join("generated-hook")).unwrap().contains("hook --deadline-secs 130 codex PreToolUse"));
         assert_eq!(fs::read_to_string(work.join("deny.rc")).unwrap().trim(), "2");
         assert!(fs::read_to_string(work.join("deny.err")).unwrap().contains("bloqueado pela política"));
         assert_eq!(fs::read_to_string(work.join("allow.rc")).unwrap().trim(), "0");

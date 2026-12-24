@@ -4,6 +4,7 @@ pub mod api;
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod git_snapshot;
 pub mod ids;
 pub mod schemas;
 pub mod session;
@@ -12,8 +13,8 @@ pub mod subject;
 
 pub use config::{
     AgentProfile, ChecksNetworkMode, CodexSandboxMode, DaemonConfig, ExecutionMode,
-    GuardrailsConfig, McpConfig, OctryxConfig, OpenWorkersMode, PauseConfig, ReviewerRoleConfig,
-    RolesConfig, RunConfig, UiConfig, WorkerSandboxMode,
+    GuardrailsConfig, LeadSandboxMode, McpConfig, OctryxConfig, OpenWorkersMode, PauseConfig,
+    ReviewerRoleConfig, RolesConfig, RunConfig, UiConfig, WorkerSandboxMode,
 };
 
 pub use domain::{

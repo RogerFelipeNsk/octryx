@@ -46,6 +46,8 @@ pub enum SessionSandboxKind {
     MacosSeatbelt,
     /// Sandbox Landlock do Linux.
     LinuxLandlock,
+    /// Sandbox nativo do próprio harness (ex.: Codex com `workspace-write` ou `read-only`).
+    Harness,
     /// Nenhum sandbox de sistema aplicado.
     #[default]
     None,
@@ -93,6 +95,9 @@ pub struct SessionSpawnParams {
     /// só nesse caso o modal "confiar nesta pasta?" é aceito automaticamente.
     #[serde(default)]
     pub managed_worktree: bool,
+    /// Desliga o sandbox de SO para o lead desta run (aceito só para lead em chamada humana).
+    #[serde(default)]
+    pub no_sandbox: bool,
 }
 
 /// Resultado de `session.spawn`.
@@ -119,6 +124,31 @@ pub struct SystemPingResult {
     pub data_dir: PathBuf,
     /// PID do processo do daemon.
     pub pid: u32,
+    /// Caminho do executável na subida do daemon (ausente em daemons antigos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<PathBuf>,
+    /// Identidade do executável (`dev:ino:size:mtime.nsec`) na subida (ausente em daemons antigos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_id: Option<String>,
+    /// Tempo acumulado de CPU do processo do daemon, em microssegundos (ausente em daemons antigos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time_us: Option<u64>,
+}
+
+/// Identidade estável do arquivo executável em sistemas Unix (`dev:ino:size:mtime.nsec`).
+#[cfg(unix)]
+#[must_use]
+pub fn executable_identity(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(format!(
+        "{}:{}:{}:{}.{:09}",
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
 }
 
 /// Visão de uma sessão (`session.get`, itens de `session.list` e projeção `sessions`, D25).
@@ -167,6 +197,29 @@ pub struct AgentHookFailurePayload {
     pub detail: String,
     /// Harness que apresentou o aviso.
     pub harness: String,
+}
+
+/// Payload de `agents.<id>.turn_failed` (turno encerrado por erro de API).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTurnFailedPayload {
+    /// Tipo do erro (`rate_limit`, `authentication_failed`, `billing_error`, ...).
+    pub error: String,
+    /// Resumo curto da falha / mensagem do harness (dado não confiável, até 300 caracteres).
+    pub detail: String,
+    /// Harness que reportou a falha.
+    pub harness: String,
+}
+
+impl AgentTurnFailedPayload {
+    /// Texto curto exibido em `SessionInfo.warning`.
+    #[must_use]
+    pub fn warning_text(&self) -> String {
+        if self.detail.is_empty() {
+            format!("erro de API ({})", self.error)
+        } else {
+            format!("erro de API ({}): {}", self.error, self.detail)
+        }
+    }
 }
 
 /// Parâmetros de `session.get`, `session.kill` e `session.attach` identificam a sessão assim.
@@ -320,6 +373,18 @@ pub struct AgentCommandDecisionPayload {
     pub decision: HookDecision,
 }
 
+/// Payload de `agents.<id>.undo_checkpoint`: ponto de retorno criado antes de comando que apaga.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUndoCheckpointPayload {
+    /// Ref criada (`refs/octryx/undo/<sessão>/<n>`).
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    /// Comando mascarado e truncado.
+    pub command: String,
+    /// Horário da criação.
+    pub at: DateTime<Utc>,
+}
+
 // ---------------------------------------------------------------------------
 // Fase 3 — comunicação entre agentes (EXEC-006). Todos os métodos abaixo são
 // chamados pelo servidor MCP (`octryx mcp`) em nome de uma sessão, autenticada
@@ -340,10 +405,14 @@ pub const METHOD_INBOX_ACK: &str = "inbox.ack";
 pub const METHOD_EVENTS_WAIT: &str = "events.wait";
 /// `agent.task_create`: o lead pede ao Core a criação de uma task.
 pub const METHOD_AGENT_TASK_CREATE: &str = "agent.task_create";
+/// `agent.task_update_base`: o lead atualiza a base dos diffs de uma task após merge ou rebase.
+pub const METHOD_AGENT_TASK_UPDATE_BASE: &str = "agent.task_update_base";
 /// `agent.spawn`: o lead pede ao Core um worker num worktree gerenciado.
 pub const METHOD_AGENT_SPAWN: &str = "agent.spawn";
 /// `agent.status`: sessões e tasks visíveis para a sessão.
 pub const METHOD_AGENT_STATUS: &str = "agent.status";
+/// `agent.playbook`: playbook congelado da run e perfis disponíveis (lead).
+pub const METHOD_AGENT_PLAYBOOK: &str = "agent.playbook";
 
 /// Papel sem permissão para a tool/método.
 pub const ERR_FORBIDDEN: i64 = -32014;
@@ -366,6 +435,8 @@ pub mod tools {
     pub const WAIT_FOR_EVENTS: &str = "wait_for_events";
     /// Cria task (lead).
     pub const CREATE_TASK: &str = "create_task";
+    /// Atualiza a base dos diffs de uma task (lead).
+    pub const UPDATE_TASK_BASE: &str = "update_task_base";
     /// Sobe worker (lead).
     pub const SPAWN_AGENT: &str = "spawn_agent";
     /// Situação de sessões e tasks.
@@ -380,6 +451,8 @@ pub mod tools {
     pub const END_RUN: &str = "end_run";
     /// Confirma o handoff durante a pausa (lead e worker, Fase 4b).
     pub const HANDOFF_DONE: &str = "handoff_done";
+    /// Lê o playbook congelado da run e os perfis disponíveis (lead).
+    pub const GET_PLAYBOOK: &str = "get_playbook";
 }
 
 /// Tools permitidas por papel (§10). O daemon é a fonte de verdade; o servidor MCP
@@ -396,11 +469,13 @@ pub fn tools_for_role(role: SessionRole) -> &'static [&'static str] {
             ACK,
             WAIT_FOR_EVENTS,
             CREATE_TASK,
+            UPDATE_TASK_BASE,
             SPAWN_AGENT,
             STATUS,
             PAUSE_RUN,
             END_RUN,
             HANDOFF_DONE,
+            GET_PLAYBOOK,
         ],
         SessionRole::Worker => &[
             SEND,
@@ -442,6 +517,33 @@ pub struct WhoAmIResult {
     pub lead_session_id: Option<SessionId>,
     /// Tools permitidas.
     pub tools: Vec<String>,
+}
+
+/// Perfil disponível na configuração congelada da run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookProfile {
+    /// Nome do perfil em `[agents.<nome>]`.
+    pub name: String,
+    /// Adapter do harness (ex.: `claude-code`, `codex`, `antigravity`).
+    pub adapter: String,
+    /// Modelo configurado, se houver.
+    pub model: Option<String>,
+    /// Esforço configurado, se houver.
+    pub effort: Option<String>,
+}
+
+/// Resultado de `agent.playbook` (tool `get_playbook`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookResult {
+    /// Conteúdo do playbook congelado da run (vazio quando `source == "none"`).
+    pub content: String,
+    /// Origem do playbook: `"project"` ou `"none"`.
+    pub source: String,
+    /// Aviso opcional (ex.: arquivo maior que 32 KiB, UTF-8 inválido ou alterado após o início).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Perfis da configuração congelada da run.
+    pub profiles: Vec<PlaybookProfile>,
 }
 
 /// Parâmetros de `msg.send`.
@@ -568,6 +670,35 @@ pub struct AgentTaskCreateParams {
     pub task: Task,
 }
 
+/// Parâmetros de `agent.task_update_base`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTaskUpdateBaseParams {
+    /// Token do lead.
+    pub token: String,
+    /// Task cuja base dos diffs será atualizada.
+    pub task_id: TaskId,
+    /// Commit, branch ou tag já existente no repositório do lead (sem `git fetch`).
+    pub base_ref: String,
+}
+
+/// Resultado de `agent.task_update_base`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTaskUpdateBaseResult {
+    /// Task atualizada.
+    pub task_id: TaskId,
+    /// Base anterior, quando registrada.
+    pub previous_base_commit: Option<String>,
+    /// Nova base resolvida (SHA completo).
+    pub base_commit: String,
+    /// Revisão da task após o evento `base_updated`.
+    pub revision: u64,
+    /// Posição do evento no log.
+    pub seq: u64,
+    /// Mensagens não lidas no inbox do lead (carona).
+    pub unread: u32,
+}
+
 /// Parâmetros de `agent.spawn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -686,6 +817,9 @@ pub struct TaskSignalResult {
     pub status: crate::domain::TaskStatus,
     /// Rodada atual.
     pub round: u32,
+    /// Entrega já recebida.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_received: bool,
 }
 
 /// Resultado de um comando de check.
@@ -864,6 +998,9 @@ pub struct RunInfo {
     pub sessions: Vec<SessionId>,
     /// Manifesto, quando pausada.
     pub manifest: Option<CheckpointManifest>,
+    /// `true` quando a run foi aberta com `--no-sandbox`.
+    #[serde(default)]
+    pub lead_no_sandbox: bool,
 }
 
 /// Parâmetros de `run.get`, `run.end` e afins.
@@ -918,6 +1055,9 @@ pub struct RunResumeParams {
     pub cols: u16,
     /// Tamanho do terminal do lead.
     pub rows: u16,
+    /// Escolha de `--no-sandbox` na retomada (`None` mantém a escolha da run).
+    #[serde(default)]
+    pub no_sandbox: Option<bool>,
 }
 
 /// Resultado de `run.resume`.
@@ -1108,11 +1248,14 @@ mod tests {
         let lead = tools_for_role(SessionRole::Lead);
         let worker = tools_for_role(SessionRole::Worker);
         assert!(lead.contains(&tools::SPAWN_AGENT) && lead.contains(&tools::CREATE_TASK));
+        assert!(lead.contains(&tools::UPDATE_TASK_BASE));
         assert!(!worker.contains(&tools::SPAWN_AGENT) && !worker.contains(&tools::CREATE_TASK));
+        assert!(!worker.contains(&tools::UPDATE_TASK_BASE));
         assert!(worker.contains(&tools::ASK) && worker.contains(&tools::WAIT_FOR_EVENTS));
         assert!(worker.contains(&tools::SUBMIT) && !lead.contains(&tools::SUBMIT));
         assert!(lead.contains(&tools::PAUSE_RUN) && !worker.contains(&tools::PAUSE_RUN));
         assert!(worker.contains(&tools::HANDOFF_DONE) && lead.contains(&tools::HANDOFF_DONE));
+        assert!(lead.contains(&tools::GET_PLAYBOOK) && !worker.contains(&tools::GET_PLAYBOOK));
         assert!(tools_for_role(SessionRole::Reviewer).is_empty());
     }
 
@@ -1169,6 +1312,17 @@ mod tests {
         }))
         .unwrap();
         assert!(ok.env.is_empty() && ok.session_id.is_none() && ok.extra_args.is_empty());
+        assert!(!ok.no_sandbox);
+        let with_no_sb: SessionSpawnParams = serde_json::from_value(serde_json::json!({
+            "profile": "claude", "role": "lead", "workdir": "/w", "cols": 120, "rows": 40,
+            "no_sandbox": true
+        }))
+        .unwrap();
+        assert!(with_no_sb.no_sandbox);
+        assert_eq!(
+            serde_json::to_value(SessionSandboxKind::Harness).unwrap(),
+            serde_json::json!("harness")
+        );
         let bad = serde_json::from_value::<SessionSpawnParams>(serde_json::json!({
             "profile": "claude", "role": "lead", "workdir": "/w", "cols": 1, "rows": 1, "x": 1
         }));
@@ -1182,6 +1336,116 @@ mod tests {
 pub const METHOD_APPROVAL_LIST: &str = "approval.list";
 /// Decide um pedido de aprovação (humano).
 pub const METHOD_APPROVAL_DECIDE: &str = "approval.decide";
+/// Lista worktrees gerenciados e informa quais podem ser removidos com segurança (leitura).
+pub const METHOD_CLEAN_LIST: &str = "clean.list";
+/// Remove apenas os worktrees gerenciados liberados, com revalidação imediata (humano).
+pub const METHOD_CLEAN_APPLY: &str = "clean.apply";
+
+/// Parâmetros de `clean.apply`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanApplyParams {
+    /// Lista opcional dos nomes liberados exibidos antes da confirmação.
+    /// Quando informada, só esses nomes são considerados (e ainda revalidados).
+    #[serde(default)]
+    pub candidates: Option<Vec<String>>,
+}
+
+/// Diagnóstico de uma entrada em `<data_dir>/worktrees`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanWorktreeEntry {
+    /// Nome da entrada dentro de `<data_dir>/worktrees`.
+    pub name: String,
+    /// Caminho completo da entrada.
+    pub path: PathBuf,
+    /// Tamanho alocado em disco (bytes), sem seguir links simbólicos.
+    pub size_bytes: u64,
+    /// Raiz do repositório git associado, quando identificada.
+    pub repo: Option<PathBuf>,
+    /// Branch atual do worktree, quando identificada.
+    pub branch: Option<String>,
+    /// Sessão mais recente associada ao worktree, quando houver.
+    pub session_id: Option<SessionId>,
+    /// Se alguma sessão associada ainda está ativa.
+    pub session_active: bool,
+    /// Run mais recente associada ao worktree, quando houver.
+    pub run_id: Option<RunId>,
+    /// Estado da run associada, quando houver.
+    pub run_status: Option<RunStatus>,
+    /// Task mais recente associada ao worktree, quando houver.
+    pub task_id: Option<TaskId>,
+    /// Estado da task associada (ex.: `APPROVED`, `IN_PROGRESS`), quando existir.
+    pub task_status: Option<String>,
+    /// Se a pasta é um worktree registrado do git.
+    pub git_registered: bool,
+    /// Se o worktree cumpre todos os critérios para remoção segura.
+    pub removable: bool,
+    /// Motivos que impedem a remoção (vazio quando `removable == true`).
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+/// Resultado de `clean.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanListResult {
+    /// Diretório inspecionado (`<data_dir>/worktrees`).
+    pub worktrees_dir: PathBuf,
+    /// Soma do tamanho de todas as entradas listadas.
+    pub total_bytes: u64,
+    /// Soma do tamanho das entradas liberadas para remoção.
+    pub removable_bytes: u64,
+    /// Entradas encontradas, em ordem alfabética por `name`.
+    pub entries: Vec<CleanWorktreeEntry>,
+    /// Avisos gerais da varredura (ex.: raiz de worktrees é symlink).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Registro de um worktree removido por `clean.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanRemovedEntry {
+    /// Nome da pasta removida.
+    pub name: String,
+    /// Caminho removido.
+    pub path: PathBuf,
+    /// Repositório git do qual o worktree foi desregistrado.
+    pub repo: PathBuf,
+    /// Branch mantida intacta.
+    pub branch: Option<String>,
+    /// Sessão associada, quando houver.
+    pub session_id: Option<SessionId>,
+    /// Run associada, quando houver.
+    pub run_id: Option<RunId>,
+    /// Tamanho estimado liberado (bytes).
+    pub size_bytes: u64,
+}
+
+/// Resultado de `clean.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanApplyResult {
+    /// Worktrees efetivamente removidos.
+    pub removed: Vec<CleanRemovedEntry>,
+    /// Worktrees mantidos (incluindo os que mudaram entre a lista e a remoção).
+    pub kept: Vec<CleanWorktreeEntry>,
+    /// Total estimado liberado (bytes).
+    pub freed_bytes: u64,
+    /// Avisos gerais da execução.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Payload do evento `runs.<run>.worktree_removed` (ou `worktrees.<nome>.worktree_removed` sem run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRemovedPayload {
+    pub name: String,
+    pub path: PathBuf,
+    pub repo: PathBuf,
+    pub branch: Option<String>,
+    pub session_id: Option<SessionId>,
+    pub run_id: Option<RunId>,
+    pub task_id: Option<TaskId>,
+    pub size_bytes: u64,
+}
 
 /// Variável de ambiente dos workers em worktree gerenciado: a única ref de branch que o
 /// hook `reference-transaction` deixa o worker atualizar (ex.: `refs/heads/octryx/<sessão>`).
@@ -1214,14 +1478,30 @@ pub struct ApprovalRequest {
     pub task_id: Option<TaskId>,
     /// Ferramenta do harness (ex.: `Bash`).
     pub tool: String,
-    /// Resumo do comando (dado não confiável, truncado).
+    /// Resumo curto do comando (dado não confiável, truncado, usado em notificações).
     pub summary: String,
+    /// Comando inteiro (dado não confiável), com segredos mascarados e caracteres de controle
+    /// visíveis (`\n`, `\x1b`), limitado a 16 KiB.
+    #[serde(default)]
+    pub command: String,
+    /// `true` quando o comando excedeu 16 KiB e foi cortado; só pode ser negado.
+    #[serde(default)]
+    pub command_truncated: bool,
+    /// Pasta de trabalho onde o comando seria executado.
+    #[serde(default)]
+    pub workdir: String,
     /// Regra da política que pediu aprovação.
     pub rule: Option<String>,
+    /// Alvos resolvidos pelo analisador de comandos destrutivos (até 5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     /// Quando foi aberto.
     pub requested_at: DateTime<Utc>,
-    /// Quando expira (vira negação).
+    /// Quando o hook deixa de esperar (o pedido permanece aberto aguardando decisão).
     pub expires_at: DateTime<Utc>,
+    /// `true` após o prazo do hook vencer, indicando que o agente aguarda decisão humana.
+    #[serde(default)]
+    pub waiting_decision: bool,
 }
 
 /// Resultado de `approval.list`.
@@ -1255,4 +1535,22 @@ pub struct ApprovalOutcome {
     pub note: Option<String>,
     /// `human` ou `timeout`.
     pub decided_by: String,
+}
+
+#[cfg(test)]
+mod signal_result_compat_tests {
+    use super::TaskSignalResult;
+
+    #[test]
+    fn resultado_antigo_continua_legivel() {
+        let antigo = serde_json::json!({"task_id":"T-COMPAT", "status":"IN_PROGRESS", "round":1});
+        let result: TaskSignalResult = serde_json::from_value(antigo).unwrap();
+        assert!(!result.already_received);
+        assert!(
+            serde_json::to_value(result)
+                .unwrap()
+                .get("already_received")
+                .is_none()
+        );
+    }
 }

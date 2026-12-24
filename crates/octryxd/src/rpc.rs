@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use octryx_core::api::{
-    AgentSpawnParams, AgentTaskCreateParams, ApprovalDecideParams, AttachFrame, ERR_FORBIDDEN,
-    EventsWaitParams, HandoffDoneParams, HookReportParams, InboxAckParams, InboxReadParams,
-    METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
-    METHOD_AGENT_WHOAMI, METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_EVENTS_WAIT,
+    AgentSpawnParams, AgentTaskCreateParams, AgentTaskUpdateBaseParams, ApprovalDecideParams,
+    AttachFrame, CleanApplyParams, ERR_FORBIDDEN, EventsWaitParams, HandoffDoneParams,
+    HookReportParams, InboxAckParams, InboxReadParams, METHOD_AGENT_HANDOFF_DONE,
+    METHOD_AGENT_PLAYBOOK, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
+    METHOD_AGENT_TASK_UPDATE_BASE, METHOD_AGENT_WHOAMI, METHOD_APPROVAL_DECIDE,
+    METHOD_APPROVAL_LIST, METHOD_CLEAN_APPLY, METHOD_CLEAN_LIST, METHOD_EVENTS_WAIT,
     METHOD_HOOK_REPORT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND,
     METHOD_RUN_END, METHOD_RUN_GET, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME,
     METHOD_SESSION_ATTACH, METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_LIST,
@@ -27,10 +29,19 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 use crate::security::{
-    check_caller_access, is_same_uid, read_peer_identity, resolve_caller_session,
+    ConfinementProbe, check_caller_access, confinement_denies, effective_method_class, is_same_uid,
+    read_peer_identity, resolve_caller_session,
 };
 use crate::service::CoreService;
 use crate::sessions::{METHOD_SESSION_METRICS, SessionService};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyParams {
+    run_id: octryx_core::RunId,
+    #[serde(default)]
+    diferencas_esperadas: Option<Value>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +148,32 @@ pub struct ControlContext {
     pub sessions: SessionService,
     pub started_at: Instant,
     pub data_dir: Arc<PathBuf>,
+    pub exe_path: Option<PathBuf>,
+    pub exe_id: Option<String>,
+    /// Sonda da marca de sandbox do kernel (D52).
+    pub probe: Arc<dyn ConfinementProbe>,
+    /// O daemon está confinado: a marca não distingue ninguém e vale só a árvore de processos.
+    pub daemon_confined: bool,
+}
+
+#[cfg(unix)]
+fn process_cpu_time_us() -> Option<u64> {
+    use nix::sys::resource::{UsageWho, getrusage};
+    use nix::sys::time::TimeVal;
+
+    fn timeval_to_us(tv: TimeVal) -> Option<u64> {
+        let secs = u64::try_from(tv.tv_sec()).ok()?;
+        let usec = u64::try_from(tv.tv_usec()).ok()?;
+        secs.checked_mul(1_000_000)?.checked_add(usec)
+    }
+
+    let usage = getrusage(UsageWho::RUSAGE_SELF).ok()?;
+    timeval_to_us(usage.user_time())?.checked_add(timeval_to_us(usage.system_time())?)
+}
+
+#[cfg(not(unix))]
+fn process_cpu_time_us() -> Option<u64> {
+    None
 }
 
 fn ok_response(id: Value, result: Value) -> RpcResponse {
@@ -209,6 +246,8 @@ pub async fn handle_connection(
     }
 
     let caller_session = resolve_caller_session(peer.pid, &ctx.sessions.live_session_pids()).await;
+    // Marca do kernel calculada junto da identidade; é herdada e não some com `setsid`.
+    let confined_at_accept = ctx.probe.is_confined(peer.pid);
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -270,6 +309,38 @@ pub async fn handle_connection(
                 ERR_FORBIDDEN,
                 format!(
                     "método '{}' exige ação humana e não é permitido de dentro de uma sessão de agente",
+                    req.method
+                ),
+                None,
+            );
+            if write_ndjson_line(&mut write_half, &resp).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        // Sem sessão resolvida, "humano" exige processo vivo e fora de qualquer sandbox (D52).
+        // Reavalia na hora da chamada: o peer pode ter morrido deixando o descritor com um filho.
+        if caller_session.is_none()
+            && confinement_denies(
+                effective_method_class(&req.method, &req.params),
+                None,
+                ctx.probe.as_ref(),
+                ctx.daemon_confined,
+                peer.pid,
+                confined_at_accept,
+            )
+        {
+            tracing::warn!(
+                method = %req.method,
+                peer_pid = peer.pid,
+                "ação humana negada: chamador confinado por sandbox ou já encerrado"
+            );
+            let resp = err_response(
+                req.id,
+                ERR_FORBIDDEN,
+                format!(
+                    "método '{}' exige ação humana: rode num terminal fora do sandbox (o chamador está confinado ou já encerrou)",
                     req.method
                 ),
                 None,
@@ -417,6 +488,9 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
                 uptime_ms,
                 data_dir: ctx.data_dir.as_ref().clone(),
                 pid: std::process::id(),
+                exe_path: ctx.exe_path.clone(),
+                exe_id: ctx.exe_id.clone(),
+                cpu_time_us: process_cpu_time_us(),
             };
             ok_response(
                 id,
@@ -747,6 +821,19 @@ async fn dispatch_session_unary(
                 }
             }
         }
+        METHOD_AGENT_TASK_UPDATE_BASE => {
+            let params: AgentTaskUpdateBaseParams = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx.sessions.agent_task_update_base(params).await {
+                Ok(res) => serialize_ok(id, &res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
         METHOD_AGENT_SPAWN => {
             let params: AgentSpawnParams = match parse_params(raw_params) {
                 Ok(p) => p,
@@ -773,6 +860,19 @@ async fn dispatch_session_unary(
                 }
             }
         }
+        METHOD_AGENT_PLAYBOOK => {
+            let params: TokenParams = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx.sessions.agent_playbook(params).await {
+                Ok(res) => serialize_ok(id, &res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
         METHOD_TASK_SIGNAL => {
             let params: TaskSignalParams = match parse_params(raw_params) {
                 Ok(p) => p,
@@ -792,6 +892,27 @@ async fn dispatch_session_unary(
                 Err((code, msg)) => return Some(err_response(id, code, msg, None)),
             };
             match ctx.sessions.handoff_done(params).await {
+                Ok(res) => ok_response(id, res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
+        "policy.show" | "policy.apply" => {
+            let params: PolicyParams = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx
+                .sessions
+                .policy_config(
+                    &params.run_id,
+                    method == "policy.apply",
+                    params.diferencas_esperadas.as_ref(),
+                )
+                .await
+            {
                 Ok(res) => ok_response(id, res),
                 Err(err) => {
                     let (code, msg, data) = err.to_rpc();
@@ -884,6 +1005,32 @@ async fn dispatch_session_unary(
                 Err((code, msg)) => return Some(err_response(id, code, msg, None)),
             };
             match ctx.sessions.approval_decide(params).await {
+                Ok(res) => serialize_ok(id, &res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
+        METHOD_CLEAN_LIST => {
+            let _: serde_json::Map<String, Value> = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx.sessions.clean_list().await {
+                Ok(res) => serialize_ok(id, &res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
+        METHOD_CLEAN_APPLY => {
+            let params: CleanApplyParams = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx.sessions.clean_apply(params).await {
                 Ok(res) => serialize_ok(id, &res),
                 Err(err) => {
                     let (code, msg, data) = err.to_rpc();
@@ -1171,8 +1318,10 @@ mod tests {
             (METHOD_INBOX_ACK, MethodClass::Agent),
             (METHOD_EVENTS_WAIT, MethodClass::Agent),
             (METHOD_AGENT_TASK_CREATE, MethodClass::Agent),
+            (METHOD_AGENT_TASK_UPDATE_BASE, MethodClass::Agent),
             (METHOD_AGENT_SPAWN, MethodClass::Agent),
             (METHOD_AGENT_STATUS, MethodClass::Agent),
+            (METHOD_AGENT_PLAYBOOK, MethodClass::Agent),
             (METHOD_TASK_SIGNAL, MethodClass::Agent),
             (METHOD_AGENT_HANDOFF_DONE, MethodClass::Agent),
             (METHOD_RUN_LIST, MethodClass::HumanRead),
@@ -1182,6 +1331,8 @@ mod tests {
             (METHOD_RUN_END, MethodClass::HumanAction),
             (METHOD_APPROVAL_LIST, MethodClass::HumanRead),
             (METHOD_APPROVAL_DECIDE, MethodClass::HumanAction),
+            (METHOD_CLEAN_LIST, MethodClass::HumanRead),
+            (METHOD_CLEAN_APPLY, MethodClass::HumanAction),
             (METHOD_SYSTEM_STOP_ALL, MethodClass::HumanAction),
         ];
 
@@ -1235,8 +1386,10 @@ mod tests {
                 "METHOD_INBOX_ACK" => Some(METHOD_INBOX_ACK),
                 "METHOD_EVENTS_WAIT" => Some(METHOD_EVENTS_WAIT),
                 "METHOD_AGENT_TASK_CREATE" => Some(METHOD_AGENT_TASK_CREATE),
+                "METHOD_AGENT_TASK_UPDATE_BASE" => Some(METHOD_AGENT_TASK_UPDATE_BASE),
                 "METHOD_AGENT_SPAWN" => Some(METHOD_AGENT_SPAWN),
                 "METHOD_AGENT_STATUS" => Some(METHOD_AGENT_STATUS),
+                "METHOD_AGENT_PLAYBOOK" => Some(METHOD_AGENT_PLAYBOOK),
                 "METHOD_TASK_SIGNAL" => Some(METHOD_TASK_SIGNAL),
                 "METHOD_TASK_RESUME" => Some(METHOD_TASK_RESUME),
                 "METHOD_AGENT_HANDOFF_DONE" => Some(METHOD_AGENT_HANDOFF_DONE),
@@ -1247,6 +1400,8 @@ mod tests {
                 "METHOD_RUN_END" => Some(METHOD_RUN_END),
                 "METHOD_APPROVAL_LIST" => Some(METHOD_APPROVAL_LIST),
                 "METHOD_APPROVAL_DECIDE" => Some(METHOD_APPROVAL_DECIDE),
+                "METHOD_CLEAN_LIST" => Some(METHOD_CLEAN_LIST),
+                "METHOD_CLEAN_APPLY" => Some(METHOD_CLEAN_APPLY),
                 "METHOD_SYSTEM_STOP_ALL" => Some(METHOD_SYSTEM_STOP_ALL),
                 _ => None,
             }

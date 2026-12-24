@@ -242,7 +242,10 @@ async fn pause_without_handoff_done(mode: &str) {
         let script = repo.join("fake_codex.py");
         write_fake_codex(&script);
         let toml = format!(
-            r#"[notify]
+            r#"[policy]
+lead_sandbox = "none"
+
+[notify]
 command = []
 
 [pause]

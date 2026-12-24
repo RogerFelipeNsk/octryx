@@ -1,0 +1,12 @@
+[package]
+name = "octryx-confinement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Sonda da marca de sandbox do kernel (macOS: `sandbox_check`; Linux: `NoNewPrivs`).
+# É o único ponto do workspace com `unsafe` (uma chamada FFI no macOS), por isso a crate
+# não herda o `forbid` do workspace: usa `deny` e libera só o módulo `ffi`.
+[lints.rust]
+unsafe_code = "deny"

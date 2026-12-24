@@ -151,7 +151,10 @@ time.sleep(30)
     fs::write(
         repo.join("octryx.toml"),
         format!(
-            r#"[agents.custom]
+            r#"[policy]
+lead_sandbox = "none"
+
+[agents.custom]
 command = "{}"
 adapter = "pty-generic"
 env_allow = ["PATH", "LEAD_TOK_OUT"]
@@ -555,7 +558,7 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
         fs::write(
             repo.join("octryx.toml"),
             format!(
-                "[notify]\ncommand = []\n\n[agents.lead]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
+                "[notify]\ncommand = []\n\n[policy]\nlead_sandbox = \"none\"\nworker_sandbox = \"none\"\n\n[agents.lead]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
                 lead_script.display(),
                 worker_script.display()
             ),
@@ -625,6 +628,7 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
             &first.worktree,
             &["commit", "--quiet", "-m", "committed before resume"],
         );
+        fs::write(first.worktree.join("octryx.toml"), "arquivo inválido = [").unwrap();
         let uncommitted = first.worktree.join("uncommitted-before-resume.txt");
         fs::write(&uncommitted, "uncommitted work\n").unwrap();
 
@@ -667,6 +671,22 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
                 .as_str()
                 .is_some_and(|body| body.contains("spawn_agent") && body.contains(task_id.as_str()))
         }));
+
+        let lead_config = fs::read_to_string(repo.join("octryx.toml")).unwrap();
+        fs::write(repo.join("octryx.toml"), lead_config.replace("worker_sandbox = \"none\"", "worker_sandbox = \"os\"")).unwrap();
+        let run_id = daemon.sessions().run_list(false).await.unwrap()[0].run_id.clone();
+        let aplicado = rpc.call("policy.apply", serde_json::json!({"run_id": run_id})).await;
+        assert_eq!(aplicado["result"]["aplicado"], true, "{aplicado:?}");
+        fs::write(first.worktree.join("octryx.toml"), "[policy]\nworker_sandbox = \"none\"\ndeny_patterns = []\nask_patterns = []\n[notify]\ncommand = []\n").unwrap();
+        daemon.sessions().set_sandbox_exec_path_for_test(Some(data_dir.path().join("sandbox-ausente")));
+        let bloqueado = rpc.call(METHOD_AGENT_SPAWN, serde_json::json!({"token": lead_token, "profile": "worker", "task_id": task_id})).await;
+        assert!(bloqueado.get("error").is_some(), "sandbox do lead deve ser exigido: {bloqueado:?}");
+        assert!(bloqueado["error"].to_string().contains("worker_sandbox=os"), "{bloqueado:?}");
+        fs::write(repo.join("octryx.toml"), lead_config).unwrap();
+        let aplicado = rpc.call("policy.apply", serde_json::json!({"run_id": run_id})).await;
+        assert_eq!(aplicado["result"]["aplicado"], true, "{aplicado:?}");
+        fs::write(first.worktree.join("octryx.toml"), "arquivo inválido = [").unwrap();
+        daemon.sessions().set_sandbox_exec_path_for_test(None);
 
         let resumed_spawn = rpc
             .call(
@@ -1063,6 +1083,7 @@ with open(path, "w") as f:
                 cols: 80,
                 rows: 24,
                 managed_worktree: true,
+                no_sandbox: false,
             },
             adapter,
         )
@@ -1218,7 +1239,7 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
         fs::write(
             repo.join("octryx.toml"),
             format!(
-                "[notify]\ncommand = []\n\n[agents.lead]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
+                "[policy]\nlead_sandbox = \"none\"\n\n[notify]\ncommand = []\n\n[agents.lead]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\"]\n",
                 script.display()
             ),
         )
@@ -1318,18 +1339,13 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
             ("TASK-EMPTY", ""),
             ("TASK-RANGE", "main..feature"),
         ] {
-            rpc.call(
-                METHOD_AGENT_TASK_CREATE,
-                serde_json::json!({"token": token, "task": {
-                    "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
-                    "base_ref": base_ref,
-                }}),
-            )
-            .await;
             let failed = rpc
                 .call(
-                    METHOD_AGENT_SPAWN,
-                    serde_json::json!({"token": token, "profile": "worker", "task_id": id}),
+                    METHOD_AGENT_TASK_CREATE,
+                    serde_json::json!({"token": token, "task": {
+                        "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
+                        "base_ref": base_ref,
+                    }}),
                 )
                 .await;
             let message = failed["error"]["message"].as_str().unwrap_or_default();
@@ -1338,6 +1354,31 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
             assert_eq!(worktrees(repo), worktrees_before, "{id}");
             assert_eq!(folders(), folders_before, "{id}");
         }
+
+        // Referência válida na criação e apagada antes do spawn: o worker não sobe nem deixa rastro.
+        git_in(repo, &["tag", "some"]);
+        let created = rpc
+            .call(
+                METHOD_AGENT_TASK_CREATE,
+                serde_json::json!({"token": token, "task": {
+                    "id": "TASK-GONE", "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
+                    "base_ref": "some",
+                }}),
+            )
+            .await;
+        assert!(created.get("error").is_none(), "{created:?}");
+        git_in(repo, &["tag", "-d", "some"]);
+        let failed = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({"token": token, "profile": "worker", "task_id": "TASK-GONE"}),
+            )
+            .await;
+        let message = failed["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("base_ref"), "{failed:?}");
+        assert_eq!(refs(repo), refs_before);
+        assert_eq!(worktrees(repo), worktrees_before);
+        assert_eq!(folders(), folders_before);
         daemon.shutdown().await.unwrap();
     })
     .await

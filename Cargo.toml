@@ -8,11 +8,12 @@ members = [
   "crates/octryx-pty",
   "crates/octryx-adapters",
   "crates/octryx-checks",
+  "crates/octryx-confinement",
 ]
 exclude = ["spikes", "spikes/*"]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = ""
@@ -26,6 +27,7 @@ octryx-bus = { path = "crates/octryx-bus" }
 octryx-pty = { path = "crates/octryx-pty" }
 octryx-adapters = { path = "crates/octryx-adapters" }
 octryx-checks = { path = "crates/octryx-checks" }
+octryx-confinement = { path = "crates/octryx-confinement" }
 
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -34,7 +36,7 @@ directories = "6"
 futures = "0.3"
 globset = "0.4"
 landlock = "0.4.8"
-nix = { version = "0.32", features = ["signal", "process", "term", "fs", "socket"] }
+nix = { version = "0.32", features = ["signal", "process", "term", "fs", "socket", "resource", "feature"] }
 portable-pty = "0.9"
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }

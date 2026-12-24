@@ -3,7 +3,7 @@
 use crate::error::CoreServiceError;
 use crate::runs::git_cmd_clean;
 use crate::service::CoreService;
-use crate::sessions::load_config_with_fallback;
+use crate::sessions::config_da_sessao;
 use octryx_bus::BusError;
 use octryx_core::{
     EventBuilder, EventId, Message, MessageKind, MessageRefs, Participant, RunId, SessionId,
@@ -37,12 +37,11 @@ impl SessionService {
         let Some(escalated) = events.iter().rev().find(|e| e.event_type == "escalated") else {
             return Ok(None);
         };
-        if !matches!(
-            escalated.payload["guardrail"].as_str(),
-            Some("invalid_verdict" | "reviewer_unavailable")
-        ) {
-            return Ok(None);
-        }
+        let is_checks_unavailable = match escalated.payload["guardrail"].as_str() {
+            Some("checks_unavailable") => true,
+            Some("invalid_verdict" | "reviewer_unavailable") => false,
+            _ => return Ok(None),
+        };
         let Some(index) = events.iter().rposition(|e| e.event_type == "submitted") else {
             return Ok(None);
         };
@@ -50,9 +49,10 @@ impl SessionService {
         let Some(commit) = submitted.payload["commit"].as_str() else {
             return Ok(None);
         };
-        if !events[index + 1..]
-            .iter()
-            .any(|e| e.event_type == "checks.passed" && e.payload["commit"] == commit)
+        if !is_checks_unavailable
+            && !events[index + 1..]
+                .iter()
+                .any(|e| e.event_type == "checks.passed" && e.payload["commit"] == commit)
         {
             return Ok(None);
         }
@@ -69,7 +69,9 @@ impl SessionService {
             entries.get(&owner).cloned()
         };
         let Some(worker) = worker.filter(|entry| {
-            entry.role == SessionRole::Worker && entry.run_id.as_ref() == Some(run_id)
+            entry.role == SessionRole::Worker
+                && entry.run_id.as_ref() == Some(run_id)
+                && (!is_checks_unavailable || !entry.is_exited())
         }) else {
             return Ok(None);
         };
@@ -78,9 +80,7 @@ impl SessionService {
             return Ok(None);
         }
         let git = |args: &[&str]| {
-            // O worker controla o worktree: o Git do daemon não executa o fsmonitor dele.
             git_cmd_clean(workdir)
-                .args(["-c", "core.fsmonitor=false"])
                 .args(args)
                 .output()
                 .ok()
@@ -92,18 +92,21 @@ impl SessionService {
         if String::from_utf8_lossy(&head.stdout).trim() != commit {
             return Ok(None);
         }
-        let Some(status) = git(&["status", "--porcelain", "--untracked-files=no"]) else {
+        // Sem executar filtros do repositório: arquivo com filtro conta como alterado.
+        let Ok(changes) = crate::git_safe::changes_vs_head(workdir, None, false, None) else {
             return Ok(None);
         };
-        if !status.stdout.is_empty() {
+        if !changes.is_empty() {
             return Ok(None);
         }
-        let Ok(cfg) = load_config_with_fallback(workdir, worker.config_fallback_dir.as_deref())
-        else {
-            return Ok(None);
-        };
+        let cfg = config_da_sessao(&self.inner.data_dir, &worker)
+            .map_err(|err| crate::error::CoreServiceError::Config(err.to_string()))?;
         let summary = submitted.payload["summary"].as_str().map(str::to_owned);
-        let result = core.resume_task_review(task_id.clone(), reason).await?;
+        let result = if is_checks_unavailable {
+            core.resume_task_checks(task_id.clone(), reason).await?
+        } else {
+            core.resume_task_review(task_id.clone(), reason).await?
+        };
         let next = core.get_task(task_id).await?;
         {
             let runs = self.inner.runs.read().expect("runs rwlock poisoned");
@@ -121,10 +124,15 @@ impl SessionService {
                 );
             }
         }
+        let outcome = if is_checks_unavailable {
+            "reaberta só para refazer os checks e a revisão"
+        } else {
+            "reaberta só para refazer a revisão"
+        };
         self.notify_lead_task_outcome(
             &worker.id,
             task_id,
-            "reaberta só para refazer a revisão",
+            outcome,
             &format!("commit {commit}; não suba worker"),
         )
         .await;

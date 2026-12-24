@@ -186,6 +186,9 @@ async fn hook_report_pre_tool_use_enforces_default_policy_for_claude_and_agy() {
     let workdir_tmp = TempDir::new().unwrap();
     let workdir = workdir_tmp.path();
     git_init(workdir);
+    // `rm -r build` só é livre para o lead porque o git ignora a pasta.
+    fs::write(workdir.join(".gitignore"), "build/\n").unwrap();
+    fs::create_dir(workdir.join("build")).unwrap();
 
     let script = workdir.join("fake_agent.py");
     write_token_dumper(&script);
@@ -286,8 +289,13 @@ env_allow = ["PATH", "TOKEN_OUT"]
         ),
         (
             "Bash",
-            serde_json::json!({ "command": "rm -r build" }),
+            serde_json::json!({ "command": "rm -r /nonexistent-octryx-outside/build" }),
             HookAction::Ask,
+        ),
+        (
+            "Bash",
+            serde_json::json!({ "command": "rm -r build" }),
+            HookAction::Allow,
         ),
         (
             "Bash",
@@ -311,7 +319,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
                 "event": "PreToolUse",
                 "payload": {
                     "session_id": "session-1",
-                    "cwd": "/work",
+                    "cwd": workdir,
                     "hook_event_name": "PreToolUse",
                     "tool_name": tool_name,
                     "tool_input": tool_input,
@@ -343,8 +351,13 @@ env_allow = ["PATH", "TOKEN_OUT"]
         ),
         (
             "run_command",
-            serde_json::json!({ "CommandLine": "rm -r build" }),
+            serde_json::json!({ "CommandLine": "rm -r /nonexistent-octryx-outside/build" }),
             HookAction::Ask,
+        ),
+        (
+            "run_command",
+            serde_json::json!({ "CommandLine": "rm -r build" }),
+            HookAction::Allow,
         ),
         (
             "run_command",
@@ -364,7 +377,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
                 "payload": {
                     "conversationId": "conversation-1",
                     "hookEventName": "PreToolUse",
-                    "cwd": "/work",
+                    "cwd": workdir,
                     "toolCall": {
                         "id": "toolu_01",
                         "name": tool_name,
@@ -397,7 +410,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
             .clone(),
     )
     .unwrap();
-    assert_eq!(claude_events.len(), 8);
+    assert_eq!(claude_events.len(), 9);
     let first: AgentCommandDecisionPayload =
         serde_json::from_value(claude_events[0].payload.clone()).unwrap();
     assert_eq!(first.tool, "Bash");
@@ -418,7 +431,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
             .clone(),
     )
     .unwrap();
-    assert_eq!(agy_events.len(), 4);
+    assert_eq!(agy_events.len(), 5);
     let agy_first: AgentCommandDecisionPayload =
         serde_json::from_value(agy_events[0].payload.clone()).unwrap();
     assert_eq!(agy_first.tool, "run_command");
@@ -640,6 +653,119 @@ env_allow = ["PATH"]
 
     let list_resp = rpc.call(METHOD_SESSION_LIST, serde_json::json!({})).await;
     assert_eq!(list_resp["result"].as_array().map(Vec::len), Some(0));
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hook_report_cobre_ferramentas_mcp_e_notebook_edit_nos_formatos_dos_harnesses() {
+    let data_dir = TempDir::new().unwrap();
+    let out_tmp = TempDir::new().unwrap();
+    let workdir_tmp = TempDir::new().unwrap();
+    let workdir = workdir_tmp.path();
+    git_init(workdir);
+
+    let script = workdir.join("fake_agent.py");
+    write_token_dumper(&script);
+    fs::write(
+        workdir.join("octryx.toml"),
+        format!(
+            r#"[notify]
+command = []
+
+[policy]
+worker_sandbox = "none"
+
+[agents.claude]
+command = "{cmd}"
+adapter = "claude-code"
+env_allow = ["PATH", "TOKEN_OUT"]
+"#,
+            cmd = script.display()
+        ),
+    )
+    .unwrap();
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let token = spawn_and_read_token(
+        &mut rpc,
+        "claude",
+        "sess-pol-mcp",
+        workdir,
+        &out_tmp.path().join("tok.txt"),
+    )
+    .await;
+
+    // Fora do projeto e dos temporários.
+    let outside_cmd = "rm -rf /nonexistent-octryx-outside/build";
+    let cases = vec![
+        (
+            serde_json::json!({"tool_name": "mcp__shell__run", "tool_input": {"command": "git push origin main"}}),
+            HookAction::Deny,
+        ),
+        (
+            serde_json::json!({"tool_name": "@shell/run", "tool_input": {"cmd": ["git", "push"]}}),
+            HookAction::Deny,
+        ),
+        (
+            serde_json::json!({"toolCall": {"name": "call_mcp_tool", "args": {
+                "ServerName": "shell", "ToolName": "run", "Arguments": {"job": {"script": "git push"}}}}}),
+            HookAction::Deny,
+        ),
+        (
+            serde_json::json!({"tool_name": "mcp__octryx__send", "tool_input": {"message": "rm -rf /"}}),
+            HookAction::Allow,
+        ),
+        (
+            serde_json::json!({"tool_name": "mcp__octryx_falso__send", "tool_input": {"command": "git push"}}),
+            HookAction::Deny,
+        ),
+        (
+            serde_json::json!({"tool_name": "mcp__shell__stat", "tool_input": {"depth": 1}}),
+            HookAction::Allow,
+        ),
+        (
+            serde_json::json!({"tool_name": "mcp__shell__run", "tool_input": {"command": outside_cmd}}),
+            HookAction::Ask,
+        ),
+        (
+            serde_json::json!({"tool_name": "NotebookEdit", "tool_input": {"notebook_path": "~/.claude/n.ipynb", "new_source": "x"}}),
+            HookAction::Deny,
+        ),
+        (
+            serde_json::json!({"tool_name": "NotebookEdit", "tool_input": {"notebook_path": workdir.join("n.ipynb"), "new_source": "x"}}),
+            HookAction::Allow,
+        ),
+    ];
+    for (mut payload, expected) in cases {
+        payload["cwd"] = serde_json::json!(workdir);
+        payload["hook_event_name"] = serde_json::json!("PreToolUse");
+        let resp = call_hook_and_resolve_ask(
+            &mut rpc,
+            daemon.socket_path(),
+            serde_json::json!({
+                "token": token,
+                "harness": "claude-code",
+                "event": "PreToolUse",
+                "payload": payload,
+            }),
+            expected,
+        )
+        .await;
+        let decision = resp.decision.expect("PreToolUse deve retornar decision");
+        let final_action = if expected == HookAction::Ask {
+            HookAction::Allow
+        } else {
+            expected
+        };
+        assert_eq!(decision.action, final_action, "{payload}");
+    }
 
     daemon.shutdown().await.unwrap();
 }

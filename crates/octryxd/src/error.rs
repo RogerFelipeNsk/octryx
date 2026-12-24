@@ -27,6 +27,9 @@ pub enum CoreServiceError {
 
     #[error("erro interno no event bus: {0}")]
     Bus(BusError),
+
+    #[error("{0}")]
+    Config(String),
 }
 
 impl From<BusError> for CoreServiceError {
@@ -73,6 +76,7 @@ impl CoreServiceError {
             ),
             Self::CasConflict(msg) => (RPC_ERR_CAS_CONFLICT, msg.clone(), None),
             Self::Bus(err) => (-32603, err.to_string(), None),
+            Self::Config(err) => (-32603, err.clone(), None),
         }
     }
 }

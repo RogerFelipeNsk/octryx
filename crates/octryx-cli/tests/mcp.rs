@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use octryx_core::SessionRole;
 use octryx_core::api::{
-    ERR_FORBIDDEN, ERR_GUARDRAIL, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_SPAWN,
-    METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_WHOAMI, METHOD_EVENTS_WAIT,
-    METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND, METHOD_RUN_END,
-    METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_TASK_SIGNAL, tools, tools_for_role,
+    ERR_FORBIDDEN, ERR_GUARDRAIL, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK,
+    METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_WHOAMI,
+    METHOD_EVENTS_WAIT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND,
+    METHOD_RUN_END, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_TASK_SIGNAL, tools, tools_for_role,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -203,6 +203,14 @@ fn dispatch_daemon(method: &str, params: &Value) -> (bool, Value) {
             true,
             json!({"sessions": [], "run_id": "run-example", "unread": 0}),
         ),
+        METHOD_AGENT_PLAYBOOK => (
+            true,
+            json!({
+                "content": "# Playbook\n",
+                "source": "project",
+                "profiles": [{ "name": "claude", "adapter": "claude-code", "model": null, "effort": null }]
+            }),
+        ),
         METHOD_TASK_SIGNAL => (
             true,
             json!({
@@ -358,8 +366,10 @@ fn handshake_list_call_and_errors_by_role() {
 
     let listed = lead.request("tools/list", json!({}));
     let lead_tools = tool_names(&listed);
+    assert!(lead_tools.contains(&tools::GET_PLAYBOOK.to_string()));
     assert!(lead_tools.contains(&tools::SPAWN_AGENT.to_string()));
     assert!(lead_tools.contains(&tools::CREATE_TASK.to_string()));
+    assert!(lead_tools.contains(&tools::UPDATE_TASK_BASE.to_string()));
     assert!(lead_tools.contains(&tools::ASK.to_string()));
     for name in tools_for_role(SessionRole::Lead) {
         assert!(
@@ -399,6 +409,16 @@ fn handshake_list_call_and_errors_by_role() {
     assert_ne!(status["result"]["isError"], true, "{status}");
     assert_eq!(tool_text(&status)["run_id"], "run-example");
 
+    let playbook = lead.request(
+        "tools/call",
+        json!({ "name": tools::GET_PLAYBOOK, "arguments": {} }),
+    );
+    assert_ne!(playbook["result"]["isError"], true, "{playbook}");
+    let pb_body = tool_text(&playbook);
+    assert_eq!(pb_body["source"], "project");
+    assert_eq!(pb_body["content"], "# Playbook\n");
+    assert_eq!(pb_body["profiles"][0]["name"], "claude");
+
     let methods: Vec<String> = daemon
         .calls
         .lock()
@@ -419,8 +439,10 @@ fn handshake_list_call_and_errors_by_role() {
     let mut worker = McpProc::start(daemon.data_dir(), Some("tok-worker"));
     worker.handshake();
     let worker_tools = tool_names(&worker.request("tools/list", json!({})));
+    assert!(!worker_tools.contains(&tools::GET_PLAYBOOK.to_string()));
     assert!(!worker_tools.contains(&tools::SPAWN_AGENT.to_string()));
     assert!(!worker_tools.contains(&tools::CREATE_TASK.to_string()));
+    assert!(!worker_tools.contains(&tools::UPDATE_TASK_BASE.to_string()));
     assert!(worker_tools.contains(&tools::ASK.to_string()));
     assert!(worker_tools.contains(&tools::STATUS.to_string()));
     assert!(worker_tools.contains(&tools::SUBMIT.to_string()));

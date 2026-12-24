@@ -108,25 +108,45 @@ fn spawn_plan_writes_only_session_dir() {
         "PermissionRequest",
         "Notification",
         "Stop",
+        "StopFailure",
         "SessionEnd",
     ] {
         let command = settings["hooks"][event][0]["hooks"][0]["command"]
             .as_str()
             .unwrap();
         assert!(
-            command.contains(&format!("hook claude-code {event}")),
+            command.contains(&if event == "PreToolUse" {
+                format!("hook --deadline-secs 130 claude-code {event}")
+            } else {
+                format!("hook claude-code {event}")
+            }),
             "{command}"
         );
         assert!(command.contains("'/opt/octryx bin'"), "{command}");
     }
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"],
+        "block"
+    );
     assert_eq!(settings["hooks"]["PermissionRequest"][0]["matcher"], "*");
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["matcher"],
-        "Bash|Edit|Write|MultiEdit"
+        "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*"
     );
+    // O matcher é uma regex ancorada: cobre MCP e NotebookEdit, mas não as ferramentas de leitura.
+    let matcher = settings["hooks"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap();
+    let re = regex::Regex::new(&format!("^(?:{matcher})$")).unwrap();
+    for tool in ["NotebookEdit", "mcp__outro__criar", "mcp__octryx__status"] {
+        assert!(re.is_match(tool), "{tool}");
+    }
+    for tool in ["Read", "Grep", "Glob", "NotebookRead", "WebFetch"] {
+        assert!(!re.is_match(tool), "{tool}");
+    }
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
-        135
+        140
     );
     assert!(
         settings["hooks"]["Stop"][0]["hooks"][0]
@@ -134,6 +154,12 @@ fn spawn_plan_writes_only_session_dir() {
             .is_none()
     );
     assert!(settings["hooks"]["Stop"][0].get("matcher").is_none());
+    assert!(
+        settings["hooks"]["StopFailure"][0]["hooks"][0]
+            .get("timeout")
+            .is_none()
+    );
+    assert!(settings["hooks"]["StopFailure"][0].get("matcher").is_none());
     let deny = settings["permissions"]["deny"].as_array().unwrap();
     assert!(
         deny.iter()
@@ -166,12 +192,14 @@ fn spawn_plan_writes_only_session_dir() {
     )
     .unwrap();
     assert_eq!(plugin["name"], "octryx");
-    for slug in ["dispatch", "ask", "status", "pause", "end"] {
+    for slug in ["start", "dispatch", "ask", "status", "pause", "end"] {
         let command_md =
             fs::read_to_string(session_dir.join(format!("plugin/commands/{slug}.md"))).unwrap();
         assert!(command_md.contains("# _octryx: sess-1"), "{slug}");
         assert!(command_md.contains("---"), "{slug}");
     }
+    let start = fs::read_to_string(session_dir.join("plugin/commands/start.md")).unwrap();
+    assert!(start.contains("get_playbook"));
     let dispatch = fs::read_to_string(session_dir.join("plugin/commands/dispatch.md")).unwrap();
     assert!(dispatch.contains("create_task"));
     assert!(dispatch.contains("spawn_agent"));
@@ -195,7 +223,7 @@ fn pretool_hook_timeout_follows_approval_timeout() {
     fs::create_dir_all(&session_dir).unwrap();
     fs::write(
         workdir.join("octryx.toml"),
-        "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 30\n",
+        "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 1\n",
     )
     .unwrap();
     let spec = spec(&workdir, &session_dir);
@@ -211,7 +239,7 @@ fn pretool_hook_timeout_follows_approval_timeout() {
     .unwrap();
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
-        45
+        140
     );
 }
 
@@ -503,6 +531,44 @@ fn hook_output_blocks_pretool_deny_and_ask() {
     assert_eq!(ask.stderr, "requer aprovação humana");
     let other = adapter.hook_output("Stop", Some(&decision(HookAction::Deny, "x")));
     assert_eq!(other.exit_code, 0);
+    let stop_failure = adapter.hook_output("StopFailure", Some(&decision(HookAction::Deny, "x")));
+    assert_eq!(stop_failure.exit_code, 0);
+    assert!(stop_failure.stdout.is_empty());
+    assert!(stop_failure.stderr.is_empty());
+}
+
+#[test]
+fn stop_failure_moves_session_to_idle() {
+    let spec = spec(std::path::Path::new("/tmp"), std::path::Path::new("/tmp"));
+    let mut detector = ClaudeAdapter::new().detector(&spec);
+    assert_eq!(hook(&mut *detector, "SessionStart"), SessionState::Idle);
+    assert_eq!(hook(&mut *detector, "UserPromptSubmit"), SessionState::Busy);
+
+    let mut failed = event("StopFailure");
+    failed.payload["error"] = Value::String("rate_limit".into());
+    failed.payload["last_assistant_message"] = Value::String("limite atingido".into());
+    let change = detector
+        .on_hook(&failed)
+        .expect("StopFailure leva para Idle");
+    assert_eq!(change.state, SessionState::Idle);
+    assert_eq!(change.source, StateSource::Hook);
+    assert!(change.detail.contains("StopFailure"), "{}", change.detail);
+    assert!(change.detail.contains("rate_limit"), "{}", change.detail);
+
+    // Já em Idle: deduplicado.
+    assert!(detector.on_hook(&failed).is_none());
+
+    // Payload sem campos opcionais nem `error`: ainda volta para Idle com `unknown`.
+    assert_eq!(hook(&mut *detector, "UserPromptSubmit"), SessionState::Busy);
+    let bare = detector
+        .on_hook(&event("StopFailure"))
+        .expect("StopFailure sem campos opcionais leva para Idle");
+    assert_eq!(bare.state, SessionState::Idle);
+    assert!(bare.detail.contains("unknown"), "{}", bare.detail);
+
+    // Após saída do processo, não muda mais estado.
+    let _ = detector.on_exit(Some(1));
+    assert!(detector.on_hook(&failed).is_none());
 }
 
 #[test]
@@ -693,6 +759,11 @@ fn settings_open_no_broad_claude_read_and_install_fail_closed_guard() {
         assert!(tools.contains(&tool), "{tool}");
     }
     assert_eq!(guard["hooks"][0]["onFailure"], "block");
+    // O guarda de leitura não ganhou NotebookEdit nem MCP.
+    assert_eq!(
+        guard["matcher"],
+        "Read|Grep|Glob|LSP|NotebookRead|Bash|Monitor"
+    );
     let slug: String = fs::canonicalize(&workdir)
         .unwrap()
         .to_str()

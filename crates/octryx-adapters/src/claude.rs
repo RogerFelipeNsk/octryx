@@ -38,10 +38,12 @@ const HOOK_EVENTS: &[&str] = &[
     "PermissionRequest",
     "Notification",
     "Stop",
+    "StopFailure",
     "SessionEnd",
 ];
 
-const PRETOOL_MATCHER: &str = "Bash|Edit|Write|MultiEdit";
+/// Escrita, comando e toda ferramenta MCP. `Read`, `Grep` e afins ficam só com o guarda de leitura.
+const PRETOOL_MATCHER: &str = "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*";
 
 /// Prazo, em segundos, do guarda de leitura: roda local, sem daemon.
 const READ_GUARD_TIMEOUT_SECS: u64 = 10;
@@ -176,6 +178,7 @@ impl Adapter for ClaudeAdapter {
             session,
             &spec.octryx_bin,
             hook_timeout,
+            crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(spec)),
             memory_project_slug(&spec.workdir).as_deref(),
         )?;
         let mcp = mcp_json(session, &bin, spec.mcp_timeout_secs);
@@ -213,11 +216,11 @@ impl Adapter for ClaudeAdapter {
                 || arg.starts_with("--system-prompt=")
                 || arg.starts_with("--append-system-prompt=")
         });
-        if let Some(briefing) = crate::commands::role_briefing(spec.role)
+        if let Some(briefing) = crate::commands::role_briefing_for_spec(spec)
             && !own_prompt
         {
             args.push("--append-system-prompt".to_string());
-            args.push(briefing.to_string());
+            args.push(briefing);
         }
         debug!(session = %spec.session_id, token_env = %spec.token_env, "token de sessão será inserido pelo launcher");
         args.extend(spec.extra_args.iter().cloned());
@@ -370,6 +373,7 @@ fn settings_json(
     session_id: &str,
     bin: &Path,
     pre_exec_timeout_secs: u64,
+    cli_deadline_secs: u64,
     memory_project: Option<&str>,
 ) -> Result<String, AdapterError> {
     let mut hooks = serde_json::Map::new();
@@ -378,6 +382,15 @@ fn settings_json(
             "{} hook claude-code {event}",
             shell_quote(&bin.display().to_string())
         );
+        let command = if *event == "PreToolUse" {
+            format!(
+                "{} hook --deadline-secs {} claude-code {event}",
+                shell_quote(&bin.display().to_string()),
+                cli_deadline_secs
+            )
+        } else {
+            command
+        };
         let mut group = serde_json::Map::new();
         if *event == "PermissionRequest" {
             group.insert("matcher".to_string(), Value::String("*".into()));
@@ -389,6 +402,7 @@ fn settings_json(
         hook_cmd.insert("command".to_string(), json!(command));
         if *event == "PreToolUse" {
             hook_cmd.insert("timeout".to_string(), json!(pre_exec_timeout_secs));
+            hook_cmd.insert("onFailure".to_string(), json!("block"));
         }
         group.insert("hooks".to_string(), json!([Value::Object(hook_cmd)]));
         let mut groups = vec![Value::Object(group)];
@@ -529,7 +543,7 @@ impl ClaudeDetector {
             permission: Regex::new(r"Do you want to proceed\?|Esc to cancel")
                 .expect("regex de permissão"),
             idle_chrome: Regex::new(r"for shortcuts|mode on").expect("regex de prompt"),
-            folder_trust: Regex::new(r"Quick safety check|Trust this repository\?")
+            folder_trust: Regex::new(r"Quick safety check|Trust this (?:repository|folder)\?")
                 .expect("regex de confiança"),
             state: None,
         }
@@ -664,6 +678,20 @@ impl StateDetector for ClaudeDetector {
                 StateSource::Hook,
                 "hook Stop".to_string(),
             ),
+            "StopFailure" => {
+                let error = event
+                    .payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown");
+                self.emit(
+                    SessionState::Idle,
+                    StateSource::Hook,
+                    format!("hook StopFailure error={error}"),
+                )
+            }
             // `/resume` e `/clear` disparam `SessionEnd` da conversa antiga com o processo
             // vivo (seguido de `SessionStart`). Quem encerra a sessão é a saída do processo.
             "SessionEnd" => {

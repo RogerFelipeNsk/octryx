@@ -1,6 +1,7 @@
 //! CLI `octryx` para inspecionar e operar o daemon `octryxd`.
 
 mod attach;
+mod clean;
 mod client;
 mod doctor;
 mod launcher;
@@ -10,6 +11,7 @@ mod raw;
 mod shell_init;
 mod stop;
 mod term;
+mod undo;
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -29,9 +31,9 @@ use octryx_core::api::{
     METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_SESSION_GET, METHOD_SESSION_KILL,
     METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_SIGNAL,
     PauseReason, RunInfo, RunPauseParams, RunRef, RunStatus, SESSION_TOKEN_ENV, SessionInfo,
-    SessionKillParams, SessionListParams, SessionRef, SessionSandboxKind, SessionSpawnParams,
-    SessionSpawnResult, SystemPingResult, TaskChecksPayload, TaskSignal, TaskSignalParams,
-    TaskSignalResult, TaskVerdictPayload,
+    SessionKillParams, SessionListParams, SessionRef, SessionSpawnParams, SessionSpawnResult,
+    SystemPingResult, TaskChecksPayload, TaskSignal, TaskSignalParams, TaskSignalResult,
+    TaskVerdictPayload,
 };
 use octryx_core::{
     Event, OctryxConfig, RunId, SessionId, SessionRole, Task, TaskId, TaskState, TaskStatus,
@@ -58,6 +60,10 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Abre o lead sem o sandbox de sistema do Octryx.
+    #[arg(long)]
+    no_sandbox: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -77,6 +83,34 @@ enum Commands {
         /// Inclui verificações `ok` de hooks e binários duplicados na tabela.
         #[arg(long)]
         verbose: bool,
+    },
+    /// Lista ou remove worktrees gerenciados antigos com segurança.
+    Clean {
+        /// Remove apenas os worktrees liberados após confirmação.
+        #[arg(long)]
+        apply: bool,
+        /// Dispensa a confirmação no terminal ao usar `--apply`.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Lista ou restaura os pontos de retorno (`refs/octryx/undo/`), só com git.
+    Undo {
+        /// Ponto `<sessão>/<n>`. Sem ele, lista os pontos do repositório.
+        target: Option<String>,
+        /// Caminhos a restaurar (padrão: tudo o que mudou).
+        #[arg(requires = "target")]
+        paths: Vec<String>,
+        /// Restaura de fato; sem isso só mostra o que mudaria.
+        #[arg(long, requires = "target")]
+        apply: bool,
+        /// Aplica no worktree atual, não no de origem do ponto (obrigatório em ponto sem origem).
+        #[arg(long, requires = "target")]
+        here: bool,
+    },
+    /// Consulta ou aplica a política da run.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
     },
     /// Operações sobre tasks.
     Task(TaskCmd),
@@ -98,6 +132,9 @@ enum Commands {
         /// Worktree gerenciado pelo Octryx (D27 / H2).
         #[arg(long)]
         managed_worktree: bool,
+        /// Abre o lead sem o sandbox de sistema do Octryx (só com `--role lead`).
+        #[arg(long)]
+        no_sandbox: bool,
         /// Argumentos extras repassados ao harness (depois de `--`).
         #[arg(last = true)]
         extra_args: Vec<String>,
@@ -137,8 +174,11 @@ enum Commands {
     /// `octryx <perfil> [args do harness…]` (launcher).
     #[command(external_subcommand)]
     Launch(Vec<String>),
-    /// Repassa um evento de hook do harness. Pré-execução aplica H4; sem daemon sai 0.
+    /// Repassa um evento de hook do harness. Pré-execução nega em caso de erro.
     Hook {
+        /// Prazo da chamada ao daemon em segundos.
+        #[arg(long)]
+        deadline_secs: Option<u64>,
         /// Harness (`claude-code`, `codex`, `antigravity`).
         harness: String,
         /// Nome do evento (`Stop`, `notify`…).
@@ -296,20 +336,48 @@ enum EventsSubcommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum PolicyAction {
+    /// Mostra mudanças protegidas.
+    Show {
+        #[arg(long)]
+        run: Option<String>,
+    },
+    /// Aplica mudanças para sessões futuras.
+    Apply {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.no_sandbox && !matches!(cli.command, Commands::Launch(_) | Commands::Spawn { .. }) {
+        bail!(
+            "--no-sandbox só pode ser usado ao abrir um lead (octryx <perfil> ou octryx spawn --role lead)"
+        );
+    }
     match cli.command {
         Commands::Init { force } => return run_init(force, cli.json),
         Commands::Hook {
+            deadline_secs,
             harness,
             event,
             rest,
-        } => return run_hook(cli.data_dir, cli.json, harness, event, rest).await,
+        } => return run_hook(cli.data_dir, cli.json, harness, event, rest, deadline_secs).await,
         Commands::Signal { kind, commit, note } => {
             return run_signal(cli.data_dir, cli.json, kind, commit, note).await;
         }
         Commands::ShellInit { shell } => return crate::shell_init::run(shell),
+        Commands::Undo {
+            target,
+            paths,
+            apply,
+            here,
+        } => return crate::undo::run(target, paths, apply, here, cli.json),
         Commands::Mcp { .. } => return run_mcp(cli.data_dir).await,
         Commands::Doctor { verbose } => {
             let exit_code = doctor::run(cli.data_dir, cli.json, verbose).await?;
@@ -318,7 +386,14 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Commands::Launch(args) => return crate::launcher::run(cli.data_dir, args).await,
+        Commands::Launch(args) => {
+            return crate::launcher::run(cli.data_dir, args, cli.no_sandbox).await;
+        }
+        Commands::Spawn {
+            role, no_sandbox, ..
+        } if (cli.no_sandbox || no_sandbox) && role != SessionRole::Lead => {
+            bail!("--no-sandbox só é permitido com --role lead");
+        }
         _ => {}
     }
 
@@ -332,8 +407,77 @@ async fn main() -> Result<()> {
         | Commands::ShellInit { .. }
         | Commands::Mcp { .. }
         | Commands::Doctor { .. }
+        | Commands::Undo { .. }
         | Commands::Launch(_) => {
             unreachable!("tratado antes da conexão com o daemon")
+        }
+        Commands::Policy { action } => {
+            let (run, aplicar, yes) = match action {
+                PolicyAction::Show { run } => (run, false, false),
+                PolicyAction::Apply { run, yes } => (run, true, yes),
+            };
+            let run = if let Some(run) = run {
+                run
+            } else {
+                let cwd = std::env::current_dir()?.canonicalize()?;
+                let runs: Vec<_> = list_runs(&mut client)
+                    .await?
+                    .into_iter()
+                    .filter(|r| matches!(r.status, RunStatus::Active | RunStatus::Paused))
+                    .filter(|r| r.workdir.canonicalize().is_ok_and(|p| p == cwd))
+                    .collect();
+                if runs.len() != 1 {
+                    for run in &runs {
+                        eprintln!("{}", run.run_id);
+                    }
+                    anyhow::bail!("selecione uma run com --run");
+                }
+                runs[0].run_id.to_string()
+            };
+            let params = serde_json::json!({"run_id":run});
+            let diff = client.call("policy.show", params.clone()).await?;
+            let mudancas = diff["diferencas"].as_array().cloned().unwrap_or_default();
+            if cli.json && !aplicar {
+                println!("{}", serde_json::to_string_pretty(&diff)?);
+            } else if mudancas.is_empty() {
+                println!("run {run}: nenhuma mudança na política");
+            } else {
+                println!("run {run}:");
+                for mudanca in &mudancas {
+                    let chave = mudanca["chave"].as_str().unwrap_or_default();
+                    if chave == "playbook" {
+                        println!(
+                            "playbook: {}",
+                            mudanca["depois"].as_str().unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "{chave}\n  antes:  {}\n  depois: {}",
+                            mudanca["antes"], mudanca["depois"]
+                        );
+                    }
+                }
+            }
+            if aplicar && !mudancas.is_empty() {
+                if !yes {
+                    eprint!("Aplicar para sessões futuras? [s/N] ");
+                    io::stderr().flush()?;
+                    let mut resposta = String::new();
+                    io::stdin().read_line(&mut resposta)?;
+                    if !resposta.trim().eq_ignore_ascii_case("s") {
+                        return Ok(());
+                    }
+                }
+                let params =
+                    serde_json::json!({"run_id":run, "diferencas_esperadas":diff["diferencas"]});
+                client.call("policy.apply", params).await?;
+                println!(
+                    "Política aplicada. Vale para sessões abertas daqui em diante; as abertas seguem com a anterior."
+                );
+            }
+        }
+        Commands::Clean { apply, yes } => {
+            crate::clean::run(&mut client, apply, yes, cli.json).await?;
         }
         Commands::Status => {
             let res = client.call("system.ping", Value::Null).await?;
@@ -513,8 +657,16 @@ async fn main() -> Result<()> {
             workdir,
             task,
             managed_worktree,
+            no_sandbox,
             extra_args,
         } => {
+            let no_sandbox = cli.no_sandbox || no_sandbox;
+            if no_sandbox && role != SessionRole::Lead {
+                bail!("--no-sandbox só é permitido com --role lead");
+            }
+            if no_sandbox {
+                eprintln!("aviso: abrindo o lead sem o sandbox do Octryx (--no-sandbox)");
+            }
             let workdir = match workdir {
                 Some(dir) => dir,
                 None => std::env::current_dir().context("falha ao obter diretório atual")?,
@@ -532,6 +684,7 @@ async fn main() -> Result<()> {
                 cols,
                 rows,
                 managed_worktree,
+                no_sandbox,
             };
             let res = client
                 .call(METHOD_SESSION_SPAWN, serde_json::to_value(&params)?)
@@ -741,16 +894,48 @@ fn run_init(force: bool, json: bool) -> Result<()> {
         }
     }
 
+    let playbook_target = cwd.join(octryx_core::config::PLAYBOOK_FILE);
+    let playbook_created = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&playbook_target)
+    {
+        Ok(mut file) => {
+            file.write_all(octryx_core::config::default_playbook_template().as_bytes())
+                .with_context(|| format!("falha ao gravar '{}'", playbook_target.display()))?;
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("falha ao criar '{}'", playbook_target.display()));
+        }
+    };
+
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "path": target.display().to_string(),
                 "overwritten": existed && force,
+                "playbook_path": playbook_target.display().to_string(),
+                "playbook_created": playbook_created,
             }))?
         );
     } else {
         println!("octryx.toml criado em {}", target.display());
+        if playbook_created {
+            println!(
+                "{} criado em {}",
+                octryx_core::config::PLAYBOOK_FILE,
+                playbook_target.display()
+            );
+        } else {
+            println!(
+                "{} já existe; mantido sem alterações",
+                octryx_core::config::PLAYBOOK_FILE
+            );
+        }
     }
     Ok(())
 }
@@ -974,6 +1159,13 @@ async fn run_signal_inner(
         return Ok(());
     }
     let reported: TaskSignalResult = serde_json::from_value(result)?;
+    if reported.already_received {
+        println!(
+            "task {} já recebido, em avaliação (rodada {})",
+            reported.task_id, reported.round
+        );
+        return Ok(());
+    }
     println!(
         "task {} sinalizada → {} (rodada {})",
         reported.task_id,
@@ -1025,11 +1217,7 @@ fn format_session_line(info: &SessionInfo) -> String {
         .warning
         .as_deref()
         .map_or_else(String::new, |warning| format!("  warning={warning}"));
-    let sandbox = match info.sandbox.kind {
-        SessionSandboxKind::MacosSeatbelt => "macos-seatbelt",
-        SessionSandboxKind::LinuxLandlock => "linux-landlock",
-        SessionSandboxKind::None => "none",
-    };
+    let sandbox = crate::launcher::sandbox_kind_label(info.sandbox.kind);
     format!(
         "{}  {}  {}  {}  sandbox={sandbox}  pid={pid}  attached={}{}",
         info.session_id,
@@ -1055,11 +1243,7 @@ fn print_session_details(info: &SessionInfo) {
         .map_or_else(|| "-".to_string(), |ts| ts.to_rfc3339());
     let reason = info.end_reason.as_deref().unwrap_or("-");
     let warning = info.warning.as_deref().unwrap_or("-");
-    let sandbox_kind = match info.sandbox.kind {
-        SessionSandboxKind::MacosSeatbelt => "macos-seatbelt",
-        SessionSandboxKind::LinuxLandlock => "linux-landlock",
-        SessionSandboxKind::None => "none",
-    };
+    let sandbox_kind = crate::launcher::sandbox_kind_label(info.sandbox.kind);
     let sandbox_reason = info.sandbox.reason.as_deref().unwrap_or("-");
     println!(
         "id: {}\nprofile: {}\nadapter: {}\nrole: {}\nstate: {}\nsandbox: {sandbox_kind}\nsandbox_reason: {sandbox_reason}\npid: {pid}\nworkdir: {}\ntask: {task}\nnative: {native}\nstarted: {}\nended: {ended}\nend_reason: {reason}\nwarning: {warning}\nattached: {}",
@@ -1082,21 +1266,14 @@ fn is_pre_exec_event(event: &str) -> bool {
     matches!(event, "PreToolUse" | "PreInvocation" | "preToolUse")
 }
 
-fn hook_call_deadline(event: &str) -> Duration {
+fn hook_call_deadline(event: &str, deadline_secs: Option<u64>) -> Duration {
     if is_pre_exec_event(event) {
-        Duration::from_secs(approval_timeout_from_cwd().saturating_add(15))
+        Duration::from_secs(deadline_secs.unwrap_or_else(|| {
+            octryx_adapters::cli_hook_deadline_secs(octryx_adapters::DEFAULT_APPROVAL_TIMEOUT_SECS)
+        }))
     } else {
         HOOK_DEADLINE
     }
-}
-
-fn approval_timeout_from_cwd() -> u64 {
-    std::env::current_dir()
-        .ok()
-        .and_then(|cwd| std::fs::read_to_string(cwd.join("octryx.toml")).ok())
-        .and_then(|raw| OctryxConfig::from_toml_str(&raw).ok())
-        .map(|cfg| cfg.policy.approval_timeout_seconds)
-        .unwrap_or(120)
 }
 
 async fn decide_approval(
@@ -1130,15 +1307,37 @@ fn format_approval_line(req: &ApprovalRequest) -> String {
         .as_ref()
         .map_or_else(|| "-".to_string(), ToString::to_string);
     let rule = req.rule.as_deref().unwrap_or("-");
-    format!(
-        "{}  sess={}  {}  tool={}  task={task}  regra={rule}  expira={}  {}",
+    let workdir = if req.workdir.is_empty() {
+        "-"
+    } else {
+        req.workdir.as_str()
+    };
+    let status = if req.waiting_decision {
+        "  status=agente esperando decisão"
+    } else {
+        ""
+    };
+    let command = if req.command.is_empty() {
+        req.summary.as_str()
+    } else {
+        req.command.as_str()
+    };
+    let mut out = format!(
+        "{}  sess={}  {}  tool={}  task={task}  regra={rule}  pasta={workdir}  pedido={}  expira={}{status}\n  comando: {command}",
         req.approval_id,
         req.session_id,
         role_name(req.role),
         req.tool,
+        req.requested_at.to_rfc3339(),
         req.expires_at.to_rfc3339(),
-        req.summary
-    )
+    );
+    if !req.targets.is_empty() {
+        out.push_str(&format!("\n  alvos: {}", req.targets.join(", ")));
+    }
+    if req.command_truncated {
+        out.push_str("\n  AVISO: comando cortado acima de 16 KiB; só pode ser negado");
+    }
+    out
 }
 
 fn emit_hook_output(output: &HookOutput) {
@@ -1167,6 +1366,7 @@ async fn run_hook(
     harness: String,
     event: String,
     rest: Vec<String>,
+    deadline_secs: Option<u64>,
 ) -> Result<()> {
     if event == CLAUDE_READ_GUARD_EVENT {
         // Local e fechado: qualquer erro nega. Exit 2 bloqueia a tool no Claude Code.
@@ -1176,7 +1376,16 @@ async fn run_hook(
         }
         return Ok(());
     }
-    match run_hook_inner(data_dir, json, harness, event, rest).await {
+    match run_hook_inner(
+        data_dir,
+        json,
+        harness.clone(),
+        event.clone(),
+        rest,
+        deadline_secs,
+    )
+    .await
+    {
         Ok(output) => {
             emit_hook_output(&output);
             if output.exit_code != 0 {
@@ -1185,7 +1394,28 @@ async fn run_hook(
             Ok(())
         }
         Err(err) => {
-            eprintln!("{err:#}");
+            if matches!(event.as_str(), "PreToolUse" | "preToolUse") {
+                let reason = format!(
+                    "octryx hook: {err:#}. Comando negado por segurança; peça ao humano para rodar `octryx doctor`."
+                );
+                if let Some(adapter) = adapter_for_harness(&harness) {
+                    let decision = octryx_core::api::HookDecision {
+                        action: octryx_core::api::HookAction::Deny,
+                        reason,
+                        rule: None,
+                    };
+                    let output = adapter.hook_output("PreToolUse", Some(&decision));
+                    emit_hook_output(&output);
+                    if output.exit_code != 0 {
+                        std::process::exit(output.exit_code);
+                    }
+                } else {
+                    eprintln!("{reason}");
+                    std::process::exit(2);
+                }
+            } else {
+                eprintln!("{err:#}");
+            }
             Ok(())
         }
     }
@@ -1203,9 +1433,13 @@ async fn run_hook_inner(
     harness: String,
     event: String,
     rest: Vec<String>,
+    deadline_secs: Option<u64>,
 ) -> Result<HookOutput> {
     let payload = hook_payload(&harness, &event, &rest)?;
     let token = std::env::var(SESSION_TOKEN_ENV).unwrap_or_default();
+    if matches!(event.as_str(), "PreToolUse" | "preToolUse") && token.trim().is_empty() {
+        anyhow::bail!("sessão sem token; inicie uma sessão pelo Octryx");
+    }
     let params = HookReportParams {
         token,
         harness,
@@ -1213,9 +1447,11 @@ async fn run_hook_inner(
         payload,
     };
     let data_dir = resolve_data_dir(data_dir)?;
-    let deadline = hook_call_deadline(&params.event);
+    let deadline = hook_call_deadline(&params.event, deadline_secs);
     let result = tokio::time::timeout(deadline, async {
-        let mut client = ControlClient::connect(&data_dir).await?;
+        let mut client = ControlClient::connect(&data_dir)
+            .await
+            .context("daemon indisponível; inicie o daemon")?;
         client
             .call(METHOD_HOOK_REPORT, serde_json::to_value(&params)?)
             .await
@@ -1307,9 +1543,125 @@ mod tests {
     #[test]
     fn profile_args_go_to_the_launcher() {
         let cli = Cli::try_parse_from(["octryx", "claude", "--version"]).unwrap();
+        assert!(!cli.no_sandbox);
         match cli.command {
             Commands::Launch(args) => assert_eq!(args, ["claude", "--version"]),
             other => panic!("esperado Launch, obtido {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_sandbox_parses_in_both_positions_and_respects_double_dash() {
+        // Antes do perfil
+        let cli =
+            Cli::try_parse_from(["octryx", "--no-sandbox", "claude", "--model", "opus"]).unwrap();
+        assert!(cli.no_sandbox);
+        match cli.command {
+            Commands::Launch(args) => assert_eq!(args, ["claude", "--model", "opus"]),
+            other => panic!("esperado Launch, obtido {other:?}"),
+        }
+
+        // Depois do perfil (consumida pelo launcher)
+        let cli =
+            Cli::try_parse_from(["octryx", "claude", "--no-sandbox", "--model", "opus"]).unwrap();
+        assert!(!cli.no_sandbox);
+        match cli.command {
+            Commands::Launch(args) => {
+                let (_, _, no_sb, rest) = crate::launcher::take_launcher_flags(args[1..].to_vec());
+                assert!(no_sb);
+                assert_eq!(rest, ["--model", "opus"]);
+            }
+            other => panic!("esperado Launch, obtido {other:?}"),
+        }
+
+        // Depois de `--` no launcher (não interpretada)
+        let cli = Cli::try_parse_from(["octryx", "claude", "--", "--no-sandbox"]).unwrap();
+        assert!(!cli.no_sandbox);
+        match cli.command {
+            Commands::Launch(args) => {
+                let (_, _, no_sb, rest) = crate::launcher::take_launcher_flags(args[1..].to_vec());
+                assert!(!no_sb);
+                assert_eq!(rest, ["--", "--no-sandbox"]);
+            }
+            other => panic!("esperado Launch, obtido {other:?}"),
+        }
+
+        // Antes do perfil e repetida depois de `--`
+        let cli = Cli::try_parse_from(["octryx", "--no-sandbox", "claude", "--", "--no-sandbox"])
+            .unwrap();
+        assert!(cli.no_sandbox);
+        match cli.command {
+            Commands::Launch(args) => {
+                let (_, _, no_sb, rest) = crate::launcher::take_launcher_flags(args[1..].to_vec());
+                assert!(!no_sb);
+                assert_eq!(rest, ["--", "--no-sandbox"]);
+            }
+            other => panic!("esperado Launch, obtido {other:?}"),
+        }
+
+        // Em `spawn --role lead`
+        let cli = Cli::try_parse_from([
+            "octryx",
+            "spawn",
+            "claude",
+            "--role",
+            "lead",
+            "--no-sandbox",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Spawn {
+                role,
+                no_sandbox,
+                extra_args,
+                ..
+            } => {
+                assert_eq!(role, SessionRole::Lead);
+                assert!(no_sandbox);
+                assert!(extra_args.is_empty());
+            }
+            other => panic!("esperado Spawn, obtido {other:?}"),
+        }
+
+        // Em `spawn --role lead -- --no-sandbox`
+        let cli = Cli::try_parse_from([
+            "octryx",
+            "spawn",
+            "claude",
+            "--role",
+            "lead",
+            "--",
+            "--no-sandbox",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Spawn {
+                role,
+                no_sandbox,
+                extra_args,
+                ..
+            } => {
+                assert_eq!(role, SessionRole::Lead);
+                assert!(!no_sandbox);
+                assert_eq!(extra_args, ["--no-sandbox"]);
+            }
+            other => panic!("esperado Spawn, obtido {other:?}"),
+        }
+
+        // `octryx --no-sandbox spawn claude --role lead`
+        let cli = Cli::try_parse_from([
+            "octryx",
+            "--no-sandbox",
+            "spawn",
+            "claude",
+            "--role",
+            "lead",
+        ])
+        .unwrap();
+        assert!(cli.no_sandbox);
+        match cli.command {
+            Commands::Spawn { role, .. } => assert_eq!(role, SessionRole::Lead),
+            other => panic!("esperado Spawn, obtido {other:?}"),
         }
     }
 
@@ -1383,6 +1735,35 @@ mod tests {
             }
             other => panic!("esperado Deny, obtido {other:?}"),
         }
+    }
+
+    #[test]
+    fn format_approval_line_shows_full_command_workdir_waiting_and_truncation() {
+        let req: ApprovalRequest = serde_json::from_value(serde_json::json!({
+            "approval_id": "apr-1",
+            "session_id": "sess-w1",
+            "role": "worker",
+            "task_id": "TASK-1",
+            "tool": "Bash",
+            "summary": "echo short",
+            "command": "echo line1\\n\\x1b[31m<redacted>",
+            "command_truncated": true,
+            "workdir": "/repo/sub",
+            "rule": "ask-echo",
+            "targets": ["/repo/sub/a", "/other/b"],
+            "requested_at": "2026-12-22T12:00:00Z",
+            "expires_at": "2026-12-22T12:02:00Z",
+            "waiting_decision": true
+        }))
+        .unwrap();
+        let line = format_approval_line(&req);
+        assert!(line.contains("apr-1"), "{line}");
+        assert!(line.contains("pasta=/repo/sub"), "{line}");
+        assert!(line.contains("regra=ask-echo"), "{line}");
+        assert!(line.contains("alvos: /repo/sub/a, /other/b"), "{line}");
+        assert!(line.contains("status=agente esperando decisão"), "{line}");
+        assert!(line.contains("echo line1\\n\\x1b[31m<redacted>"), "{line}");
+        assert!(line.contains("só pode ser negado"), "{line}");
     }
 
     #[test]

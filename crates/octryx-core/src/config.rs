@@ -4,6 +4,45 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Nome do arquivo opcional de playbook na raiz do projeto (ao lado de `octryx.toml`).
+pub const PLAYBOOK_FILE: &str = "octryx-playbook.md";
+
+/// Limite de tamanho do `octryx-playbook.md` em bytes (32 KiB, UTF-8).
+pub const PLAYBOOK_MAX_BYTES: usize = 32 * 1024;
+
+/// Modelo inicial de `octryx-playbook.md` criado por `octryx init` (sem efeito até editar).
+#[must_use]
+pub fn default_playbook_template() -> &'static str {
+    "\
+# Octryx Playbook
+
+<!--
+Arquivo opcional versionado com orientações do projeto para o lead (`/start`).
+Limite: 32 KiB (UTF-8). O playbook orienta o trabalho, mas não autoriza nada que
+a política (`octryx.toml`), o papel da sessão ou o humano neguem.
+Edite fora dos comentários HTML para ativar cada seção.
+
+## Perfil por tipo de tarefa
+- funcionalidade: <perfil>
+- correção: <perfil>
+- refatoração: <perfil>
+- revisão: <perfil>
+
+## Checks por área
+- `crates/**`: `cargo test --workspace`
+- `web/**`: `npm test`
+
+## Pastas proibidas
+- Não alterar `vendor/` nem arquivos gerados em `dist/`.
+- Não commitar segredos nem arquivos locais de ambiente.
+
+## Regras de merge
+- O merge da branch do worker é sempre decisão do humano.
+- Preferir branches curtas e tasks paralelas sem `allowed_paths` em comum.
+-->
+"
+}
+
 /// Configuração raiz de um repositório Octryx (`octryx.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -130,6 +169,14 @@ impl OctryxConfig {
             "# codex_lead_sandbox = \"workspace-write\"  # or \"read-only\" or \"none\"",
         )
         .replace(
+            "lead_sandbox = \"os\"",
+            "lead_sandbox = \"os\" # os | none (use --no-sandbox per run to bypass)",
+        )
+        .replace(
+            "lead_writable = []",
+            "lead_writable = [] # Extra paths (after expanding ~) writable by the lead inside the OS sandbox.",
+        )
+        .replace(
             "sandbox_writable = [\"~/.cursor\"]",
             "sandbox_writable = [\"~/.cursor\"] # Add the real agent state directory here if it differs.",
         )
@@ -173,12 +220,19 @@ fn claude_env_allow() -> Vec<String> {
     ]
 }
 
+fn default_close_approved_after_minutes() -> u32 {
+    15
+}
+
 /// Seção `[run]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunConfig {
     pub max_concurrent: u32,
     pub budget_minutes: u32,
+    /// Minutos para encerrar um worker ocioso após a task ser aprovada (`0` desliga).
+    #[serde(default = "default_close_approved_after_minutes")]
+    pub close_approved_after_minutes: u32,
 }
 
 impl Default for RunConfig {
@@ -186,6 +240,7 @@ impl Default for RunConfig {
         Self {
             max_concurrent: 2,
             budget_minutes: 180,
+            close_approved_after_minutes: default_close_approved_after_minutes(),
         }
     }
 }
@@ -363,10 +418,23 @@ pub struct PolicyConfig {
     /// Prazo, em segundos, para o humano decidir um pedido `ask`; depois vira negação.
     #[serde(default = "default_approval_timeout_seconds")]
     pub approval_timeout_seconds: u64,
+    /// Análise estrutural de comandos destrutivos (aviso antecipado; o limite real é o sandbox do SO).
+    #[serde(default = "default_destructive_guard")]
+    pub destructive_guard: bool,
+    /// Checkpoint do worktree (`refs/octryx/undo/...`) antes de comando permitido que apaga ou
+    /// descarta algo no projeto. Depende da análise de `destructive_guard`.
+    #[serde(default = "default_undo_checkpoints")]
+    pub undo_checkpoints: bool,
     /// Sandbox do Codex quando ele é o **lead** (o Codex não tem hook de pré-execução, então o
     /// sandbox nativo é a única proteção). O worker Codex sempre usa `workspace-write`.
     #[serde(default)]
     pub codex_lead_sandbox: CodexSandboxMode,
+    /// Modo do sandbox de SO aplicado ao lead (padrão: `os`).
+    #[serde(default)]
+    pub lead_sandbox: LeadSandboxMode,
+    /// Raízes adicionais graváveis pelo lead dentro do sandbox de SO (expande `~`).
+    #[serde(default)]
+    pub lead_writable: Vec<String>,
     /// Modo do sandbox de SO aplicado aos workers.
     pub worker_sandbox: WorkerSandboxMode,
     /// Caminhos que o worker não pode ler dentro do sandbox de SO.
@@ -390,11 +458,22 @@ pub enum ChecksNetworkMode {
     Deny,
 }
 
+/// Modo do sandbox de SO aplicado ao lead (`[policy] lead_sandbox`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeadSandboxMode {
+    /// Exige o sandbox de SO disponível para o lead (padrão).
+    #[default]
+    Os,
+    /// Desativa o sandbox de SO para o lead.
+    None,
+}
+
 /// Modo do sandbox de SO aplicado aos workers (`[policy] worker_sandbox`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerSandboxMode {
-    /// Ativa no macOS e segue sem sandbox em outros sistemas.
+    /// Ativa o sandbox de SO e recusa abrir quando estiver indisponível.
     #[default]
     Auto,
     /// Exige o sandbox de SO disponível.
@@ -446,6 +525,14 @@ fn default_approval_timeout_seconds() -> u64 {
     120
 }
 
+fn default_destructive_guard() -> bool {
+    true
+}
+
+fn default_undo_checkpoints() -> bool {
+    true
+}
+
 impl Default for PolicyConfig {
     fn default() -> Self {
         let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
@@ -462,13 +549,16 @@ impl Default for PolicyConfig {
             ask_patterns: v(&[
                 r"\bgit\s+branch\s+-[dD]\b",
                 r"\bgit\s+checkout\s+(main|master)\b",
-                r"\brm\s+-[a-zA-Z]*[rR]",
                 r"\bcurl\b[^|]*\|\s*(ba)?sh\b",
             ]),
             trusted_workdirs: Vec::new(),
             max_auto_responses: 5,
             approval_timeout_seconds: default_approval_timeout_seconds(),
+            destructive_guard: default_destructive_guard(),
+            undo_checkpoints: default_undo_checkpoints(),
             codex_lead_sandbox: CodexSandboxMode::default(),
+            lead_sandbox: LeadSandboxMode::default(),
+            lead_writable: Vec::new(),
             worker_sandbox: WorkerSandboxMode::default(),
             sandbox_deny_read: DEFAULT_SANDBOX_DENY_READ
                 .iter()
@@ -491,10 +581,27 @@ mod tests {
             cfg.policy.codex_lead_sandbox,
             CodexSandboxMode::WorkspaceWrite
         );
+        assert!(cfg.policy.destructive_guard);
+        assert!(cfg.policy.undo_checkpoints);
+        let cfg = OctryxConfig::from_toml_str("[policy]\nundo_checkpoints = false\n").unwrap();
+        assert!(!cfg.policy.undo_checkpoints);
         let cfg = OctryxConfig::from_toml_str("").unwrap();
         assert_eq!(
             cfg.policy.codex_lead_sandbox,
             CodexSandboxMode::WorkspaceWrite
+        );
+        assert!(cfg.policy.destructive_guard);
+        let def = PolicyConfig::default();
+        assert!(def.destructive_guard);
+        assert!(
+            !def.ask_patterns.iter().any(|p| p.contains(r"\brm\s+")),
+            "ask padrão não deve conter regex genérica de rm -r: {:?}",
+            def.ask_patterns
+        );
+        assert!(
+            def.deny_patterns.iter().any(|p| p.contains(r"\brm\s+")),
+            "deny padrão deve manter regex de rm: {:?}",
+            def.deny_patterns
         );
     }
 
@@ -622,6 +729,27 @@ mod tests {
         let parsed = OctryxConfig::from_toml_str("[agents.cursor]\ncommand = \"agent\"\nadapter = \"pty-generic\"\nsandbox_writable = [\"~/.grok\"]\n").unwrap();
         assert_eq!(parsed.agents["cursor"].sandbox_writable, ["~/.grok"]);
         assert!(OctryxConfig::from_toml_str("[agents.cursor]\ncommand = \"agent\"\nadapter = \"pty-generic\"\nsandbox_writable = \"~/.grok\"\n").is_err());
+
+        assert_eq!(defaults.policy.lead_sandbox, LeadSandboxMode::Os);
+        assert!(defaults.policy.lead_writable.is_empty());
+        for (value, expected) in [("os", LeadSandboxMode::Os), ("none", LeadSandboxMode::None)] {
+            let parsed =
+                OctryxConfig::from_toml_str(&format!("[policy]\nlead_sandbox = \"{value}\"\n"))
+                    .unwrap();
+            assert_eq!(parsed.policy.lead_sandbox, expected);
+        }
+        assert!(OctryxConfig::from_toml_str("[policy]\nlead_sandbox = \"auto\"\n").is_err());
+        let parsed_lw =
+            OctryxConfig::from_toml_str("[policy]\nlead_writable = [\"~/extra\"]\n").unwrap();
+        assert_eq!(parsed_lw.policy.lead_writable, ["~/extra"]);
+        assert!(OctryxConfig::from_toml_str("[policy]\nlead_writable = \"~/extra\"\n").is_err());
+
+        let template = OctryxConfig::default_template_toml();
+        assert!(template.contains("lead_sandbox = \"os\" #"));
+        assert!(template.contains("lead_writable = [] #"));
+        let parsed_template = OctryxConfig::from_toml_str(&template).unwrap();
+        assert_eq!(parsed_template.policy.lead_sandbox, LeadSandboxMode::Os);
+        assert!(parsed_template.policy.lead_writable.is_empty());
     }
 
     #[test]

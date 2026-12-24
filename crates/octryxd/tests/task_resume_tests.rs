@@ -239,6 +239,51 @@ fn review_resumed_by_human_starts_a_new_epoch_and_round() {
     assert_eq!(history.round_started_at, later);
 }
 
+#[test]
+fn reassigned_preserva_epoca_falhas_e_pausas() {
+    let start = chrono::Utc::now();
+    let later = start + chrono::Duration::minutes(40);
+    let now = later + chrono::Duration::minutes(10);
+    let id = TaskId::new("T-REASSIGN-EPOCH").unwrap();
+    let event = |kind: &str, ts, payload: Value| {
+        EventBuilder::new(Subject::task(&id, kind).unwrap(), kind)
+            .task_id(id.clone())
+            .payload(payload)
+            .build_with_source(Participant::Core, EventId::new(), ts)
+    };
+    let events = [
+        event("started", start, serde_json::json!({})),
+        event(
+            "checks.failed",
+            start + chrono::Duration::minutes(2),
+            serde_json::json!({
+                "round": 1, "commit": "abc", "results": [], "scope_violations": [],
+                "sensitive_findings": [], "diff_hash": "hash", "failure_signature": "erro"
+            }),
+        ),
+        event("reassigned", later, serde_json::json!({})),
+    ];
+    let history = TaskEpochHistory::from_task_events(&events, start).with_pause_intervals(
+        &[
+            (
+                start + chrono::Duration::minutes(5),
+                Some(start + chrono::Duration::minutes(8)),
+            ),
+            (
+                later + chrono::Duration::minutes(1),
+                Some(later + chrono::Duration::minutes(3)),
+            ),
+        ],
+        now,
+    );
+    assert_eq!(history.epoch_started_at, start);
+    assert_eq!(history.round_started_at, later);
+    assert_eq!(history.previous_diff_hashes, ["hash"]);
+    assert_eq!(history.trailing_failure_signatures, ["erro"]);
+    assert_eq!(history.paused_in_epoch, chrono::Duration::minutes(5));
+    assert_eq!(history.paused_in_round, chrono::Duration::minutes(2));
+}
+
 #[tokio::test]
 async fn human_resumes_review_once_and_starts_new_epoch() {
     let temp = TempDir::new().unwrap();
@@ -457,6 +502,7 @@ async fn resume_runtime_instruction_reaches_worker_without_run_id_and_lead_witho
             cols: 80,
             rows: 24,
             managed_worktree: false,
+            no_sandbox: false,
         })
         .await
         .unwrap();
@@ -504,6 +550,7 @@ async fn resume_runtime_instruction_reaches_worker_without_run_id_and_lead_witho
             cols: 80,
             rows: 24,
             managed_worktree: false,
+            no_sandbox: false,
         })
         .await
         .unwrap();

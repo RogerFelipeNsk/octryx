@@ -70,6 +70,23 @@ impl AntigravityAdapter {
     }
 }
 
+/// O usuário já escolheu o modo de execução do agy.
+fn chooses_mode(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let name = arg.split('=').next().unwrap_or_default();
+        matches!(
+            name.trim_start_matches('-'),
+            "mode" | "dangerously-skip-permissions"
+        ) && name.starts_with('-')
+    })
+}
+
+/// `--server` em qualquer forma aceita pelo agy (`-server`, `--server=true`, `--no-server`).
+fn is_server_flag(arg: &str) -> bool {
+    let name = arg.split('=').next().unwrap_or_default();
+    matches!(name, "--server" | "-server" | "--no-server" | "-no-server")
+}
+
 impl Adapter for AntigravityAdapter {
     /// Conferido no agy 1.6.0 (EXEC-011, L1): texto colado durante o turno é processado sem se perder.
     fn accepts_input_while_busy(&self) -> bool {
@@ -88,6 +105,17 @@ impl Adapter for AntigravityAdapter {
     }
 
     fn adapt_plan_for_os_sandbox(&self, plan: &mut SpawnPlan) {
+        // Ligado a um servidor compartilhado, o agy executaria os comandos no processo do
+        // servidor, fora deste sandbox. `--no-server` existe desde o 1.6.0.
+        let before = plan.args.len();
+        plan.args.retain(|arg| !is_server_flag(arg));
+        if plan.args.len() != before {
+            plan.warnings.push(
+                "agy: --server ignorado; com o sandbox ativo a sessão roda sem servidor compartilhado"
+                    .to_string(),
+            );
+        }
+        plan.args.insert(0, "--no-server".to_string());
         // O agy roda cada `run_command` no próprio seatbelt (grava perfis em
         // `~/.gemini/sandbox/profiles`), que não aninha no perfil do Octryx. Desliga o dele
         // pelo `--settings` da sessão; o perfil de fora garante os limites.
@@ -146,7 +174,14 @@ impl Adapter for AntigravityAdapter {
             );
             files.push(workdir_file(
                 HOOKS_PATH,
-                hooks_json(session, &bin, hook_timeout)?,
+                hooks_json(
+                    session,
+                    &bin,
+                    hook_timeout,
+                    crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(
+                        spec,
+                    )),
+                )?,
             ));
             git_exclude.push(HOOKS_PATH.to_string());
         }
@@ -160,7 +195,7 @@ impl Adapter for AntigravityAdapter {
             skill.push_str("\nNo agy, as tools do Octryx ficam no servidor MCP `octryx_octryx` (por exemplo `call_mcp_tool` com `ServerName: \"octryx_octryx\"` e `ToolName: \"status\"`).\n");
             files.push(workdir_file(&skill_path(cmd.slug), skill));
         }
-        if let Some(briefing) = crate::commands::role_briefing(spec.role) {
+        if let Some(briefing) = crate::commands::role_briefing_for_spec(spec) {
             files.push(workdir_file(
                 &skill_path("role"),
                 format!(
@@ -188,6 +223,11 @@ impl Adapter for AntigravityAdapter {
         );
         args.push("--settings".to_string());
         args.push(Value::Object(settings).to_string());
+        // O modo Auto liga o sandbox do próprio agy mesmo com `enableTerminalSandbox: false`
+        // (medido no 1.6.2). Ele não aninha no do Octryx, e todo comando do lead falharia.
+        if spec.lead_sandbox_active && !chooses_mode(&spec.extra_args) {
+            args.extend(["--mode".to_string(), "accept-edits".to_string()]);
+        }
         args.extend(spec.extra_args.iter().cloned());
         Ok(SpawnPlan {
             program: "agy".to_string(),
@@ -215,6 +255,10 @@ impl Adapter for AntigravityAdapter {
 
     fn hook_output(&self, event: &str, decision: Option<&HookDecision>) -> HookOutput {
         agy_hook_output(event, decision)
+    }
+
+    fn hook_allow_carries_reason(&self) -> bool {
+        true
     }
 
     fn trust_entries(&self, spec: &SessionSpec) -> Vec<TrustEntry> {
@@ -249,7 +293,14 @@ impl Adapter for AntigravityAdapter {
             "--json-schema".to_string(),
             crate::oneshot::schema_path(spec),
         ];
-        args.extend(spec.extra_args.iter().cloned());
+        args.extend(
+            spec.extra_args
+                .iter()
+                .filter(|arg| !is_server_flag(arg))
+                .cloned(),
+        );
+        // O revisor também não pode sair do sandbox pelo servidor compartilhado.
+        args.push("--no-server".to_string());
         Ok(SpawnPlan {
             program: "agy".to_string(),
             args,
@@ -326,13 +377,22 @@ fn hooks_json(
     session_id: &str,
     bin: &str,
     pre_exec_timeout_secs: u64,
+    cli_deadline_secs: u64,
 ) -> Result<String, AdapterError> {
     let mut group = serde_json::Map::new();
     // O marcador fica dentro do grupo: a chave de topo do hooks.json é o nome
     // do hook. Um "_octryx" solto faz o agy ignorar o arquivo.
     group.insert("_octryx".to_string(), Value::String(session_id.to_string()));
     for event in HOOK_EVENTS {
-        let command = format!("{} hook antigravity {event}", shell_quote(bin));
+        let command = if *event == "PreToolUse" {
+            format!(
+                "{} hook --deadline-secs {} antigravity {event}",
+                shell_quote(bin),
+                cli_deadline_secs
+            )
+        } else {
+            format!("{} hook antigravity {event}", shell_quote(bin))
+        };
         let mut hook_cmd = serde_json::Map::new();
         hook_cmd.insert("type".to_string(), json!("command"));
         hook_cmd.insert("command".to_string(), json!(command));

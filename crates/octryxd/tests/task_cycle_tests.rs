@@ -9,7 +9,8 @@ use std::time::Duration;
 use octryx_adapters::{Adapter, AdapterError, SessionSpec, SpawnPlan, StateDetector, VersionCheck};
 use octryx_core::api::{
     AgentSpawnResult, ERR_FORBIDDEN, ERR_INVALID_TOKEN, InboxReadResult, METHOD_AGENT_SPAWN,
-    METHOD_AGENT_TASK_CREATE, METHOD_INBOX_READ, METHOD_SESSION_SPAWN, METHOD_TASK_SIGNAL,
+    METHOD_AGENT_TASK_CREATE, METHOD_AGENT_TASK_UPDATE_BASE, METHOD_INBOX_READ,
+    METHOD_SESSION_SPAWN, METHOD_TASK_SIGNAL,
 };
 use octryx_core::{
     OscSequence, ScreenView, StartupDialog, StateChange, SubjectFilter, TaskId, TaskStatus,
@@ -245,7 +246,7 @@ time.sleep(30)
     fs::write(
         repo.join("octryx.toml"),
         format!(
-            "[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\"]\n",
+            "[policy]\nlead_sandbox = \"none\"\n\n[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\"]\n",
             fake_script.display()
         ),
     )
@@ -553,7 +554,10 @@ time.sleep(30)
     fs::write(
         repo.join("octryx.toml"),
         format!(
-            r#"[agents.lead_fake]
+            r#"[policy]
+lead_sandbox = "none"
+
+[agents.lead_fake]
 command = "{}"
 adapter = "pty-generic"
 env_allow = ["PATH", "LEAD_TOK_OUT"]
@@ -649,7 +653,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_NOTIF_OUT"]
     // Aguarda a task passar pelos checks na rodada 2 (REVIEWING/APPROVED após rodada 1 falhar).
     let task_id = TaskId::new("T-CYC-1").unwrap();
     let mut reached_review_or_approved = false;
-    for _ in 0..200 {
+    for _ in 0..650 {
         if let Some(st) = daemon.bus().get_task_state(&task_id).await.unwrap()
             && matches!(st.status, TaskStatus::Reviewing | TaskStatus::Approved)
         {
@@ -659,6 +663,15 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_NOTIF_OUT"]
             break;
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    if !reached_review_or_approved {
+        // Histórico da sessão, para achar a causa quando falha só no CI.
+        let ev = rpc
+            .call("events.list", serde_json::json!({ "limit": 200 }))
+            .await;
+        for e in ev["result"].as_array().into_iter().flatten() {
+            eprintln!("EV {} {} {}", e["ts"], e["subject"], e["payload"]);
+        }
     }
     assert!(
         reached_review_or_approved,
@@ -1143,6 +1156,8 @@ async fn idle_worker_does_not_deliver_the_commit_it_started_from() {
             )
             .await;
         assert!(created.get("error").is_none(), "{created:?}");
+        // O worker herda `TOK_OUT` do lead: o próximo token aparece no mesmo arquivo.
+        fs::write(&lead_token_path, "").unwrap();
         let spawned = rpc
             .call(
                 METHOD_AGENT_SPAWN,
@@ -1152,6 +1167,16 @@ async fn idle_worker_does_not_deliver_the_commit_it_started_from() {
         assert!(spawned.get("error").is_none(), "{spawned:?}");
         let spawned: AgentSpawnResult = serde_json::from_value(spawned["result"].clone()).unwrap();
         assert_eq!(git_in(&spawned.worktree, &["rev-parse", "HEAD"]), base);
+        let worker_token = wait_for_file(&lead_token_path).await;
+        let task_id = TaskId::new("T-REMOTE").unwrap();
+        let before = daemon.bus().get_task_state(&task_id).await.unwrap().unwrap();
+        let empty = rpc.call(METHOD_TASK_SIGNAL, serde_json::json!({
+            "token": worker_token, "signal": {"kind": "submitted", "commit": "HEAD"}
+        })).await;
+        assert_eq!(empty["error"]["code"], -32602, "{empty:?}");
+        let after = daemon.bus().get_task_state(&task_id).await.unwrap().unwrap();
+        assert_eq!(after.status, TaskStatus::InProgress);
+        assert_eq!(after.round, before.round);
 
         let submitted = async || -> Vec<String> {
             daemon
@@ -1195,4 +1220,538 @@ async fn idle_worker_does_not_deliver_the_commit_it_started_from() {
     })
     .await
     .unwrap();
+}
+
+async fn entrega_repetida_em(status: TaskStatus, diferente: bool) {
+    let data = TempDir::new().unwrap();
+    let repo_tmp = TempDir::new().unwrap();
+    let repo = repo_tmp.path();
+    init_git_repo(repo);
+    let agent = repo.join("agent.sh");
+    fs::write(&agent, "#!/bin/sh\nprintf %s \"$OCTRYX_SESSION_TOKEN\" > \"${TOK_OUT:-.octryx/token}\"\nsleep 60\n").unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(repo.join("octryx.toml"), format!("[notify]\ncommand = []\n[policy]\nlead_sandbox = \"none\"\nworker_sandbox = \"none\"\n[agents.fake]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"TOK_OUT\", \"HOME\"]\n", agent.display())).unwrap();
+    let reviewer = data.path().join("reviewer.sh");
+    fs::write(
+        &reviewer,
+        "#!/bin/sh\nsleep 10\necho '{\"verdict\":\"approved\",\"summary\":\"ok\",\"items\":[]}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&reviewer, fs::Permissions::from_mode(0o755)).unwrap();
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data.path().to_path_buf(),
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    daemon
+        .sessions()
+        .set_reviewer_adapter_override(Arc::new(StubApproveReviewerAdapter(reviewer)));
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let token_path = data.path().join("lead.token");
+    let lead = rpc.call(METHOD_SESSION_SPAWN, serde_json::json!({"profile":"fake", "role":"lead", "workdir":repo, "session_id":"lead-c2", "env":{"PATH":std::env::var("PATH").unwrap_or_default(),"HOME":data.path(),"TOK_OUT":token_path},"cols":80,"rows":24})).await;
+    assert!(lead.get("error").is_none(), "{lead:?}");
+    let token = wait_for_file(&token_path).await;
+    let checks = if status == TaskStatus::Checking {
+        vec!["sleep 10"]
+    } else {
+        vec![]
+    };
+    let created = rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({"token":token,"task":{"id":"T-C2","goal":"teste","acceptance":["ok"],"allowed_paths":["src/**"],"checks":checks}})).await;
+    assert!(created.get("error").is_none(), "{created:?}");
+    // O worker herda `TOK_OUT` do lead.
+    fs::write(&token_path, "").unwrap();
+    let spawn = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({"token":token,"profile":"fake","task_id":"T-C2"}),
+        )
+        .await;
+    let worker: AgentSpawnResult = serde_json::from_value(spawn["result"].clone()).unwrap();
+    let worker_token = wait_for_file(&token_path).await;
+    let base = git_in(&worker.worktree, &["rev-parse", "HEAD"]);
+    fs::write(worker.worktree.join("src/lib.rs"), "// entrega\n").unwrap();
+    git_in(&worker.worktree, &["commit", "--quiet", "-am", "entrega"]);
+    let commit = git_in(&worker.worktree, &["rev-parse", "HEAD"]);
+    let request = |commit: &str| serde_json::json!({"token":worker_token,"signal":{"kind":"submitted","commit":commit}});
+    let first = rpc.call(METHOD_TASK_SIGNAL, request(&commit)).await;
+    assert!(first.get("error").is_none(), "{first:?}");
+    let id = TaskId::new("T-C2").unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if daemon
+                .bus()
+                .get_task_state(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == status
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = daemon.bus().get_task_state(&id).await.unwrap().unwrap();
+    let again = rpc
+        .call(
+            METHOD_TASK_SIGNAL,
+            request(if diferente { &base } else { &commit }),
+        )
+        .await;
+    if diferente {
+        assert!(again.get("error").is_some(), "{again:?}");
+    } else {
+        assert_eq!(again["result"]["already_received"], true);
+        assert_eq!(again["result"]["round"], before.round);
+        assert_eq!(
+            again["result"]["status"],
+            serde_json::to_value(status).unwrap()
+        );
+    }
+    let events = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-C2.submitted").unwrap(),
+            Some(1),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    let checking = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.T-C2.checking").unwrap(),
+            Some(1),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(checking.len(), 1);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn entrega_repetida_durante_checks() {
+    entrega_repetida_em(TaskStatus::Checking, false).await;
+}
+#[tokio::test]
+async fn entrega_repetida_durante_revisao() {
+    entrega_repetida_em(TaskStatus::Reviewing, false).await;
+}
+#[tokio::test]
+async fn entrega_diferente_durante_checks_recusada() {
+    entrega_repetida_em(TaskStatus::Checking, true).await;
+}
+
+/// E2 (A19): atualização da base da task pelo lead após merge da branch do lead.
+#[tokio::test]
+async fn update_task_base_corrige_escopo_e_valida_regras() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let data_dir = TempDir::new().unwrap();
+        let out_tmp = TempDir::new().unwrap();
+        let repo_tmp = TempDir::new().unwrap();
+        let repo = repo_tmp.path();
+        init_git_repo(repo);
+
+        let script = repo.join("agent_fake.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf %s \"$OCTRYX_SESSION_TOKEN\" > \"${TOK_OUT:-.octryx/token}\"\nsleep 60\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            repo.join("octryx.toml"),
+            format!(
+                "[notify]\ncommand = []\n\n[policy]\nworker_sandbox = \"none\"\n\n[agents.lead]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"HOME\", \"TOK_OUT\"]\n\n[agents.worker]\ncommand = \"{0}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"HOME\", \"TOK_OUT\"]\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "--quiet", "-m", "config"]);
+
+        let daemon = start_daemon(DaemonConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            rebuild_projections: false,
+        })
+        .await
+        .unwrap();
+        let reviewer_script = out_tmp.path().join("reviewer.sh");
+        write_stub_approver_script(&reviewer_script);
+        daemon
+            .sessions()
+            .set_reviewer_adapter_override(Arc::new(StubApproveReviewerAdapter(
+                reviewer_script,
+            )));
+        let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+
+        let tok_path = out_tmp.path().join("agent.tok");
+        let lead = rpc
+            .call(
+                METHOD_SESSION_SPAWN,
+                serde_json::json!({
+                    "profile": "lead", "role": "lead", "workdir": repo,
+                    "session_id": "lead-e2",
+                    "env": {
+                        "PATH": std::env::var("PATH").unwrap_or_default(),
+                        "HOME": data_dir.path(),
+                        "TOK_OUT": tok_path,
+                    },
+                    "cols": 80, "rows": 24,
+                }),
+            )
+            .await;
+        assert!(lead.get("error").is_none(), "{lead:?}");
+        let lead_token = wait_for_file(&tok_path).await;
+
+        // Task criada sem worker ainda: status inválido (CREATED).
+        let created_idle = rpc
+            .call(
+                METHOD_AGENT_TASK_CREATE,
+                serde_json::json!({
+                    "token": lead_token,
+                    "task": {
+                        "id": "T-E2-CREATED",
+                        "goal": "status invalido",
+                        "acceptance": ["ok"],
+                        "allowed_paths": ["src/**"],
+                    }
+                }),
+            )
+            .await;
+        assert!(created_idle.get("error").is_none(), "{created_idle:?}");
+        let bad_created = rpc
+            .call(
+                METHOD_AGENT_TASK_UPDATE_BASE,
+                serde_json::json!({
+                    "token": lead_token,
+                    "task_id": "T-E2-CREATED",
+                    "base_ref": "HEAD",
+                }),
+            )
+            .await;
+        assert!(bad_created.get("error").is_some(), "{bad_created:?}");
+        assert!(
+            bad_created["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Created"),
+            "{bad_created:?}"
+        );
+
+        // Task principal com worker.
+        let created = rpc
+            .call(
+                METHOD_AGENT_TASK_CREATE,
+                serde_json::json!({
+                    "token": lead_token,
+                    "task": {
+                        "id": "T-E2",
+                        "goal": "atualizar base apos merge",
+                        "acceptance": ["ok"],
+                        "allowed_paths": ["src/**"],
+                    }
+                }),
+            )
+            .await;
+        assert!(created.get("error").is_none(), "{created:?}");
+        fs::write(&tok_path, "").unwrap();
+        let spawned = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({
+                    "token": lead_token,
+                    "profile": "worker",
+                    "task_id": "T-E2",
+                }),
+            )
+            .await;
+        assert!(spawned.get("error").is_none(), "{spawned:?}");
+        let spawned: AgentSpawnResult =
+            serde_json::from_value(spawned["result"].clone()).unwrap();
+        let worker_token = wait_for_file(&tok_path).await;
+        let tid = TaskId::new("T-E2").unwrap();
+        let old_base = daemon
+            .bus()
+            .get_task_state(&tid)
+            .await
+            .unwrap()
+            .unwrap()
+            .base_commit
+            .unwrap();
+
+        // Worker chamando a tool é recusado.
+        let worker_denied = rpc
+            .call(
+                METHOD_AGENT_TASK_UPDATE_BASE,
+                serde_json::json!({
+                    "token": worker_token,
+                    "task_id": "T-E2",
+                    "base_ref": "HEAD",
+                }),
+            )
+            .await;
+        assert_eq!(worker_denied["error"]["code"], ERR_FORBIDDEN, "{worker_denied:?}");
+
+        // Lead faz um commit fora do allowed_paths do worker.
+        let lead_branch = git_in(repo, &["symbolic-ref", "--short", "HEAD"]);
+        fs::write(repo.join("README.md"), "mudanca do lead\n").unwrap();
+        git_in(repo, &["add", "README.md"]);
+        git_in(repo, &["commit", "--quiet", "-m", "lead avancou"]);
+        let lead_commit = git_in(repo, &["rev-parse", "HEAD"]);
+
+        // Antes do worker incorporar o commit do lead, ele não é ancestral -> recusado.
+        let not_ancestor = rpc
+            .call(
+                METHOD_AGENT_TASK_UPDATE_BASE,
+                serde_json::json!({
+                    "token": lead_token,
+                    "task_id": "T-E2",
+                    "base_ref": lead_branch,
+                }),
+            )
+            .await;
+        assert!(not_ancestor.get("error").is_some(), "{not_ancestor:?}");
+        assert!(
+            not_ancestor["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ancestral"),
+            "{not_ancestor:?}"
+        );
+
+        // Worker commita trabalho próprio em src/lib.rs.
+        fs::write(spawned.worktree.join("src/lib.rs"), "// trabalho worker\n").unwrap();
+        git_in(&spawned.worktree, &["commit", "--quiet", "-am", "worker"]);
+        let worker_commit = git_in(&spawned.worktree, &["rev-parse", "HEAD"]);
+
+        // Commit do próprio worker (alcançável só pela branch do worker) -> recusado.
+        let worker_own = rpc
+            .call(
+                METHOD_AGENT_TASK_UPDATE_BASE,
+                serde_json::json!({
+                    "token": lead_token,
+                    "task_id": "T-E2",
+                    "base_ref": worker_commit,
+                }),
+            )
+            .await;
+        assert!(worker_own.get("error").is_some(), "{worker_own:?}");
+        assert!(
+            worker_own["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("worker"),
+            "{worker_own:?}"
+        );
+
+        // Worker faz merge da branch do lead no próprio worktree.
+        git_in(
+            &spawned.worktree,
+            &["merge", "--quiet", "--no-edit", &lead_branch],
+        );
+        let merge_commit = git_in(&spawned.worktree, &["rev-parse", "HEAD"]);
+
+        // Sem atualizar a base, a entrega falha por violação de escopo (README.md).
+        let sig1 = rpc
+            .call(
+                METHOD_TASK_SIGNAL,
+                serde_json::json!({
+                    "token": worker_token,
+                    "signal": { "kind": "submitted", "commit": merge_commit },
+                }),
+            )
+            .await;
+        assert!(sig1.get("error").is_none(), "{sig1:?}");
+        // Após checks.failed, o Octryx retoma automaticamente para IN_PROGRESS (rodada 2).
+        let round2_state = match tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = daemon.bus().get_task_state(&tid).await.unwrap().unwrap();
+                if st.status == TaskStatus::InProgress && st.round == 2 {
+                    break st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        {
+            Ok(st) => st,
+            Err(_) => {
+                let st = daemon.bus().get_task_state(&tid).await.unwrap().unwrap();
+                let evs = daemon
+                    .bus()
+                    .list(
+                        &SubjectFilter::parse("tasks.T-E2.*").unwrap(),
+                        Some(1),
+                        50,
+                    )
+                    .await
+                    .unwrap();
+                let checks = daemon
+                    .bus()
+                    .list(
+                        &SubjectFilter::parse("tasks.T-E2.checks.*").unwrap(),
+                        Some(1),
+                        50,
+                    )
+                    .await
+                    .unwrap();
+                panic!("timeout esperando IN_PROGRESS rodada 2; state={st:?} evs={evs:?} checks={checks:?}");
+            }
+        };
+        let checks_failed = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("tasks.T-E2.checks.failed").unwrap(),
+                Some(1),
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            checks_failed[0]
+                .event
+                .payload
+                .to_string()
+                .contains("README.md"),
+            "esperava violação de escopo com README.md: {:?}",
+            checks_failed[0].event.payload
+        );
+
+        // Agora o lead atualiza a base (em IN_PROGRESS, rodada 2).
+        let updated_rpc = rpc
+            .call(
+                METHOD_AGENT_TASK_UPDATE_BASE,
+                serde_json::json!({
+                    "token": lead_token,
+                    "task_id": "T-E2",
+                    "base_ref": lead_branch,
+                }),
+            )
+            .await;
+        assert!(updated_rpc.get("error").is_none(), "{updated_rpc:?}");
+        assert_eq!(updated_rpc["result"]["previous_base_commit"], old_base);
+        assert_eq!(updated_rpc["result"]["base_commit"], lead_commit);
+
+        // Status e rodada não mudam.
+        let after_update = daemon.bus().get_task_state(&tid).await.unwrap().unwrap();
+        assert_eq!(after_update.status, round2_state.status);
+        assert_eq!(after_update.round, round2_state.round);
+        assert_eq!(after_update.rounds_total, round2_state.rounds_total);
+        assert_eq!(
+            after_update.base_commit.as_deref(),
+            Some(lead_commit.as_str())
+        );
+
+        // Evento tasks.<id>.base_updated publicado com base anterior, nova e quem pediu.
+        let base_events = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("tasks.T-E2.base_updated").unwrap(),
+                Some(1),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(base_events.len(), 1);
+        let payload = &base_events[0].event.payload;
+        assert_eq!(payload["previous_base_commit"], old_base);
+        assert_eq!(payload["base_commit"], lead_commit);
+        assert_eq!(payload["requested_by"], "lead-e2");
+
+        // .octryx/task.json do worktree foi atualizado.
+        let task_json: Value = serde_json::from_str(
+            &fs::read_to_string(spawned.worktree.join(".octryx/task.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(task_json["base_ref"], lead_commit);
+
+        // Worker recebeu mensagem do runtime.
+        let inbox = rpc
+            .call(METHOD_INBOX_READ, serde_json::json!({ "token": worker_token }))
+            .await;
+        let inbox: InboxReadResult = serde_json::from_value(inbox["result"].clone()).unwrap();
+        let notice = inbox
+            .items
+            .iter()
+            .find(|item| item.runtime_instruction && item.body.contains(&lead_commit))
+            .expect("worker não recebeu aviso do runtime sobre base atualizada");
+        assert!(notice.body.contains(&old_base), "{notice:?}");
+
+        // Rebuild da projeção do log produz o mesmo estado (base_commit, status, rodada e revisão).
+        daemon.bus().recover_task_projections(true).await.unwrap();
+        let rebuilt = daemon.bus().get_task_state(&tid).await.unwrap().unwrap();
+        assert_eq!(rebuilt.task_id, after_update.task_id);
+        assert_eq!(rebuilt.run_id, after_update.run_id);
+        assert_eq!(rebuilt.status, after_update.status);
+        assert_eq!(rebuilt.round, after_update.round);
+        assert_eq!(rebuilt.rounds_total, after_update.rounds_total);
+        assert_eq!(rebuilt.assignee, after_update.assignee);
+        assert_eq!(rebuilt.revision, after_update.revision);
+        assert_eq!(rebuilt.created_at, after_update.created_at);
+        assert_eq!(rebuilt.updated_at, after_update.updated_at);
+        assert_eq!(rebuilt.contract, after_update.contract);
+        assert_eq!(rebuilt.base_commit, after_update.base_commit);
+
+        // Novo commit do worker dentro do escopo agora passa (sem README.md no diff).
+        fs::write(spawned.worktree.join("src/lib.rs"), "// trabalho final\n").unwrap();
+        git_in(&spawned.worktree, &["commit", "--quiet", "-am", "final"]);
+        let final_commit = git_in(&spawned.worktree, &["rev-parse", "HEAD"]);
+        let sig2 = rpc
+            .call(
+                METHOD_TASK_SIGNAL,
+                serde_json::json!({
+                    "token": worker_token,
+                    "signal": { "kind": "submitted", "commit": final_commit },
+                }),
+            )
+            .await;
+        assert!(sig2.get("error").is_none(), "{sig2:?}");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = daemon.bus().get_task_state(&tid).await.unwrap().unwrap();
+                if st.status == TaskStatus::Approved {
+                    break;
+                }
+                assert_ne!(
+                    st.status,
+                    TaskStatus::ChangesRequested,
+                    "esperava APPROVED após update_task_base"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Em APPROVED, atualizar a base é recusado.
+        let bad_approved = rpc
+            .call(
+                METHOD_AGENT_TASK_UPDATE_BASE,
+                serde_json::json!({
+                    "token": lead_token,
+                    "task_id": "T-E2",
+                    "base_ref": lead_branch,
+                }),
+            )
+            .await;
+        assert!(bad_approved.get("error").is_some(), "{bad_approved:?}");
+        assert!(
+            bad_approved["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Approved"),
+            "{bad_approved:?}"
+        );
+
+        daemon.shutdown().await.unwrap();
+    })
+    .await
+    .expect("timeout em update_task_base_corrige_escopo_e_valida_regras");
 }

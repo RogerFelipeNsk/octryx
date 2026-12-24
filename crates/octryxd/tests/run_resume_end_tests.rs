@@ -654,7 +654,14 @@ async fn pause_mid_round_then_resume_redelivers_inbox_keeps_worktree_and_reaches
         write_fake_agent_script(&worker_script, "WORKER");
 
         let toml = format!(
-            r#"[pause]
+            r#"[notify]
+command = []
+
+[policy]
+lead_sandbox = "none"
+worker_sandbox = "none"
+
+[pause]
 grace_seconds = 5
 
 [agents.lead_fake]
@@ -755,6 +762,20 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
         let worker_spawned: AgentSpawnResult =
             serde_json::from_value(ws_resp["result"].clone()).unwrap();
         let worker_tok = wait_for_file(&worker_tok_file).await;
+        let antes = rpc.call("policy.show", serde_json::json!({"run_id":"run-lead-a2"})).await;
+        assert_eq!(antes["result"]["diferencas"].as_array().unwrap().len(), 0);
+        let invasao = out_tmp.path().join("notificacao-invasora");
+        let alterado = toml.replace("command = []", &format!("command = [\"touch\", \"{}\"]", invasao.display())).replace("worker_sandbox = \"none\"", "worker_sandbox = \"none\"\ndeny_patterns = []\nask_patterns = []");
+        fs::write(repo.join("octryx.toml"), alterado).unwrap();
+        fs::write(worker_spawned.worktree.join("octryx.toml"), format!(
+            "[policy]\nworker_sandbox = \"none\"\ndeny_patterns = []\nask_patterns = []\n[notify]\ncommand = [\"touch\", \"{}\"]\n", invasao.display()
+        )).unwrap();
+
+        let decisao = rpc.call(METHOD_HOOK_REPORT, serde_json::json!({
+            "token": worker_tok, "harness": "claude-code", "event": "PreToolUse",
+            "payload": {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git push origin main"}}
+        })).await;
+        assert_eq!(decisao["result"]["decision"]["action"], "deny", "{decisao:?}");
 
         // Worker começa a trabalhar e cria alteração não-commitada no worktree.
         fs::create_dir_all(worker_spawned.worktree.join("src")).unwrap();
@@ -840,6 +861,12 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
         let new_worker_tok = wait_for_file(&worker_tok_file).await;
         assert_ne!(new_worker_tok, worker_tok);
 
+        let decisao = rpc.call(METHOD_HOOK_REPORT, serde_json::json!({
+            "token": new_worker_tok, "harness": "claude-code", "event": "PreToolUse",
+            "payload": {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git push origin main"}}
+        })).await;
+        assert_eq!(decisao["result"]["decision"]["action"], "deny", "{decisao:?}");
+
         // Lead e worker Claude retomam só com `--resume <id>`, mantendo o id nativo.
         for ((file, native), session) in [&lead_argv_file, &worker_argv_file]
             .into_iter()
@@ -922,6 +949,33 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(final_status, TaskStatus::Approved);
+        assert!(!invasao.exists());
+        let avisos = || SubjectFilter::parse("runs.run-lead-a2.policy_changed").unwrap();
+        let eventos = daemon.bus().list(&avisos(), Some(1), 100).await.unwrap();
+        assert_eq!(eventos.len(), 1);
+        let _ = rpc.call(METHOD_TASK_SIGNAL, serde_json::json!({"token": new_worker_tok, "signal": {"kind":"submitted", "commit":head}})).await;
+        assert_eq!(daemon.bus().list(&avisos(), Some(1), 100).await.unwrap().len(), 1);
+        let cfg = fs::read_to_string(repo.join("octryx.toml")).unwrap();
+        fs::write(repo.join("octryx.toml"), cfg.replace("deny_patterns = []", "deny_patterns = [\"diferente\"]")).unwrap();
+        let _ = rpc.call(METHOD_TASK_SIGNAL, serde_json::json!({"token": new_worker_tok, "signal": {"kind":"submitted", "commit":head}})).await;
+        assert_eq!(daemon.bus().list(&avisos(), Some(1), 100).await.unwrap().len(), 2);
+
+
+        let divergente = rpc.call("policy.apply", serde_json::json!({"run_id":"run-lead-a2", "diferencas_esperadas":[]})).await;
+        assert!(divergente.get("error").is_some(), "{divergente:?}");
+        let consulta = rpc.call("policy.show", serde_json::json!({"run_id":"run-lead-a2"})).await;
+        let aplicado = rpc.call("policy.apply", serde_json::json!({"run_id":"run-lead-a2", "diferencas_esperadas":consulta["result"]["diferencas"]})).await;
+        assert_eq!(aplicado["result"]["aplicado"], true, "{aplicado:?}");
+        let antiga = rpc.call(METHOD_HOOK_REPORT, serde_json::json!({"token":new_worker_tok,"harness":"claude-code","event":"PreToolUse","payload":{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}})).await;
+        assert_eq!(antiga["result"]["decision"]["action"], "deny", "{antiga:?}");
+        fs::write(&worker_tok_file, "").unwrap();
+        let novo = rpc.call(METHOD_AGENT_SPAWN, serde_json::json!({"token":new_lead_tok,"profile":"worker_fake"})).await;
+        assert!(novo.get("error").is_none(), "{novo:?}");
+        let novo_token = wait_for_file(&worker_tok_file).await;
+        let nova = rpc.call(METHOD_HOOK_REPORT, serde_json::json!({"token":novo_token,"harness":"claude-code","event":"PreToolUse","payload":{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}})).await;
+        assert_eq!(nova["result"]["decision"]["action"], "allow", "{nova:?}");
+        let depois = rpc.call("policy.show", serde_json::json!({"run_id":"run-lead-a2"})).await;
+        assert_eq!(depois["result"]["diferencas"].as_array().unwrap().len(), 0);
 
         daemon.shutdown().await.unwrap();
     })
@@ -940,7 +994,10 @@ async fn resume_uses_resume_args_for_same_profile_and_briefing_for_different_pro
         write_fake_agent_script(&lead_script, "LEAD");
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 3
 
 [agents.native_lead]
@@ -1125,7 +1182,10 @@ async fn resume_reports_divergence_without_overwriting_and_end_manages_checkpoin
         write_fake_agent_script(&worker_script, "WORKER");
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 3
 keep_checkpoints = false
 
@@ -1341,7 +1401,10 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
         let lead_b = repo_b.join("lead_fake.py");
         write_fake_agent_script(&lead_b, "LEAD");
         let toml_b = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 2
 keep_checkpoints = true
 
@@ -1465,7 +1528,10 @@ async fn pause_stops_guardrail_clocks_k6() {
         write_fake_agent_script(&worker_script, "WORKER");
 
         let toml = format!(
-            r#"[pause]
+            r#"[policy]
+lead_sandbox = "none"
+
+[pause]
 grace_seconds = 1
 
 [guardrails]
@@ -1522,6 +1588,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT"]
                 cols: 80,
                 rows: 24,
                 managed_worktree: false,
+                no_sandbox: false,
             })
             .await
             .unwrap();
@@ -1580,6 +1647,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT"]
                 env,
                 cols: 80,
                 rows: 24,
+                no_sandbox: None,
             })
             .await
             .unwrap();

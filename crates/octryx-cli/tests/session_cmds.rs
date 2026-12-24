@@ -235,6 +235,126 @@ fn spawn_passes_managed_worktree() {
 }
 
 #[test]
+fn spawn_no_sandbox_works_for_lead_respects_double_dash_and_refuses_worker() {
+    let fake_spawn = || {
+        FakeDaemon::start(|method, _params| {
+            assert_eq!(method, "session.spawn");
+            json!({
+                "session_id": "sess-lead",
+                "pid": 11,
+                "native_session_id": null,
+                "warnings": []
+            })
+        })
+    };
+
+    // `octryx spawn claude --role lead --no-sandbox`
+    let daemon = fake_spawn();
+    let out = run_octryx(
+        daemon.data_dir(),
+        &["spawn", "claude", "--role", "lead", "--no-sandbox"],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("--no-sandbox"), "{stderr}");
+    let (_, params) = daemon.last_request();
+    assert_eq!(params["no_sandbox"], true);
+    assert_eq!(params["extra_args"], json!([]));
+    drop(daemon);
+
+    // `octryx --no-sandbox spawn claude --role lead`
+    let daemon = fake_spawn();
+    let out = run_octryx(
+        daemon.data_dir(),
+        &["--no-sandbox", "spawn", "claude", "--role", "lead"],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("--no-sandbox"), "{stderr}");
+    let (_, params) = daemon.last_request();
+    assert_eq!(params["no_sandbox"], true);
+    drop(daemon);
+
+    // `octryx spawn claude --role lead -- --no-sandbox`
+    let daemon = fake_spawn();
+    let out = run_octryx(
+        daemon.data_dir(),
+        &["spawn", "claude", "--role", "lead", "--", "--no-sandbox"],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_, params) = daemon.last_request();
+    assert_eq!(params["no_sandbox"], false);
+    assert_eq!(params["extra_args"], json!(["--no-sandbox"]));
+    let missing = daemon.data_dir().join("unused");
+    drop(daemon);
+
+    // Worker recusado nas duas posições (sem precisar do daemon).
+    for args in [
+        &["spawn", "claude", "--role", "worker", "--no-sandbox"][..],
+        &["--no-sandbox", "spawn", "claude", "--role", "worker"][..],
+    ] {
+        let out = run_octryx(&missing, args);
+        assert!(!out.status.success(), "deveria recusar worker: {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--role lead"), "{err}");
+    }
+}
+
+#[test]
+fn sessions_list_and_show_display_all_sandbox_kinds() {
+    for kind in ["macos-seatbelt", "linux-landlock", "harness", "none"] {
+        let mut s = sample_session();
+        s["sandbox"] = json!({ "kind": kind, "reason": "motivo de teste" });
+        let s_list = s.clone();
+        let daemon = FakeDaemon::start(move |method, _params| {
+            assert_eq!(method, "session.list");
+            json!([s_list.clone()])
+        });
+        let list = run_octryx(daemon.data_dir(), &["sessions"]);
+        assert!(
+            list.status.success(),
+            "{}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+        let list_out = String::from_utf8_lossy(&list.stdout);
+        assert!(list_out.contains(&format!("sandbox={kind}")), "{list_out}");
+        drop(daemon);
+
+        let s_show = s.clone();
+        let daemon = FakeDaemon::start(move |method, _params| {
+            assert_eq!(method, "session.get");
+            s_show.clone()
+        });
+        let show = run_octryx(daemon.data_dir(), &["sessions", "show", "sess-1"]);
+        assert!(
+            show.status.success(),
+            "{}",
+            String::from_utf8_lossy(&show.stderr)
+        );
+        let show_out = String::from_utf8_lossy(&show.stdout);
+        assert!(show_out.contains(&format!("sandbox: {kind}")), "{show_out}");
+        assert!(
+            show_out.contains("sandbox_reason: motivo de teste"),
+            "{show_out}"
+        );
+    }
+}
+
+#[test]
 fn sessions_list_and_show_and_kill() {
     let daemon = FakeDaemon::start(|method, params| match method {
         "session.list" => {
@@ -478,15 +598,13 @@ fn hook_pretool_emits_agy_decision_json() {
 }
 
 #[test]
-fn hook_pretool_with_daemon_down_exits_zero_under_two_seconds() {
+fn hook_pretool_with_daemon_down_denies_under_two_seconds() {
     let dir = TempDir::new().unwrap();
     let started = Instant::now();
     let out = run_pretool_hook(dir.path(), "claude-code", "{}");
     let elapsed = started.elapsed();
-    assert!(
-        out.status.success(),
-        "esperado exit 0, stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("daemon indisponível"), "{stderr}");
     assert!(elapsed < Duration::from_secs(2), "hook demorou {elapsed:?}");
 }

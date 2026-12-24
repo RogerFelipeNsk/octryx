@@ -150,7 +150,7 @@ async fn codex_hook_failure_publishes_warning_notifies_and_informs_run_lead() {
     fs::write(
         repo.join("octryx.toml"),
         format!(
-            "[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOKEN_FILE\"]\n\n[agents.codex]\ncommand = \"{}\"\nadapter = \"codex\"\nenv_allow = [\"PATH\"]\n\n[notify]\ncommand = [\"{}\", \"{{title}}\", \"{{message}}\"]\non = [\"hook_failure\"]\n",
+            "[policy]\nlead_sandbox = \"none\"\n\n[agents.custom]\ncommand = \"{}\"\nadapter = \"pty-generic\"\nenv_allow = [\"PATH\", \"LEAD_TOKEN_FILE\"]\n\n[agents.codex]\ncommand = \"{}\"\nadapter = \"codex\"\nenv_allow = [\"PATH\"]\n\n[notify]\ncommand = [\"{}\", \"{{title}}\", \"{{message}}\"]\non = [\"hook_failure\"]\n",
             lead_script.display(),
             hook_script.display(),
             notify_script.display()

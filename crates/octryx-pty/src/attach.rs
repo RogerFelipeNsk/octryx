@@ -112,11 +112,21 @@ impl AttachControl {
         }
         self.detached = true;
         let (lock, _) = &*self.shared;
-        if let Ok(mut guard) = lock.lock() {
+        let notify = if let Ok(mut guard) = lock.lock() {
+            let before = guard.subscribers.len();
             guard.subscribers.retain(|s| s.id != self.client_id);
             if guard.focused_client == Some(self.client_id) {
                 guard.focused_client = None;
             }
+            let after = guard.subscribers.len();
+            (after != before)
+                .then(|| guard.on_clients_changed.clone().map(|cb| (cb, after)))
+                .flatten()
+        } else {
+            None
+        };
+        if let Some((cb, count)) = notify {
+            cb(count);
         }
     }
 }

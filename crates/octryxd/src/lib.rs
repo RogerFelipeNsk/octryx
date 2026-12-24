@@ -1,9 +1,12 @@
 //! Daemon `octryxd`: serviço do Core, Control API e recuperação de projeções.
 
 pub mod approvals;
+pub mod clean;
 pub mod cycle;
 pub mod daemon;
+pub mod destructive;
 pub mod error;
+mod git_safe;
 pub mod guardrails;
 pub mod landlock;
 pub mod policy;
@@ -17,7 +20,8 @@ pub mod sessions;
 
 pub use daemon::{
     DaemonConfig, DaemonHandle, MAX_UNIX_SOCKET_PATH_BYTES, default_data_dir, start_daemon,
-    start_daemon_with_bus, start_daemon_with_octryx_bin, validate_socket_path,
+    start_daemon_with_bus, start_daemon_with_octryx_bin, start_daemon_with_probe_for_test,
+    validate_socket_path,
 };
 pub use error::CoreServiceError;
 pub use policy::CommandPolicy;

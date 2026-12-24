@@ -116,12 +116,15 @@ fn spawn_plan_writes_agents_and_cleanup_restores_the_worktree() {
     let pretool = hooks_json["octryx"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
-    assert_eq!(pretool, "'/opt/octryx bin' hook antigravity PreToolUse");
+    assert_eq!(
+        pretool,
+        "'/opt/octryx bin' hook --deadline-secs 130 antigravity PreToolUse"
+    );
     assert_eq!(
         hooks_json["octryx"]["PreToolUse"][0]["hooks"][0]["timeout"],
-        135
+        140
     );
-    assert_eq!(hooks_json["octryx"]["PreInvocation"][0]["timeout"], 135);
+    assert_eq!(hooks_json["octryx"]["PreInvocation"][0]["timeout"], 140);
     assert!(hooks_json["octryx"]["Stop"][0].get("timeout").is_none());
     let mcp: Value = serde_json::from_str(
         &fs::read_to_string(workdir.join(".agents/plugins/octryx/mcp_config.json")).unwrap(),
@@ -129,13 +132,17 @@ fn spawn_plan_writes_agents_and_cleanup_restores_the_worktree() {
     .unwrap();
     assert_eq!(mcp["mcpServers"]["octryx"]["command"], "/opt/octryx bin");
     assert_eq!(mcp["mcpServers"]["octryx"]["timeout"], 300_000);
-    for slug in ["dispatch", "ask", "status", "pause", "end"] {
+    for slug in ["start", "dispatch", "ask", "status", "pause", "end"] {
         let skill = fs::read_to_string(
             workdir.join(format!(".agents/plugins/octryx/skills/{slug}/SKILL.md")),
         )
         .unwrap();
         assert!(skill.contains("# _octryx: sess-1"), "{slug}");
     }
+    let start =
+        fs::read_to_string(workdir.join(".agents/plugins/octryx/skills/start/SKILL.md")).unwrap();
+    assert!(start.contains("get_playbook"));
+    assert!(start.contains("octryx_octryx"));
     let dispatch =
         fs::read_to_string(workdir.join(".agents/plugins/octryx/skills/dispatch/SKILL.md"))
             .unwrap();
@@ -370,7 +377,7 @@ fn pretool_hook_timeout_follows_approval_timeout() {
     fs::create_dir_all(&workdir).unwrap();
     fs::write(
         workdir.join("octryx.toml"),
-        "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 30\n",
+        "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 1\n",
     )
     .unwrap();
     let spec = spec(&workdir, &tmp.path().join("session"));
@@ -381,8 +388,8 @@ fn pretool_hook_timeout_follows_approval_timeout() {
         .find(|file| file.path.ends_with("hooks.json"))
         .unwrap();
     let value: Value = serde_json::from_str(&hooks.contents).unwrap();
-    assert_eq!(value["octryx"]["PreToolUse"][0]["hooks"][0]["timeout"], 45);
-    assert_eq!(value["octryx"]["PreInvocation"][0]["timeout"], 45);
+    assert_eq!(value["octryx"]["PreToolUse"][0]["hooks"][0]["timeout"], 140);
+    assert_eq!(value["octryx"]["PreInvocation"][0]["timeout"], 140);
     assert!(value["octryx"]["Stop"][0].get("timeout").is_none());
 }
 
@@ -574,7 +581,13 @@ fn os_sandbox_turns_off_the_agy_terminal_sandbox_and_keeps_the_other_settings() 
     let pos = plan.args.iter().position(|a| a == "--settings").unwrap();
     let before: Value = serde_json::from_str(&plan.args[pos + 1]).unwrap();
     assert!(before.get("enableTerminalSandbox").is_none());
+    plan.args.push("--server=true".to_string());
     AntigravityAdapter.adapt_plan_for_os_sandbox(&mut plan);
+    // Um servidor compartilhado executaria os comandos fora do sandbox.
+    assert!(plan.args.contains(&"--no-server".to_string()));
+    assert!(!plan.args.iter().any(|a| a.starts_with("--server")));
+    assert!(plan.warnings.iter().any(|w| w.contains("--server")));
+    let pos = plan.args.iter().position(|a| a == "--settings").unwrap();
     let after: Value = serde_json::from_str(&plan.args[pos + 1]).unwrap();
     assert_eq!(after["enableTerminalSandbox"], Value::Bool(false));
     let role = plan
@@ -626,4 +639,25 @@ fn role_briefing_is_a_plugin_skill_for_lead_and_worker() {
             .contents
             .contains("Nesta sessão, use `BypassSandbox: true`")
     );
+}
+
+#[test]
+fn lead_no_sandbox_do_octryx_sai_do_modo_auto_salvo_escolha_do_usuario() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workdir = tmp.path().join("repo");
+    git_repo(&workdir);
+    let mode_count = |active: bool, extra: &[&str]| {
+        let mut lead = spec(&workdir, &tmp.path().join("session"));
+        lead.role = SessionRole::Lead;
+        lead.lead_sandbox_active = active;
+        lead.extra_args = extra.iter().map(ToString::to_string).collect();
+        let args = AntigravityAdapter::new().prepare(&lead).unwrap().args;
+        args.windows(2)
+            .filter(|w| w[0] == "--mode" && w[1] == "accept-edits")
+            .count()
+    };
+    assert_eq!(mode_count(true, &[]), 1);
+    assert_eq!(mode_count(false, &[]), 0);
+    assert_eq!(mode_count(true, &["--mode", "plan"]), 0);
+    assert_eq!(mode_count(true, &["--mode=auto"]), 0);
 }

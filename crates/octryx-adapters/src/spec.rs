@@ -11,7 +11,7 @@ pub const DEFAULT_MCP_TIMEOUT_SECS: u32 = 300;
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 
 /// Folga, em segundos, somada ao prazo de aprovação no timeout do hook de pré-execução.
-pub const PRE_EXEC_HOOK_TIMEOUT_SLACK_SECS: u64 = 15;
+pub const PRE_EXEC_HOOK_TIMEOUT_SLACK_SECS: u64 = 20;
 
 /// Timeout do hook de pré-execução: a espera da fila de aprovação não pode estourar.
 #[must_use]
@@ -19,15 +19,16 @@ pub fn pre_exec_hook_timeout_secs(approval_timeout_seconds: u64) -> u64 {
     approval_timeout_seconds.saturating_add(PRE_EXEC_HOOK_TIMEOUT_SLACK_SECS)
 }
 
-/// Lê `[policy] approval_timeout_seconds` do `octryx.toml` do worktree, ou o valor do spec.
+/// Prazo da CLI para o hook de pré-execução.
+#[must_use]
+pub fn cli_hook_deadline_secs(approval: u64) -> u64 {
+    approval.saturating_add(10)
+}
+
+/// Prazo de aprovação da sessão.
 #[must_use]
 pub fn approval_timeout_seconds(spec: &SessionSpec) -> u64 {
-    let path = spec.workdir.join("octryx.toml");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| octryx_core::OctryxConfig::from_toml_str(&raw).ok())
-        .map(|cfg| cfg.policy.approval_timeout_seconds)
-        .unwrap_or(spec.approval_timeout_seconds)
+    spec.approval_timeout_seconds
 }
 
 /// Dados que o Core conhece antes de pedir um plano de spawn.
@@ -63,6 +64,8 @@ pub struct SessionSpec {
     /// `[policy] codex_lead_sandbox`: sandbox do Codex quando o papel é `Lead`. Preenchido pelo
     /// daemon a partir da config, no spawn e na retomada.
     pub codex_lead_sandbox: CodexSandboxMode,
+    /// `true` quando o sandbox de SO do Octryx está ativo para esta sessão de lead.
+    pub lead_sandbox_active: bool,
 }
 
 impl SessionSpec {
@@ -89,6 +92,7 @@ impl SessionSpec {
             managed_worktree: false,
             approval_timeout_seconds: DEFAULT_APPROVAL_TIMEOUT_SECS,
             codex_lead_sandbox: CodexSandboxMode::default(),
+            lead_sandbox_active: false,
         }
     }
 }
@@ -99,9 +103,36 @@ mod tests {
     use octryx_core::{SessionId, SessionRole};
 
     #[test]
+    fn prazo_vem_do_spec_e_ignora_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("octryx.toml"),
+            "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 1\n",
+        )
+        .unwrap();
+        let mut spec = SessionSpec::new(
+            SessionId::new("sess-1").unwrap(),
+            SessionRole::Worker,
+            dir.path(),
+            dir.path().join("session"),
+            "/opt/octryx",
+            "OCTRYX_SESSION_TOKEN",
+        );
+        spec.approval_timeout_seconds = 37;
+        assert_eq!(approval_timeout_seconds(&spec), 37);
+        assert_eq!(cli_hook_deadline_secs(approval_timeout_seconds(&spec)), 47);
+        assert_eq!(
+            pre_exec_hook_timeout_secs(approval_timeout_seconds(&spec)),
+            57
+        );
+    }
+
+    #[test]
     fn pre_exec_timeout_adds_slack_to_approval_deadline() {
-        assert_eq!(pre_exec_hook_timeout_secs(120), 135);
-        assert_eq!(pre_exec_hook_timeout_secs(30), 45);
+        assert_eq!(pre_exec_hook_timeout_secs(120), 140);
+        assert_eq!(pre_exec_hook_timeout_secs(30), 50);
+        assert!(30 < cli_hook_deadline_secs(30));
+        assert!(cli_hook_deadline_secs(30) < pre_exec_hook_timeout_secs(30));
         let spec = SessionSpec::new(
             SessionId::new("sess-1").unwrap(),
             SessionRole::Worker,

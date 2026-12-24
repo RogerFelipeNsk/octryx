@@ -5,7 +5,7 @@
 //! inicia o PTY com ambiente filtrado (`env_allow` + `SHELL`), dispara `on_screen` / `on_silence`
 //! por temporizadores sem polling (G5) e publica `agents.<id>.*` com deduplicação por estado (G6).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -27,13 +27,14 @@ use octryx_core::api::{
     ADDR_HUMAN, ADDR_LEAD, AgentExitedPayload, AgentHookFailurePayload,
     AgentMessageDeliveredPayload, AgentSpawnParams, AgentSpawnResult, AgentSpawnedPayload,
     AgentStartupDialogPayload, AgentStateChangedPayload, AgentStatusResult, AgentTaskCreateParams,
-    ENV_ALLOWED_REF, ERR_FORBIDDEN, ERR_GUARDRAIL, ERR_INVALID_TOKEN, ERR_SESSION_EXITED,
-    ERR_SESSION_NOT_FOUND, ERR_SPAWN_FAILED, EventsWaitParams, HookAction, HookReportParams,
-    HookReportResult, InboxAckParams, InboxItem, InboxReadParams, InboxReadResult, MsgReplyParams,
-    MsgSendParams, MsgSendResult, RunStatus, SESSION_TOKEN_ENV, SessionInfo, SessionSandbox,
-    SessionSandboxKind, SessionSpawnParams, SessionSpawnResult, TaskChecksPayload,
-    TaskGuardrailPayload, TaskSignal, TaskSignalParams, TaskSignalResult, TaskVerdictPayload,
-    TokenParams, WhoAmIResult, tools, tools_for_role,
+    AgentTaskUpdateBaseParams, AgentTaskUpdateBaseResult, AgentTurnFailedPayload, ENV_ALLOWED_REF,
+    ERR_FORBIDDEN, ERR_GUARDRAIL, ERR_INVALID_TOKEN, ERR_SESSION_EXITED, ERR_SESSION_NOT_FOUND,
+    ERR_SPAWN_FAILED, EventsWaitParams, HookAction, HookReportParams, HookReportResult,
+    InboxAckParams, InboxItem, InboxReadParams, InboxReadResult, MsgReplyParams, MsgSendParams,
+    MsgSendResult, RunStatus, SESSION_TOKEN_ENV, SessionInfo, SessionSandbox, SessionSandboxKind,
+    SessionSpawnParams, SessionSpawnResult, TaskChecksPayload, TaskGuardrailPayload, TaskSignal,
+    TaskSignalParams, TaskSignalResult, TaskVerdictPayload, TokenParams, WhoAmIResult, tools,
+    tools_for_role,
 };
 use octryx_core::config::{
     AgentProfile, GuardrailsConfig, NotifyConfig, OctryxConfig, PolicyConfig,
@@ -66,8 +67,9 @@ use crate::policy::CommandPolicy;
 use crate::runs::{RunRuntimeState, RunStartedPayload, derive_run_id_for_lead, publish_run_event};
 use crate::sandbox::{
     DEFAULT_SANDBOX_EXEC, WorkerSandboxSpecInput, apply_sandbox_exec, default_launcher_path,
-    effective_home, git_sandbox_env, platform, remove_profile, resolve_program_for_wrapper,
-    resolve_worker_sandbox, sandbox_spec_for_worker, write_profile, write_rules,
+    effective_home, git_sandbox_env, lead_git_dirs, platform, remove_profile, resolve_lead_sandbox,
+    resolve_program_for_wrapper, resolve_worker_sandbox, sandbox_spec_for_worker,
+    validate_lead_sandbox_workdir, write_profile, write_rules,
 };
 use crate::service::CoreService;
 
@@ -75,6 +77,8 @@ const SCREEN_DEBOUNCE: Duration = Duration::from_millis(150);
 const GENERIC_SILENCE_AFTER: Duration = Duration::from_millis(800);
 const ATTENTION_NOTICE_AFTER: Duration = Duration::from_secs(10);
 const FILE_TOOL_NOTICE_AFTER: Duration = Duration::from_secs(120);
+/// Prazo do checkpoint de desfazer; ao estourar o git é morto e o comando segue.
+const UNDO_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(5);
 const PAUSE_IDLE_SETTLE: Duration = Duration::from_secs(3);
 const HUMAN_INPUT_ARBITRATION: Duration = Duration::from_secs(2);
 const DEFAULT_KILL_GRACE_MS: u64 = 200;
@@ -217,6 +221,9 @@ enum SessionSignal {
     Hook(HookEvent, oneshot::Sender<(Option<StateChange>, u64)>),
     FileToolAllowed(String, u64),
     MessagesConsumed(Vec<EventId>),
+    ClientsChanged,
+    HumanInput,
+    ReevaluateCloseApproved,
     Exit(Option<i32>),
 }
 
@@ -243,17 +250,21 @@ pub(crate) struct SessionEntry {
     pub(crate) accepts_input_while_busy: bool,
     pub(crate) trust_entries_to_forget: Vec<TrustEntry>,
     pub(crate) trust_record_path: PathBuf,
-    pub(crate) config_fallback_dir: Option<PathBuf>,
+    pub(crate) config_dir: Option<PathBuf>,
+    pub(crate) config_protegida: OctryxConfig,
     pub(crate) managed_hooks_dir: Option<PathBuf>,
     pub(crate) sandbox_profile_path: Option<PathBuf>,
     pub(crate) inherited_env: BTreeMap<String, String>,
     pub(crate) policy: CommandPolicy,
     pub(crate) notify: NotifyConfig,
     pub(crate) approval_timeout: Duration,
+    pub(crate) close_approved_after: Option<Duration>,
     pub(crate) guardrails: GuardrailsConfig,
     pub(crate) wait_for_events_timeout: Duration,
     pub(crate) recent_message_ts: Mutex<VecDeque<DateTime<Utc>>>,
     pub(crate) active_waiters: Mutex<Vec<(u64, Option<EventId>)>>,
+    pending_lead_questions: Mutex<Vec<EventId>>,
+    auto_submit_in_progress: Arc<AtomicU64>,
     pub(crate) next_waiter_id: AtomicU64,
     cmd_tx: mpsc::UnboundedSender<SessionSignal>,
     pub(crate) state_watch_tx: watch::Sender<SessionState>,
@@ -390,6 +401,7 @@ impl SessionEntry {
             .last_human_input
             .lock()
             .expect("last_human_input mutex poisoned") = Some(Instant::now());
+        let _ = self.cmd_tx.send(SessionSignal::HumanInput);
     }
 
     fn human_input_remaining(&self, window: Duration) -> Option<Duration> {
@@ -488,6 +500,18 @@ impl SessionObserver for DaemonSessionObserver {
             let _ = entry.cmd_tx.send(SessionSignal::Exit(code));
         }
     }
+
+    fn on_clients_changed(&self, session_id: &SessionId, _count: usize) {
+        let entry = self
+            .entries
+            .read()
+            .expect("entries rwlock poisoned")
+            .get(session_id)
+            .cloned();
+        if let Some(entry) = entry {
+            let _ = entry.cmd_tx.send(SessionSignal::ClientsChanged);
+        }
+    }
 }
 
 pub(crate) struct SessionServiceInner {
@@ -501,6 +525,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) token_index: Arc<RwLock<HashMap<String, SessionId>>>,
     pub(crate) run_workers: RwLock<HashMap<SessionId, Vec<SessionId>>>,
     pub(crate) runs: RwLock<HashMap<RunId, RunRuntimeState>>,
+    avisos_politica: Mutex<std::collections::HashSet<(RunId, u64)>>,
     pub(crate) session_redirects: RwLock<HashMap<SessionId, SessionId>>,
     pub(crate) runs_loaded: AtomicBool,
     pub(crate) runs_load_lock: tokio::sync::Mutex<()>,
@@ -515,14 +540,19 @@ pub(crate) struct SessionServiceInner {
     pub(crate) profile_adapter_overrides: RwLock<HashMap<String, AdapterFactory>>,
     pub(crate) round_timeout_override: RwLock<Option<Duration>>,
     pub(crate) attention_notice_override: RwLock<Option<(Duration, Duration)>>,
+    pub(crate) idle_worker_notice_override: RwLock<Option<Duration>>,
+    pub(crate) close_approved_after_override: RwLock<Option<Duration>>,
     pub(crate) reviewer_retry_override: RwLock<Option<(Duration, Duration)>>,
+    pub(crate) checks_retry_override: RwLock<Option<Duration>>,
     reviewer_wait_intervals: Mutex<HashMap<TaskId, Vec<PauseInterval>>>,
+    reviewer_wait_caps: Mutex<WaitCaps>,
     pub(crate) approval_timeout_override: RwLock<Option<Duration>>,
     pub(crate) sandbox_exec_override: RwLock<Option<PathBuf>>,
     pub(crate) approvals: ApprovalQueue,
 }
 
 type PauseInterval = (DateTime<Utc>, Option<DateTime<Utc>>);
+type WaitCaps = HashMap<(TaskId, DateTime<Utc>), DateTime<Utc>>;
 
 fn merge_pause_intervals(mut intervals: Vec<PauseInterval>) -> Vec<PauseInterval> {
     intervals.sort_by_key(|interval| interval.0);
@@ -546,10 +576,15 @@ pub(crate) struct ReviewerWaitGuard {
     inner: Arc<SessionServiceInner>,
     task_id: TaskId,
     start: DateTime<Utc>,
+    max_end: Option<DateTime<Utc>>,
 }
 
 impl Drop for ReviewerWaitGuard {
     fn drop(&mut self) {
+        let end = match self.max_end {
+            Some(cap) => self.inner.clock.now().min(cap),
+            None => self.inner.clock.now(),
+        };
         let mut intervals = self
             .inner
             .reviewer_wait_intervals
@@ -561,7 +596,7 @@ impl Drop for ReviewerWaitGuard {
                 .rev()
                 .find(|entry| entry.0 == self.start && entry.1.is_none())
         {
-            entry.1 = Some(self.inner.clock.now());
+            entry.1 = Some(end);
         }
     }
 }
@@ -619,6 +654,7 @@ impl SessionService {
                 token_index: Arc::new(RwLock::new(HashMap::new())),
                 run_workers: RwLock::new(HashMap::new()),
                 runs: RwLock::new(HashMap::new()),
+                avisos_politica: Mutex::new(std::collections::HashSet::new()),
                 session_redirects: RwLock::new(HashMap::new()),
                 runs_loaded: AtomicBool::new(false),
                 runs_load_lock: tokio::sync::Mutex::new(()),
@@ -633,8 +669,12 @@ impl SessionService {
                 profile_adapter_overrides: RwLock::new(HashMap::new()),
                 round_timeout_override: RwLock::new(None),
                 attention_notice_override: RwLock::new(None),
+                idle_worker_notice_override: RwLock::new(None),
+                close_approved_after_override: RwLock::new(None),
                 reviewer_retry_override: RwLock::new(None),
+                checks_retry_override: RwLock::new(None),
                 reviewer_wait_intervals: Mutex::new(HashMap::new()),
+                reviewer_wait_caps: Mutex::new(HashMap::new()),
                 approval_timeout_override: RwLock::new(None),
                 sandbox_exec_override: RwLock::new(None),
                 approvals: ApprovalQueue::default(),
@@ -655,6 +695,30 @@ impl SessionService {
             inner: Arc::clone(&self.inner),
             task_id: task_id.clone(),
             start,
+            max_end: None,
+        }
+    }
+
+    pub(crate) fn approval_wait(&self, task_id: &TaskId) -> ReviewerWaitGuard {
+        let start = self.inner.clock.now();
+        let cap = start + crate::approvals::APPROVAL_WAIT_MAX_DURATION;
+        self.inner
+            .reviewer_wait_intervals
+            .lock()
+            .expect("reviewer_wait_intervals mutex poisoned")
+            .entry(task_id.clone())
+            .or_default()
+            .push((start, None));
+        self.inner
+            .reviewer_wait_caps
+            .lock()
+            .expect("reviewer_wait_caps mutex poisoned")
+            .insert((task_id.clone(), start), cap);
+        ReviewerWaitGuard {
+            inner: Arc::clone(&self.inner),
+            task_id: task_id.clone(),
+            start,
+            max_end: Some(cap),
         }
     }
 
@@ -664,6 +728,11 @@ impl SessionService {
             .lock()
             .expect("reviewer_wait_intervals mutex poisoned")
             .remove(task_id);
+        self.inner
+            .reviewer_wait_caps
+            .lock()
+            .expect("reviewer_wait_caps mutex poisoned")
+            .retain(|(tid, _), _| tid != task_id);
     }
 
     pub(crate) fn guardrail_pause_intervals(
@@ -672,6 +741,12 @@ impl SessionService {
         task_id: &TaskId,
     ) -> Vec<PauseInterval> {
         let mut intervals = self.run_pause_intervals(run_id);
+        let caps = self
+            .inner
+            .reviewer_wait_caps
+            .lock()
+            .expect("reviewer_wait_caps mutex poisoned")
+            .clone();
         if let Some(wait) = self
             .inner
             .reviewer_wait_intervals
@@ -679,7 +754,16 @@ impl SessionService {
             .expect("reviewer_wait_intervals mutex poisoned")
             .get(task_id)
         {
-            intervals.extend_from_slice(wait);
+            for &(start, end_opt) in wait {
+                let cap = caps.get(&(task_id.clone(), start)).copied();
+                let effective_end = match (end_opt, cap) {
+                    (Some(end), Some(c)) => Some(end.min(c)),
+                    (Some(end), None) => Some(end),
+                    (None, Some(c)) => Some(c),
+                    (None, None) => None,
+                };
+                intervals.push((start, effective_end));
+            }
         }
         merge_pause_intervals(intervals)
     }
@@ -766,12 +850,57 @@ impl SessionService {
     }
 
     #[doc(hidden)]
+    pub fn set_idle_worker_notice_override(&self, timeout: Duration) {
+        *self
+            .inner
+            .idle_worker_notice_override
+            .write()
+            .expect("idle notice lock poisoned") = Some(timeout);
+    }
+
+    #[doc(hidden)]
+    pub fn set_close_approved_after_override(&self, timeout: Duration) {
+        *self
+            .inner
+            .close_approved_after_override
+            .write()
+            .expect("close_approved_after_override rwlock poisoned") = Some(timeout);
+    }
+
+    pub(crate) fn notify_run_close_approved_reevaluate(&self, run_id: &RunId) {
+        let workers: Vec<Arc<SessionEntry>> = {
+            let entries = self.inner.entries.read().expect("entries rwlock poisoned");
+            entries
+                .values()
+                .filter(|e| {
+                    e.role == SessionRole::Worker
+                        && e.run_id.as_ref() == Some(run_id)
+                        && !e.is_exited()
+                })
+                .cloned()
+                .collect()
+        };
+        for entry in workers {
+            let _ = entry.cmd_tx.send(SessionSignal::ReevaluateCloseApproved);
+        }
+    }
+
+    #[doc(hidden)]
     pub fn set_reviewer_retry_override(&self, interval: Duration, timeout: Duration) {
         *self
             .inner
             .reviewer_retry_override
             .write()
             .expect("reviewer_retry_override rwlock poisoned") = Some((interval, timeout));
+    }
+
+    #[doc(hidden)]
+    pub fn set_checks_retry_override(&self, interval: Duration) {
+        *self
+            .inner
+            .checks_retry_override
+            .write()
+            .expect("checks_retry_override rwlock poisoned") = Some(interval);
     }
 
     /// Sobe uma nova sessão conforme `SessionSpawnParams`, materializa arquivos do adapter
@@ -856,7 +985,7 @@ impl SessionService {
         detector_override: Option<Box<dyn StateDetector>>,
         lead_session_id: Option<SessionId>,
         initial_prompt: Option<String>,
-        config_fallback_dir: Option<&Path>,
+        config_dir: Option<&Path>,
         run_id_override: Option<RunId>,
         native_session_id_override: Option<String>,
         // Base de um worktree recém-criado, ainda não registrada na task.
@@ -873,6 +1002,11 @@ impl SessionService {
                 "workdir '{}' não é um diretório válido",
                 params.workdir.display()
             )));
+        }
+        if params.no_sandbox && params.role != SessionRole::Lead {
+            return Err(SessionError::InvalidParams(
+                "no_sandbox só é permitido para sessões lead".to_string(),
+            ));
         }
 
         let session_id = match params.session_id {
@@ -904,7 +1038,17 @@ impl SessionService {
             )));
         }
 
-        let config = load_config_with_fallback(&params.workdir, config_fallback_dir)?;
+        let config = load_session_config(&params.workdir, config_dir)?;
+        let config = if let Some(ref rid) = run_id {
+            if is_new_lead_run {
+                let project_root = config_dir.unwrap_or(&params.workdir);
+                let _ =
+                    crate::runs::playbook_da_run(&self.inner.data_dir, rid, project_root, true)?;
+            }
+            crate::runs::config_da_run(&self.inner.data_dir, rid, config, is_new_lead_run)?
+        } else {
+            config
+        };
         let command_policy =
             CommandPolicy::compile(&config.policy).map_err(SessionError::SpawnFailed)?;
         let profile = config.agents.get(&params.profile).ok_or_else(|| {
@@ -922,6 +1066,80 @@ impl SessionService {
             octryx_adapters::profile_model_args(&*adapter, profile, &params.extra_args)
                 .map_err(map_adapter_err)?;
         extra_args.extend(params.extra_args.iter().cloned());
+
+        let pre_inherited_env = build_inherited_env(&params.env);
+        let pre_home = effective_home(&pre_inherited_env, &params.workdir);
+        let sandbox_exec = self
+            .inner
+            .sandbox_exec_override
+            .read()
+            .expect("sandbox_exec_override rwlock poisoned")
+            .clone()
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "linux") {
+                    default_launcher_path()
+                } else {
+                    PathBuf::from(DEFAULT_SANDBOX_EXEC)
+                }
+            });
+        let (sandbox_plan, sandbox_exec_path, lead_git) = match params.role {
+            SessionRole::Lead => {
+                if params.no_sandbox
+                    || config.policy.lead_sandbox == octryx_core::LeadSandboxMode::None
+                {
+                    let selected = resolve_lead_sandbox(
+                        config.policy.lead_sandbox,
+                        params.no_sandbox,
+                        platform(),
+                        &sandbox_exec,
+                    )
+                    .map_err(SessionError::SpawnFailed)?;
+                    (selected.info, selected.exec_path, None)
+                } else if adapter.id() == "codex"
+                    && let Err(reason) = octryx_adapters::codex_lead_uses_octryx_sandbox(
+                        config.policy.codex_lead_sandbox,
+                        &extra_args,
+                    )
+                {
+                    (
+                        SessionSandbox {
+                            kind: SessionSandboxKind::Harness,
+                            reason: Some(reason),
+                        },
+                        None,
+                        None,
+                    )
+                } else {
+                    let selected = resolve_lead_sandbox(
+                        config.policy.lead_sandbox,
+                        params.no_sandbox,
+                        platform(),
+                        &sandbox_exec,
+                    )
+                    .map_err(SessionError::SpawnFailed)?;
+                    let lead_git = lead_git_dirs(&params.workdir);
+                    validate_lead_sandbox_workdir(&params.workdir, &pre_home, lead_git.as_ref())
+                        .map_err(SessionError::SpawnFailed)?;
+                    (selected.info, selected.exec_path, lead_git)
+                }
+            }
+            SessionRole::Worker => {
+                let selected =
+                    resolve_worker_sandbox(config.policy.worker_sandbox, platform(), &sandbox_exec)
+                        .map_err(SessionError::SpawnFailed)?;
+                (selected.info, selected.exec_path, None)
+            }
+            SessionRole::Reviewer => (
+                SessionSandbox {
+                    kind: SessionSandboxKind::None,
+                    reason: None,
+                },
+                None,
+                None,
+            ),
+        };
+        let lead_sandbox_active = params.role == SessionRole::Lead && sandbox_exec_path.is_some();
+
         let session_dir = self
             .inner
             .data_dir
@@ -965,9 +1183,11 @@ impl SessionService {
         );
         spec.native_session_id = native_session_id.clone();
         spec.mcp_timeout_secs = config.mcp.server_timeout_seconds;
+        spec.approval_timeout_seconds = config.policy.approval_timeout_seconds;
         spec.extra_args = extra_args;
         spec.managed_worktree = params.managed_worktree;
         spec.codex_lead_sandbox = config.policy.codex_lead_sandbox;
+        spec.lead_sandbox_active = lead_sandbox_active;
 
         let mut plan = match adapter.prepare(&spec) {
             Ok(plan) => plan,
@@ -978,6 +1198,11 @@ impl SessionService {
         };
         if !profile.command.is_empty() && adapter.id() != "pty-generic" {
             plan.program = profile.command.clone();
+        }
+        if sandbox_exec_path.is_some()
+            && matches!(params.role, SessionRole::Lead | SessionRole::Worker)
+        {
+            adapter.adapt_plan_for_os_sandbox(&mut plan);
         }
 
         if let Err(err) = materialize(&plan, &spec) {
@@ -1032,123 +1257,186 @@ impl SessionService {
         let mut inherited_env = build_inherited_env(&params.env);
         let env_keys: Vec<String> = env_map.keys().cloned().collect();
 
-        let mut sandbox_plan = SessionSandbox {
-            kind: SessionSandboxKind::None,
-            reason: None,
+        // Worktree criado com `--no-checkout` (árvore com filtro): falta o checkout inicial.
+        let mut checkout_pendente = if params.role == SessionRole::Worker
+            && params.managed_worktree
+            && new_base_commit.is_some()
+        {
+            match crate::git_safe::checkout_pendente(&params.workdir) {
+                Ok(pendente) => pendente,
+                Err(error) => {
+                    let _ = cleanup(&plan, &spec);
+                    let _ = fs::remove_dir_all(&session_dir);
+                    return Err(SessionError::SpawnFailed(error));
+                }
+            }
+        } else {
+            false
         };
         let mut sandbox_profile_path = None;
-        if params.role == SessionRole::Worker {
-            let sandbox_exec = self
-                .inner
-                .sandbox_exec_override
-                .read()
-                .expect("sandbox_exec_override rwlock poisoned")
-                .clone()
-                .unwrap_or_else(|| {
-                    if cfg!(target_os = "linux") {
-                        default_launcher_path()
-                    } else {
-                        PathBuf::from(DEFAULT_SANDBOX_EXEC)
+        if let Some(exec_path) = sandbox_exec_path.as_deref()
+            && matches!(params.role, SessionRole::Lead | SessionRole::Worker)
+        {
+            let sandbox_kind = match params.role {
+                SessionRole::Lead => SandboxKind::Lead,
+                SessionRole::Worker => SandboxKind::Worker,
+                SessionRole::Reviewer => SandboxKind::Reviewer,
+            };
+            if sandbox_kind == SandboxKind::Worker {
+                let git_env = git_sandbox_env(&env_map);
+                env_map.extend(git_env.clone());
+                inherited_env.extend(git_env);
+            }
+            // O HOME vem do ambiente pedido para a sessão; sem ele, do ambiente herdado do
+            // daemon (o mesmo que o PTY recebe). Só sem nenhum dos dois cai no workdir.
+            let mut home_env = inherited_env.clone();
+            home_env.extend(env_map.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let home = effective_home(&home_env, &params.workdir);
+            if !home_env.contains_key("HOME") {
+                warn!(session = %session_id, workdir = %params.workdir.display(), "HOME ausente no ambiente efetivo da sessão; usando workdir como base sem permissões adicionais");
+            }
+            let git = (sandbox_kind == SandboxKind::Worker)
+                .then(|| worker_git_write_set(&params.workdir, allowed_ref.as_deref()))
+                .flatten();
+            #[cfg(target_os = "linux")]
+            if sandbox_kind == SandboxKind::Worker
+                && let Some(git) = git.as_ref().filter(|g| !g.unmanaged)
+            {
+                let parent = git.branch.rsplit_once('/').map_or("", |(parent, _)| parent);
+                let common = if git.common_dir.is_absolute() {
+                    git.common_dir.clone()
+                } else {
+                    params.workdir.join(&git.common_dir)
+                };
+                for path in [
+                    common.join("refs/heads").join(parent),
+                    common.join("logs/refs/heads").join(parent),
+                ] {
+                    if let Err(error) = fs::create_dir_all(&path) {
+                        let _ = cleanup(&plan, &spec);
+                        let _ = fs::remove_dir_all(&session_dir);
+                        return Err(SessionError::SpawnFailed(format!(
+                            "falha ao criar pasta de ref Git '{}': {error}",
+                            path.display()
+                        )));
                     }
-                });
-            let selected = match resolve_worker_sandbox(
-                config.policy.worker_sandbox,
-                platform(),
-                &sandbox_exec,
-            ) {
-                Ok(plan) => plan,
+                }
+            }
+            let mut extra_writable = profile.sandbox_writable.clone();
+            if sandbox_kind == SandboxKind::Lead {
+                extra_writable.extend(config.policy.lead_writable.iter().cloned());
+            }
+            let sandbox_spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
+                kind: sandbox_kind,
+                workdir: &params.workdir,
+                git,
+                lead_git,
+                home: &home,
+                tmpdir: home_env.get("TMPDIR").map(Path::new),
+                adapter: Some(&*adapter),
+                extra_writable: &extra_writable,
+                deny_read: match sandbox_kind {
+                    SandboxKind::Lead => &[],
+                    SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => {
+                        &config.policy.sandbox_deny_read
+                    }
+                },
+                allow_read: match sandbox_kind {
+                    SandboxKind::Lead => &[],
+                    SandboxKind::Worker | SandboxKind::Reviewer | SandboxKind::Checks => {
+                        &config.policy.sandbox_allow_read
+                    }
+                },
+                deny_network: false,
+                data_dir: &self.inner.data_dir,
+            });
+            let profile_path = match if sandbox_plan.kind == SessionSandboxKind::LinuxLandlock {
+                write_rules(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
+            } else {
+                write_profile(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
+            } {
+                Ok(path) => path,
                 Err(error) => {
                     let _ = cleanup(&plan, &spec);
                     let _ = fs::remove_dir_all(&session_dir);
                     return Err(SessionError::SpawnFailed(error));
                 }
             };
-            if let Some(exec_path) = selected.exec_path.as_deref() {
-                let git_env = git_sandbox_env(&env_map);
-                env_map.extend(git_env.clone());
-                inherited_env.extend(git_env);
-                // O HOME do worker vem do ambiente pedido para a sessão; sem ele, do ambiente
-                // herdado do daemon (o mesmo que o PTY recebe). Só sem nenhum dos dois cai no workdir.
-                let mut home_env = inherited_env.clone();
-                home_env.extend(env_map.iter().map(|(k, v)| (k.clone(), v.clone())));
-                let home = effective_home(&home_env, &params.workdir);
-                if !home_env.contains_key("HOME") {
-                    warn!(session = %session_id, workdir = %params.workdir.display(), "HOME ausente no ambiente efetivo do worker; usando workdir como base sem permissões adicionais");
-                }
-                let git = worker_git_write_set(&params.workdir, allowed_ref.as_deref());
-                #[cfg(target_os = "linux")]
-                if let Some(git) = git.as_ref().filter(|g| !g.unmanaged) {
-                    let parent = git.branch.rsplit_once('/').map_or("", |(parent, _)| parent);
-                    let common = if git.common_dir.is_absolute() {
-                        git.common_dir.clone()
-                    } else {
-                        params.workdir.join(&git.common_dir)
-                    };
-                    for path in [
-                        common.join("refs/heads").join(parent),
-                        common.join("logs/refs/heads").join(parent),
-                    ] {
-                        if let Err(error) = fs::create_dir_all(&path) {
-                            let _ = cleanup(&plan, &spec);
-                            let _ = fs::remove_dir_all(&session_dir);
-                            return Err(SessionError::SpawnFailed(format!(
-                                "falha ao criar pasta de ref Git '{}': {error}",
-                                path.display()
-                            )));
-                        }
-                    }
-                }
-                let sandbox_spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
-                    kind: SandboxKind::Worker,
-                    workdir: &params.workdir,
-                    git,
-                    home: &home,
-                    tmpdir: home_env.get("TMPDIR").map(Path::new),
-                    adapter: Some(&*adapter),
-                    extra_writable: &profile.sandbox_writable,
-                    deny_read: &config.policy.sandbox_deny_read,
-                    allow_read: &config.policy.sandbox_allow_read,
-                    deny_network: false,
-                    data_dir: &self.inner.data_dir,
-                });
-                let profile_path = match if selected.info.kind == SessionSandboxKind::LinuxLandlock
-                {
-                    write_rules(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
-                } else {
-                    write_profile(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
-                } {
-                    Ok(path) => path,
-                    Err(error) => {
-                        let _ = cleanup(&plan, &spec);
-                        let _ = fs::remove_dir_all(&session_dir);
-                        return Err(SessionError::SpawnFailed(error));
-                    }
-                };
-                adapter.adapt_plan_for_os_sandbox(&mut plan);
-                let resolved = resolve_program_for_wrapper(
-                    &plan.program,
+            let resolved = resolve_program_for_wrapper(
+                &plan.program,
+                plan.env
+                    .get("PATH")
+                    .or_else(|| home_env.get("PATH"))
+                    .map(String::as_str),
+            );
+            if checkout_pendente {
+                // Mesmo perfil do worker: o filtro roda confinado, com a configuração do repositório.
+                let git_bin = resolve_program_for_wrapper(
+                    "git",
                     plan.env
                         .get("PATH")
                         .or_else(|| home_env.get("PATH"))
                         .map(String::as_str),
                 );
-                let (program, args) = if selected.info.kind == SessionSandboxKind::LinuxLandlock {
-                    let mut args = vec![
-                        "--rules".to_string(),
-                        profile_path.display().to_string(),
-                        "--".to_string(),
-                        resolved,
-                    ];
-                    args.extend(plan.args.iter().cloned());
-                    (exec_path.display().to_string(), args)
-                } else {
-                    apply_sandbox_exec(exec_path, &profile_path, &resolved, &plan.args)
+                let landlock = sandbox_plan.kind == SessionSandboxKind::LinuxLandlock;
+                let (exec_owned, profile_owned) = (exec_path.to_path_buf(), profile_path.clone());
+                let wrap = move |git_args: Vec<String>| {
+                    if landlock {
+                        let mut wrapped = vec![
+                            "--rules".to_string(),
+                            profile_owned.display().to_string(),
+                            "--".to_string(),
+                            git_bin.clone(),
+                        ];
+                        wrapped.extend(git_args);
+                        (exec_owned.display().to_string(), wrapped)
+                    } else {
+                        apply_sandbox_exec(&exec_owned, &profile_owned, &git_bin, &git_args)
+                    }
                 };
-                plan.program = program;
-                plan.args = args;
-                sandbox_profile_path = Some(profile_path);
+                if let Err(error) = run_checkout_inicial(
+                    &params.workdir,
+                    checkout_env(&inherited_env, &env_map),
+                    wrap,
+                )
+                .await
+                {
+                    remove_profile(Some(&profile_path));
+                    let _ = cleanup(&plan, &spec);
+                    let _ = fs::remove_dir_all(&session_dir);
+                    return Err(SessionError::SpawnFailed(error));
+                }
+                checkout_pendente = false;
             }
-            sandbox_plan = selected.info;
+            let (program, args) = if sandbox_plan.kind == SessionSandboxKind::LinuxLandlock {
+                let mut args = vec![
+                    "--rules".to_string(),
+                    profile_path.display().to_string(),
+                    "--".to_string(),
+                    resolved,
+                ];
+                args.extend(plan.args.iter().cloned());
+                (exec_path.display().to_string(), args)
+            } else {
+                apply_sandbox_exec(exec_path, &profile_path, &resolved, &plan.args)
+            };
+            plan.program = program;
+            plan.args = args;
+            sandbox_profile_path = Some(profile_path);
+        }
+        if checkout_pendente {
+            // `worker_sandbox = "none"`: sem sandbox, só com o prazo.
+            if let Err(error) = run_checkout_inicial(
+                &params.workdir,
+                checkout_env(&inherited_env, &env_map),
+                |args| ("git".to_string(), args),
+            )
+            .await
+            {
+                let _ = cleanup(&plan, &spec);
+                let _ = fs::remove_dir_all(&session_dir);
+                return Err(SessionError::SpawnFailed(error));
+            }
         }
         let sanitized_args: Vec<String> = plan
             .args
@@ -1225,6 +1513,8 @@ impl SessionService {
 
         let wait_for_events_timeout =
             Duration::from_secs(u64::from(config.mcp.wait_for_events_timeout_seconds.max(1)));
+        let close_approved_after = (config.run.close_approved_after_minutes > 0)
+            .then(|| Duration::from_secs(u64::from(config.run.close_approved_after_minutes) * 60));
         let accepts_input_while_busy = adapter.accepts_input_while_busy();
         let entry = Arc::new(SessionEntry {
             id: session_id.clone(),
@@ -1239,17 +1529,21 @@ impl SessionService {
             accepts_input_while_busy,
             trust_entries_to_forget,
             trust_record_path: trust_record_path(&self.inner.data_dir, &session_id),
-            config_fallback_dir: config_fallback_dir.map(Path::to_path_buf),
+            config_dir: config_dir.map(Path::to_path_buf),
+            config_protegida: config.clone(),
             managed_hooks_dir: managed_hooks_dir.clone(),
             sandbox_profile_path: sandbox_profile_path.clone(),
             inherited_env,
             policy: command_policy,
             notify: config.notify.clone(),
             approval_timeout: Duration::from_secs(config.policy.approval_timeout_seconds.max(1)),
+            close_approved_after,
             guardrails: config.guardrails.clone(),
             wait_for_events_timeout,
             recent_message_ts: Mutex::new(VecDeque::new()),
             active_waiters: Mutex::new(Vec::new()),
+            pending_lead_questions: Mutex::new(Vec::new()),
+            auto_submit_in_progress: Arc::new(AtomicU64::new(0)),
             next_waiter_id: AtomicU64::new(1),
             cmd_tx,
             state_watch_tx,
@@ -1312,12 +1606,47 @@ impl SessionService {
             }
         };
 
+        let approved_stream = if params.role == SessionRole::Worker
+            && close_approved_after.is_some()
+            && let Some(ref tid) = params.task_id
+        {
+            let approved_filter = SubjectFilter::parse(&format!("tasks.{tid}.approved"))
+                .map_err(|err| SessionError::SpawnFailed(err.to_string()))?;
+            match self.inner.bus.subscribe(approved_filter, None).await {
+                Ok(stream) => Some(stream),
+                Err(err) => {
+                    self.inner
+                        .entries
+                        .write()
+                        .expect("entries rwlock poisoned")
+                        .remove(&session_id);
+                    self.inner
+                        .token_index
+                        .write()
+                        .expect("token_index rwlock poisoned")
+                        .remove(&token);
+                    let _ = cleanup(&plan, &spec);
+                    if let Some(ref hooks_dir) = managed_hooks_dir {
+                        self.cleanup_reference_transaction_hook_if_unused(hooks_dir, &session_id);
+                    }
+                    if spec.session_dir.exists() {
+                        let _ = fs::remove_dir_all(&spec.session_dir);
+                    }
+                    remove_profile(sandbox_profile_path.as_deref());
+                    return Err(err.into());
+                }
+            }
+        } else {
+            None
+        };
+
         let supervisor_handle = tokio::spawn(run_session_supervisor(
             Arc::clone(&entry),
             detector,
             startup_policy,
             initial_prompt,
             msg_stream,
+            approved_stream,
             ready_rx,
             cmd_rx,
             Arc::clone(&self.inner.bus),
@@ -1354,6 +1683,7 @@ impl SessionService {
                         lead_profile: params.profile.clone(),
                         workdir: params.workdir.clone(),
                         managed_worktree: params.managed_worktree,
+                        lead_no_sandbox: params.no_sandbox,
                         worker_sessions: Vec::new(),
                         all_sessions: vec![session_id.clone()],
                         manifest: None,
@@ -1433,6 +1763,7 @@ impl SessionService {
                 profile: params.profile.clone(),
                 workdir: params.workdir.clone(),
                 managed_worktree: params.managed_worktree,
+                lead_no_sandbox: params.no_sandbox,
             };
             if let Err(err) = publish_run_event(
                 &*self.inner.bus,
@@ -1452,12 +1783,18 @@ impl SessionService {
         }
 
         let _ = ready_tx.send(());
+        if let Err(err) = self.avisar_politica(&entry).await {
+            warn!(session = %session_id, error = %err, "falha ao avisar mudança de política");
+        }
 
         if should_start_assigned_task && let Some(ref tid) = params.task_id {
             let core =
                 CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
             core.start_task(tid.clone(), None).await?;
-            let cfg = load_config_with_fallback(&params.workdir, config_fallback_dir)?;
+            let cfg = crate::runs::aplicar_config_protegida(
+                load_session_config(&params.workdir, config_dir)?,
+                &config,
+            );
             self.on_round_resumed(&session_id, tid, &cfg);
         }
 
@@ -1574,9 +1911,7 @@ impl SessionService {
                 if live.native_session_id.is_some() {
                     item.native_session_id = live.native_session_id.clone();
                 }
-                if live.warning.is_some() {
-                    item.warning = live.warning.clone();
-                }
+                item.warning = live.warning.clone();
             }
         }
         Ok(items)
@@ -2022,13 +2357,8 @@ impl SessionService {
             entry.cancel_watchdog();
             entry.set_end_reason_if_unset("stop_all");
             stopped_sessions.push(entry.id.as_str().to_string());
-            if fallback_notify.is_none()
-                && let Ok(cfg) = load_config_with_fallback(
-                    &entry.spec.workdir,
-                    entry.config_fallback_dir.as_deref(),
-                )
-            {
-                fallback_notify = Some(cfg.notify);
+            if fallback_notify.is_none() {
+                fallback_notify = Some(entry.notify.clone());
             }
         }
 
@@ -2373,12 +2703,57 @@ impl SessionService {
 
         let mut allowed_file_tool = None;
         let decision = if is_pre_tool_use {
-            let decision_payload = entry
-                .policy
-                .evaluate_pre_tool_use(&raw_payload, Some(&params.token));
-            let task_id = {
+            let (_raw_cmd_preview, hook_workdir) =
+                crate::policy::extract_raw_command_and_workdir(&raw_payload);
+            let hook_cwd = hook_workdir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| entry.spec.workdir.clone());
+            let home = entry.inherited_env.get("HOME").map(PathBuf::from);
+            let mut temp_dirs = Vec::new();
+            if let Some(t) = entry.inherited_env.get("TMPDIR").filter(|s| !s.is_empty()) {
+                temp_dirs.push(PathBuf::from(t));
+            }
+            let std_tmp = std::env::temp_dir();
+            if !temp_dirs.iter().any(|p| p == &std_tmp) {
+                temp_dirs.push(std_tmp);
+            }
+            let slash_tmp = PathBuf::from("/tmp");
+            if !temp_dirs.iter().any(|p| p == &slash_tmp) {
+                temp_dirs.push(slash_tmp);
+            }
+            let (task_id, sandboxed) = {
                 let guard = entry.info.lock().expect("session info mutex poisoned");
-                guard.task_id.clone()
+                (
+                    guard.task_id.clone(),
+                    guard.sandbox.kind != SessionSandboxKind::None,
+                )
+            };
+            // A análise pode consultar o git: fora das threads que atendem o daemon.
+            let (decision_payload, targets, discards) = {
+                let entry = Arc::clone(&entry);
+                let payload = raw_payload.clone();
+                let token = params.token.clone();
+                tokio::task::spawn_blocking(move || {
+                    let ctx = crate::destructive::DestructiveContext {
+                        cwd: &hook_cwd,
+                        project_root: &entry.spec.workdir,
+                        home: home.as_deref(),
+                        temp_dirs: &temp_dirs,
+                        role: entry.role,
+                        sandboxed,
+                    };
+                    entry.policy.evaluate_pre_tool_use_with_destructive(
+                        &payload,
+                        Some(&token),
+                        &ctx,
+                        &crate::destructive::SystemGitProbe,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    SessionError::InvalidParams(format!("a análise do comando falhou: {err}"))
+                })?
             };
             publish_agent_event(
                 &*self.inner.bus,
@@ -2390,18 +2765,57 @@ impl SessionService {
             )
             .await?;
             let tool = decision_payload.tool.clone();
+            let task_id_undo = task_id.clone();
             let final_decision = if decision_payload.decision.action == HookAction::Ask {
+                let (raw_command, hook_workdir) =
+                    crate::policy::extract_raw_command_and_workdir(&raw_payload);
+                let workdir =
+                    hook_workdir.unwrap_or_else(|| entry.spec.workdir.display().to_string());
+                let (command, command_truncated) = crate::policy::sanitize_command_for_approval(
+                    &raw_command,
+                    Some(&params.token),
+                    crate::policy::MAX_APPROVAL_COMMAND_BYTES,
+                );
+                // Ferramenta, pasta e alvos vêm do agente: escapa controles de terminal antes de
+                // virarem pedido (que a notificação e `octryx approvals` mostram).
+                let visible = |raw: &str| {
+                    crate::policy::sanitize_command_for_approval(
+                        raw,
+                        Some(&params.token),
+                        crate::policy::MAX_APPROVAL_COMMAND_BYTES,
+                    )
+                    .0
+                };
                 self.request_hook_approval(
                     &entry,
-                    task_id,
-                    decision_payload.tool,
-                    decision_payload.summary,
-                    decision_payload.decision.rule,
+                    crate::approvals::HookAskContext {
+                        task_id,
+                        tool: visible(&decision_payload.tool),
+                        summary: decision_payload.summary,
+                        fingerprint: crate::policy::approval_fingerprint(&raw_payload),
+                        command,
+                        command_truncated,
+                        workdir: visible(&workdir),
+                        rule: decision_payload.decision.rule,
+                        targets: targets.iter().map(|t| visible(t)).collect(),
+                    },
                 )
                 .await?
             } else {
                 decision_payload.decision
             };
+            if discards
+                && final_decision.action == HookAction::Allow
+                && entry.policy.undo_checkpoints()
+            {
+                self.publish_undo_checkpoint(
+                    &entry,
+                    &raw_payload,
+                    &params.token,
+                    task_id_undo.as_ref(),
+                )
+                .await;
+            }
             if final_decision.action == HookAction::Allow && crate::policy::is_file_tool(&tool) {
                 allowed_file_tool = Some(tool);
             }
@@ -2421,6 +2835,61 @@ impl SessionService {
             state_change,
             decision,
         })
+    }
+
+    /// Cria o ponto de retorno do worktree antes de comando permitido que apaga e publica
+    /// `undo_checkpoint`. Falha ou demora acima de 5 s só gera `warn!`: o comando segue.
+    async fn publish_undo_checkpoint(
+        &self,
+        entry: &Arc<SessionEntry>,
+        raw_payload: &Value,
+        token: &str,
+        task_id: Option<&octryx_core::TaskId>,
+    ) {
+        let (raw_command, _) = crate::policy::extract_raw_command_and_workdir(raw_payload);
+        let (command, _) = crate::policy::sanitize_command_for_approval(
+            &raw_command,
+            Some(token),
+            crate::policy::MAX_APPROVAL_COMMAND_BYTES,
+        );
+        let workdir = entry.spec.workdir.clone();
+        let session = entry.id.as_str().to_string();
+        let masked = command.clone();
+        let deadline = std::time::Instant::now() + UNDO_CHECKPOINT_TIMEOUT;
+        let result = tokio::task::spawn_blocking(move || {
+            crate::runs::create_undo_checkpoint(&workdir, &session, &masked, deadline)
+        })
+        .await;
+        let ref_name = match result {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
+                warn!(session = %entry.id, %err, "checkpoint de desfazer falhou; o comando segue");
+                return;
+            }
+            Err(err) => {
+                warn!(session = %entry.id, %err, "checkpoint de desfazer falhou; o comando segue");
+                return;
+            }
+        };
+        let now = self.inner.clock.now();
+        let payload = octryx_core::api::AgentUndoCheckpointPayload {
+            ref_name,
+            command: command.chars().take(200).collect(),
+            at: now,
+        };
+        if let Err(err) = publish_agent_event(
+            &*self.inner.bus,
+            &entry.id,
+            "undo_checkpoint",
+            task_id,
+            now,
+            &payload,
+        )
+        .await
+        {
+            warn!(session = %entry.id, %err, "falha ao publicar undo_checkpoint");
+        }
     }
 
     /// Encaminha um evento de hook autenticado por token para o detector da sessão.
@@ -2484,6 +2953,11 @@ impl SessionService {
         if task.run_id.is_none() {
             task.run_id = entry.run_id.clone();
         }
+        if let Some(base_ref) = task.requested_base_ref()
+            && crate::runs::is_git_repo(&entry.spec.workdir)
+        {
+            validate_base_ref_in_repo(&entry.spec.workdir, base_ref)?;
+        }
 
         let requester = Participant::Agent(entry.id.as_str().to_string());
         let core =
@@ -2500,6 +2974,139 @@ impl SessionService {
         }))
     }
 
+    /// `agent.task_update_base`: atualiza a base dos diffs de uma task após merge ou rebase.
+    pub async fn agent_task_update_base(
+        &self,
+        params: AgentTaskUpdateBaseParams,
+    ) -> Result<AgentTaskUpdateBaseResult, SessionError> {
+        let lead_entry = self.authenticate(&params.token)?;
+        ensure_role_allows(lead_entry.role, tools::UPDATE_TASK_BASE)?;
+        if let Some(ref rid) = lead_entry.run_id {
+            self.ensure_run_active(rid).await?;
+        }
+
+        let core =
+            CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
+        let task_state = core.get_task(&params.task_id).await?;
+        if task_state.run_id != lead_entry.run_id || lead_entry.run_id.is_none() {
+            return Err(SessionError::Forbidden(format!(
+                "task '{}' não pertence à run do lead",
+                params.task_id
+            )));
+        }
+        if !matches!(
+            task_state.status,
+            TaskStatus::Assigned | TaskStatus::InProgress | TaskStatus::ChangesRequested
+        ) {
+            return Err(SessionError::InvalidParams(format!(
+                "task '{}' está no estado {:?}; a base só pode ser atualizada em ASSIGNED, IN_PROGRESS ou CHANGES_REQUESTED",
+                params.task_id, task_state.status
+            )));
+        }
+
+        let Some(Participant::Agent(owner)) = task_state.assignee.as_ref() else {
+            return Err(SessionError::InvalidParams(format!(
+                "task '{}' não possui worker atribuído para atualizar a base",
+                params.task_id
+            )));
+        };
+        let owner_id = SessionId::new(owner.clone()).map_err(|err| {
+            SessionError::InvalidParams(format!(
+                "responsável da task '{}' tem id inválido: {err}",
+                params.task_id
+            ))
+        })?;
+        let resolved_worker_id = self.resolve_latest_session_id(&owner_id);
+        let worker_entry = {
+            let entries = self.inner.entries.read().expect("entries rwlock poisoned");
+            entries
+                .get(&resolved_worker_id)
+                .cloned()
+                .or_else(|| entries.get(&owner_id).cloned())
+        }
+        .ok_or_else(|| {
+            SessionError::InvalidParams(format!(
+                "sessão worker '{resolved_worker_id}' da task '{}' não encontrada",
+                params.task_id
+            ))
+        })?;
+        let worker_workdir = worker_entry.spec.workdir.clone();
+        if !worker_workdir.is_dir() || !worker_workdir.join(".git").exists() {
+            return Err(SessionError::InvalidParams(format!(
+                "worktree '{}' do worker '{}' não é um repositório git válido",
+                worker_workdir.display(),
+                worker_entry.id
+            )));
+        }
+
+        let lead_workdir = lead_entry.spec.workdir.clone();
+        let new_base = validate_base_ref_in_repo(&lead_workdir, &params.base_ref)?;
+        if !git_is_ancestor(&worker_workdir, &new_base, "HEAD")? {
+            return Err(SessionError::InvalidParams(format!(
+                "base '{new_base}' (de '{}') não é ancestral do HEAD do worktree do worker '{}'",
+                params.base_ref,
+                worker_workdir.display()
+            )));
+        }
+
+        let reachable_from_lead_head = git_is_ancestor(&lead_workdir, &new_base, "HEAD")?;
+        if !reachable_from_lead_head {
+            let mut excluded_refs = vec![
+                format!("refs/heads/octryx/{owner_id}"),
+                format!("refs/heads/octryx/{}", worker_entry.id),
+            ];
+            if let Some(worker_branch) = git_symbolic_head_ref(&worker_workdir)
+                && !excluded_refs.contains(&worker_branch)
+            {
+                excluded_refs.push(worker_branch);
+            }
+            if !git_reachable_from_other_ref(&lead_workdir, &new_base, &excluded_refs)? {
+                return Err(SessionError::InvalidParams(format!(
+                    "base '{new_base}' (de '{}') não é alcançável pelo HEAD do lead nem por uma ref que não seja a branch do próprio worker",
+                    params.base_ref
+                )));
+            }
+        }
+
+        let requester = Participant::Agent(lead_entry.id.as_str().to_string());
+        let (updated, previous_base_commit, seq) = core
+            .update_task_base(
+                params.task_id.clone(),
+                new_base.clone(),
+                params.base_ref,
+                requester,
+            )
+            .await?;
+
+        if let Some(contract) = updated.contract_on_base() {
+            prepare_worktree_task_files(&worker_workdir, &contract)?;
+        }
+
+        let prev_label = previous_base_commit.as_deref().unwrap_or("(nenhuma)");
+        self.publish_runtime_message(
+            &worker_entry.id,
+            Some(&params.task_id),
+            format!(
+                "[octryx] A base dos diffs da task {} foi atualizada de {} para {} (pedido por {}). O contrato em .octryx/task.json foi atualizado.",
+                params.task_id, prev_label, new_base, lead_entry.id
+            ),
+        )
+        .await;
+
+        let unread = self
+            .report_unread_with_piggyback(&lead_entry, &inbox_consumer_name(&lead_entry.id))
+            .await?;
+
+        Ok(AgentTaskUpdateBaseResult {
+            task_id: params.task_id,
+            previous_base_commit,
+            base_commit: new_base,
+            revision: updated.revision,
+            seq,
+            unread,
+        })
+    }
+
     /// `agent.spawn`: cria worktree gerenciado (I7), sobe worker com `managed_worktree: true`,
     /// registra o lead como pai (I3) e atribui `task_id` quando informado.
     pub async fn agent_spawn(
@@ -2513,7 +3120,13 @@ impl SessionService {
         }
 
         let lead_workdir = lead_entry.spec.workdir.clone();
-        let config = load_config_with_fallback(&lead_workdir, None)?;
+        self.avisar_politica(&lead_entry).await?;
+        let atual = load_session_config(&lead_workdir, None)?;
+        let config = if let Some(run_id) = &lead_entry.run_id {
+            crate::runs::config_da_run(&self.inner.data_dir, run_id, atual, false)?
+        } else {
+            crate::runs::aplicar_config_protegida(atual, &lead_entry.config_protegida)
+        };
         if !config.agents.contains_key(&params.profile) {
             return Err(SessionError::SpawnFailed(format!(
                 "perfil '{}' não encontrado em octryx.toml / padrões",
@@ -2670,6 +3283,7 @@ impl SessionService {
             cols,
             rows,
             managed_worktree: true,
+            no_sandbox: false,
         };
 
         if let Err(err) = self
@@ -2742,7 +3356,10 @@ impl SessionService {
                     return Err(err.into());
                 }
             }
-            let cfg = load_config_with_fallback(&worktree_path, Some(&lead_workdir))?;
+            let cfg = crate::runs::aplicar_config_protegida(
+                load_session_config(&worktree_path, Some(&lead_workdir))?,
+                &lead_entry.config_protegida,
+            );
             self.on_round_resumed(&worker_session_id, tid, &cfg);
         }
 
@@ -2854,8 +3471,46 @@ impl SessionService {
             )));
         }
 
-        let config =
-            load_config_with_fallback(&entry.spec.workdir, entry.config_fallback_dir.as_deref())?;
+        self.avisar_politica(&entry).await?;
+        let config = config_da_sessao(&self.inner.data_dir, &entry)?;
+
+        if let TaskSignal::Submitted { ref commit, .. } = params.signal {
+            let resolved = if entry.spec.workdir.join(".git").exists() {
+                resolve_commit_sha(&entry.spec.workdir, commit)?
+            } else if commit.trim().is_empty() {
+                return Err(SessionError::InvalidParams(
+                    "commit não pode ser vazio".to_string(),
+                ));
+            } else {
+                commit.trim().to_string()
+            };
+            if matches!(
+                task_state.status,
+                TaskStatus::Submitted | TaskStatus::Checking | TaskStatus::Reviewing
+            ) {
+                let events = core.list_task_events(&task_id).await?;
+                if events
+                    .iter()
+                    .rev()
+                    .find(|event| event.event_type == "submitted")
+                    .and_then(|event| event.payload.get("commit"))
+                    .and_then(|value| value.as_str())
+                    == Some(resolved.as_str())
+                {
+                    return Ok(TaskSignalResult {
+                        task_id,
+                        status: task_state.status,
+                        round: task_state.round,
+                        already_received: true,
+                    });
+                }
+            }
+            if task_state.status == TaskStatus::InProgress
+                && task_state.base_commit.as_deref() == Some(resolved.as_str())
+            {
+                return Err(SessionError::InvalidParams("não há trabalho entregue; faça o commit da mudança ou use blocked com o motivo".to_string()));
+            }
+        }
 
         if task_state.status == TaskStatus::InProgress
             && let Some(ref contract) = task_state.contract
@@ -2909,6 +3564,7 @@ impl SessionService {
                     task_id,
                     status: task_state.status,
                     round: task_state.round,
+                    already_received: false,
                 })
             }
             TaskSignal::Blocked { reason } => {
@@ -2933,6 +3589,7 @@ impl SessionService {
                     task_id,
                     status: next.status,
                     round: next.round,
+                    already_received: false,
                 })
             }
             TaskSignal::Submitted { commit, summary } => {
@@ -2951,7 +3608,6 @@ impl SessionService {
                     commit.trim().to_string()
                 };
 
-                entry.cancel_watchdog();
                 let (next, submitted_ev_id) = core
                     .submit_task(
                         task_id.clone(),
@@ -2960,6 +3616,7 @@ impl SessionService {
                         summary.clone(),
                     )
                     .await?;
+                entry.cancel_watchdog();
 
                 let reviewer_adapter_override = self
                     .inner
@@ -3014,6 +3671,7 @@ impl SessionService {
                     task_id,
                     status: next.status,
                     round: next.round,
+                    already_received: false,
                 })
             }
         }
@@ -3273,6 +3931,89 @@ impl SessionService {
         }
     }
 
+    pub(crate) async fn avisar_politica(&self, entry: &SessionEntry) -> Result<(), SessionError> {
+        use std::hash::{Hash, Hasher};
+        let Some(run_id) = &entry.run_id else {
+            return Ok(());
+        };
+        let atual = load_session_config(&entry.spec.workdir, entry.config_dir.as_deref())?;
+        let congelada =
+            crate::runs::config_da_run(&self.inner.data_dir, run_id, atual.clone(), false)?;
+        let chaves = crate::runs::chaves_protegidas_alteradas(&congelada, &atual)
+            .map_err(|e| SessionError::SpawnFailed(e.to_string()))?;
+        if chaves.is_empty() {
+            return Ok(());
+        }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&crate::runs::aplicar_config_protegida(
+            OctryxConfig::default(),
+            &atual,
+        ))
+        .map_err(|e| SessionError::SpawnFailed(e.to_string()))?
+        .hash(&mut hash);
+        let chave_aviso = (run_id.clone(), hash.finish());
+        let filtro = SubjectFilter::parse(&format!("runs.{run_id}.policy_changed"))
+            .map_err(|e| SessionError::InvalidParams(e.to_string()))?;
+        let anteriores = crate::runs::list_all_events_by_filter(&*self.inner.bus, &filtro).await?;
+        if anteriores
+            .iter()
+            .any(|evento| evento.payload["hash"].as_u64() == Some(chave_aviso.1))
+        {
+            return Ok(());
+        }
+        if !self
+            .inner
+            .avisos_politica
+            .lock()
+            .expect("avisos mutex")
+            .insert(chave_aviso.clone())
+        {
+            return Ok(());
+        }
+        let texto = format!(
+            "Mudanças ignoradas em {}. A run segue com a política anterior; o humano aplica com octryx policy apply.",
+            chaves.join(", ")
+        );
+        if let Err(err) = crate::runs::publish_run_event(
+            &*self.inner.bus,
+            run_id,
+            "policy_changed",
+            self.inner.clock.now(),
+            &serde_json::json!({"chaves":chaves, "hash":chave_aviso.1}),
+        )
+        .await
+        {
+            self.inner
+                .avisos_politica
+                .lock()
+                .expect("avisos mutex")
+                .remove(&chave_aviso);
+            return Err(err);
+        }
+        let lead = if entry.role == SessionRole::Lead {
+            Some(entry.id.clone())
+        } else {
+            self.inner
+                .runs
+                .read()
+                .expect("runs rwlock")
+                .get(run_id)
+                .map(|r| r.lead_session_id.clone())
+        };
+        if let Some(lead) = lead {
+            self.publish_runtime_message(&lead, None, format!("Política protegida, mudança ignorada, o humano foi avisado; proponha a alteração, não contorne. {texto}")).await;
+        }
+        let mut notify = entry.notify.clone();
+        notify.on.push("policy_changed".into());
+        dispatch_notification(
+            &notify,
+            "policy_changed",
+            "Octryx: política alterada",
+            texto,
+        );
+        Ok(())
+    }
+
     async fn publish_runtime_message(
         &self,
         recipient: &SessionId,
@@ -3426,7 +4167,48 @@ impl SessionService {
         }
         let sender = Participant::Agent(entry.id.as_str().to_string());
         let event = builder.build_with_source(sender, EventId::new(), now);
-        let published = self.inner.bus.publish(event.clone()).await?;
+        let tracks_question = params.expects_reply
+            && entry
+                .lead_session_id
+                .as_ref()
+                .is_some_and(|lead| dest == Participant::Agent(lead.to_string()));
+        if tracks_question {
+            entry
+                .pending_lead_questions
+                .lock()
+                .expect("questions mutex poisoned")
+                .push(event.id);
+        }
+        let published = match self.inner.bus.publish(event.clone()).await {
+            Ok(published) => published,
+            Err(err) => {
+                if tracks_question {
+                    entry
+                        .pending_lead_questions
+                        .lock()
+                        .expect("questions mutex poisoned")
+                        .retain(|id| *id != event.id);
+                }
+                return Err(err.into());
+            }
+        };
+        // Mensagem do lead ao worker também responde a pergunta pendente.
+        if let Participant::Agent(ref to) = dest
+            && let Ok(id) = SessionId::new(to.clone())
+            && let Some(worker) = self
+                .inner
+                .entries
+                .read()
+                .expect("entries rwlock poisoned")
+                .get(&id)
+            && worker.lead_session_id.as_ref() == Some(&entry.id)
+        {
+            worker
+                .pending_lead_questions
+                .lock()
+                .expect("questions mutex poisoned")
+                .clear();
+        }
         let unread = self
             .report_unread_with_piggyback(&entry, &inbox_consumer_name(&entry.id))
             .await?;
@@ -3507,6 +4289,21 @@ impl SessionService {
         let sender = Participant::Agent(entry.id.as_str().to_string());
         let event = builder.build_with_source(sender, EventId::new(), now);
         let published = self.inner.bus.publish(event.clone()).await?;
+        if let Participant::Agent(ref sender) = orig.source
+            && let Ok(id) = SessionId::new(sender.clone())
+            && let Some(worker) = self
+                .inner
+                .entries
+                .read()
+                .expect("entries rwlock poisoned")
+                .get(&id)
+        {
+            worker
+                .pending_lead_questions
+                .lock()
+                .expect("questions mutex poisoned")
+                .retain(|id| *id != orig.id);
+        }
         let unread = self
             .report_unread_with_piggyback(&entry, &inbox_consumer_name(&entry.id))
             .await?;
@@ -4007,6 +4804,137 @@ async fn handle_screen_signals(
     }
 }
 
+const MAX_TURN_FAILURE_CHARS: usize = 300;
+const MAX_TURN_FAILURE_ERROR_CHARS: usize = 64;
+
+fn clean_untrusted_text(raw: &str, session_token: Option<&str>) -> String {
+    let redacted = crate::policy::sanitize_summary(raw, session_token);
+    let no_ctrl: String = redacted
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    no_ctrl.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_turn_failure(payload: &Value, session_token: Option<&str>) -> (String, String) {
+    let raw_error = payload.get("error").and_then(Value::as_str).unwrap_or("");
+    let cleaned_error = clean_untrusted_text(raw_error, session_token);
+    let error = if cleaned_error.is_empty() {
+        "unknown".to_string()
+    } else {
+        crate::policy::truncate_chars(&cleaned_error, MAX_TURN_FAILURE_ERROR_CHARS)
+    };
+
+    let msg = payload
+        .get("last_assistant_message")
+        .and_then(Value::as_str)
+        .map(|s| clean_untrusted_text(s, session_token))
+        .filter(|s| !s.is_empty());
+    let details = payload
+        .get("error_details")
+        .and_then(Value::as_str)
+        .map(|s| clean_untrusted_text(s, session_token))
+        .filter(|s| !s.is_empty());
+
+    let combined = match (msg, details) {
+        (Some(m), Some(d)) if !m.contains(&d) => format!("{m} ({d})"),
+        (Some(m), _) => m,
+        (None, Some(d)) => d,
+        (None, None) => String::new(),
+    };
+    let detail = crate::policy::truncate_chars(&combined, MAX_TURN_FAILURE_CHARS);
+    (error, detail)
+}
+
+async fn handle_turn_failed(
+    entry: &SessionEntry,
+    payload: &Value,
+    token: &str,
+    reported_turn_failures: &mut HashSet<String>,
+    weak_inner: &Weak<SessionServiceInner>,
+    bus: &dyn EventBus,
+    clock: &dyn Clock,
+) {
+    let (error, detail) = parse_turn_failure(payload, Some(token));
+    if !reported_turn_failures.insert(error.clone()) {
+        return;
+    }
+
+    let event_payload = AgentTurnFailedPayload {
+        error: error.clone(),
+        detail: detail.clone(),
+        harness: entry.adapter.id().to_string(),
+    };
+    let warning = event_payload.warning_text();
+    let task_id = {
+        let mut info = entry.info.lock().expect("session info mutex poisoned");
+        info.warning = Some(warning);
+        info.task_id.clone()
+    };
+
+    if let Err(err) = publish_agent_event_with_run(
+        bus,
+        &entry.id,
+        "turn_failed",
+        task_id.as_ref(),
+        entry.run_id.as_ref(),
+        clock.now(),
+        &event_payload,
+    )
+    .await
+    {
+        warn!(session = %entry.id, error = %err, "falha ao publicar agents.<id>.turn_failed");
+    }
+
+    let role_label = match entry.role {
+        SessionRole::Lead => "lead",
+        SessionRole::Worker => "worker",
+        SessionRole::Reviewer => "revisor",
+    };
+    let body = if detail.is_empty() {
+        format!(
+            "o {role_label} {} parou por erro de API ({error})",
+            entry.id
+        )
+    } else {
+        format!(
+            "o {role_label} {} parou por erro de API ({error}): {detail}",
+            entry.id
+        )
+    };
+    send_attention_notice(entry, weak_inner, &body).await;
+}
+
+async fn clear_turn_failed(
+    entry: &SessionEntry,
+    reported_turn_failures: &mut HashSet<String>,
+    bus: &dyn EventBus,
+    clock: &dyn Clock,
+) {
+    if reported_turn_failures.is_empty() {
+        return;
+    }
+    reported_turn_failures.clear();
+    let (cleared, task_id) = {
+        let mut info = entry.info.lock().expect("session info mutex poisoned");
+        (info.warning.take().is_some(), info.task_id.clone())
+    };
+    if cleared
+        && let Err(err) = publish_agent_event_with_run(
+            bus,
+            &entry.id,
+            "warning_cleared",
+            task_id.as_ref(),
+            entry.run_id.as_ref(),
+            clock.now(),
+            &serde_json::json!({ "reason": "Stop" }),
+        )
+        .await
+    {
+        warn!(session = %entry.id, error = %err, "falha ao publicar agents.<id>.warning_cleared");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_supervisor(
     entry: Arc<SessionEntry>,
@@ -4014,6 +4942,7 @@ async fn run_session_supervisor(
     startup_policy: StartupPolicy,
     mut pending_initial_prompt: Option<String>,
     mut msg_stream: BoxStream<'static, Result<SequencedEvent, BusError>>,
+    approved_stream: Option<BoxStream<'static, Result<SequencedEvent, BusError>>>,
     ready_rx: oneshot::Receiver<()>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionSignal>,
     bus: Arc<dyn EventBus>,
@@ -4036,12 +4965,41 @@ async fn run_session_supervisor(
     let mut silence_deadline: Option<Instant> = None;
     let mut notify_deadline: Option<Instant> = None;
     let mut attention_deadline: Option<Instant> = None;
+    let mut idle_worker_deadline: Option<Instant> = None;
+    let mut idle_worker_notified = false;
+    let mut idle_worker_since = Instant::now();
     let mut attention_since = Instant::now();
     let mut attention_notified = false;
     let mut file_tool_deadline: Option<(Instant, String)> = None;
+    let mut reported_turn_failures: HashSet<String> = HashSet::new();
     let mut hook_generation = 0u64;
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut msg_stream_open = true;
+    let mut approved_stream_open = approved_stream.is_some();
+    let mut approved_stream =
+        approved_stream.unwrap_or_else(|| Box::pin(futures::stream::pending()));
+    let worker_task_id = entry
+        .info
+        .lock()
+        .expect("session info mutex poisoned")
+        .task_id
+        .clone();
+    let mut task_approved_at: Option<DateTime<Utc>> = if entry.role == SessionRole::Worker
+        && entry.close_approved_after.is_some()
+        && let Some(ref tid) = worker_task_id
+    {
+        bus.get_task_state(tid)
+            .await
+            .ok()
+            .flatten()
+            .filter(|state| state.status == TaskStatus::Approved)
+            .map(|state| state.updated_at)
+    } else {
+        None
+    };
+    let mut close_approved_deadline: Option<Instant> = None;
+    let mut close_in_progress = false;
+    let mut delivered_after_approval: HashSet<EventId> = HashSet::new();
 
     let exit_code: Option<i32> = loop {
         if current_state != SessionState::Busy {
@@ -4061,6 +5019,51 @@ async fn run_session_supervisor(
         } else {
             attention_deadline = None;
             attention_notified = false;
+        }
+        if current_state == SessionState::Idle
+            && entry.role == SessionRole::Worker
+            && pending_initial_prompt.is_none()
+            && reported_turn_failures.is_empty()
+        {
+            if idle_worker_deadline.is_none() && !idle_worker_notified {
+                let timeout = weak_inner
+                    .upgrade()
+                    .and_then(|inner| *inner.idle_worker_notice_override.read().ok()?)
+                    .unwrap_or(Duration::from_secs(120));
+                idle_worker_since = Instant::now();
+                idle_worker_deadline = Some(idle_worker_since + timeout);
+            }
+        } else {
+            idle_worker_deadline = None;
+            idle_worker_notified = false;
+        }
+        let has_pending_lead_msg = entry.lead_session_id.as_ref().is_some_and(|lead| {
+            pending_notifications
+                .iter()
+                .any(|n| n.sender == lead.as_str())
+        });
+        let run_paused = weak_inner.upgrade().is_some_and(|inner| {
+            SessionService { inner }.is_run_pausing_or_paused(entry.run_id.as_ref())
+        });
+        if !close_in_progress
+            && entry.role == SessionRole::Worker
+            && let Some(configured) = entry.close_approved_after
+            && task_approved_at.is_some()
+            && current_state == SessionState::Idle
+            && entry.snapshot_info().attached_clients == 0
+            && !has_pending_lead_msg
+            && !entry.is_pausing()
+            && !run_paused
+        {
+            if close_approved_deadline.is_none() {
+                let timeout = weak_inner
+                    .upgrade()
+                    .and_then(|inner| *inner.close_approved_after_override.read().ok()?)
+                    .unwrap_or(configured);
+                close_approved_deadline = Some(Instant::now() + timeout);
+            }
+        } else {
+            close_approved_deadline = None;
         }
         let pause_settle_deadline = *entry
             .pause_idle_settle_deadline
@@ -4087,7 +5090,7 @@ async fn run_session_supervisor(
                                 change,
                             ).await
                         {
-                            handle_reactive_on_state_change(
+                            let delivered = handle_reactive_on_state_change(
                                 &entry,
                                 published.state,
                                 &mut pending_initial_prompt,
@@ -4098,6 +5101,10 @@ async fn run_session_supervisor(
                                 &*bus,
                                 &*clock,
                             ).await;
+                            if !delivered.is_empty() && task_approved_at.is_some() {
+                                delivered_after_approval.extend(delivered);
+                                close_approved_deadline = None;
+                            }
                         }
                     }
                     Some(SessionSignal::Osc(seq)) => {
@@ -4112,7 +5119,7 @@ async fn run_session_supervisor(
                                 change,
                             ).await
                         {
-                            handle_reactive_on_state_change(
+                            let delivered = handle_reactive_on_state_change(
                                 &entry,
                                 published.state,
                                 &mut pending_initial_prompt,
@@ -4123,6 +5130,10 @@ async fn run_session_supervisor(
                                 &*bus,
                                 &*clock,
                             ).await;
+                            if !delivered.is_empty() && task_approved_at.is_some() {
+                                delivered_after_approval.extend(delivered);
+                                close_approved_deadline = None;
+                            }
                         }
                         infer_handoff_if_idle(&entry, current_state);
                     }
@@ -4170,9 +5181,29 @@ async fn run_session_supervisor(
                         } else {
                             None
                         };
+                        if hook_event.harness == "claude-code" && hook_event.name == "StopFailure" {
+                            handle_turn_failed(
+                                &entry,
+                                &hook_event.payload,
+                                &token,
+                                &mut reported_turn_failures,
+                                &weak_inner,
+                                &*bus,
+                                &*clock,
+                            )
+                            .await;
+                        } else if hook_event.name == "Stop" {
+                            clear_turn_failed(
+                                &entry,
+                                &mut reported_turn_failures,
+                                &*bus,
+                                &*clock,
+                            )
+                            .await;
+                        }
                         infer_handoff_if_idle(&entry, current_state);
                         if let Some(ref published) = published_change {
-                            handle_reactive_on_state_change(
+                            let delivered = handle_reactive_on_state_change(
                                 &entry,
                                 published.state,
                                 &mut pending_initial_prompt,
@@ -4183,6 +5214,10 @@ async fn run_session_supervisor(
                                 &*bus,
                                 &*clock,
                             ).await;
+                            if !delivered.is_empty() && task_approved_at.is_some() {
+                                delivered_after_approval.extend(delivered);
+                                close_approved_deadline = None;
+                            }
                         }
                         let _ = reply_tx.send((published_change, hook_generation));
                     }
@@ -4195,6 +5230,19 @@ async fn run_session_supervisor(
                         pending_notifications.retain(|n| !ids.contains(&n.message_id));
                         if pending_notifications.is_empty() && pending_initial_prompt.is_none() {
                             notify_deadline = None;
+                        }
+                        if task_approved_at.is_some() {
+                            delivered_after_approval.extend(ids);
+                            close_approved_deadline = None;
+                        }
+                    }
+                    Some(SessionSignal::ClientsChanged)
+                    | Some(SessionSignal::ReevaluateCloseApproved) => {
+                        close_approved_deadline = None;
+                    }
+                    Some(SessionSignal::HumanInput) => {
+                        if task_approved_at.is_some() {
+                            close_approved_deadline = None;
                         }
                     }
                     Some(SessionSignal::Exit(code)) => {
@@ -4213,12 +5261,19 @@ async fn run_session_supervisor(
                         if entry.is_pausing() && !is_handoff {
                             continue;
                         }
+                        let sender = seq_ev.event.source.as_str().to_string();
+                        let from_lead = entry
+                            .lead_session_id
+                            .as_ref()
+                            .is_some_and(|lead| sender == lead.as_str());
+                        if from_lead && task_approved_at.is_some() {
+                            close_approved_deadline = None;
+                        }
                         if !entry.has_matching_waiter(seq_ev.event.correlation_id)
                             && !pending_notifications.iter().any(|n| n.message_id == seq_ev.event.id)
                         {
                             let message = serde_json::from_value::<Message>(seq_ev.event.payload.clone()).ok();
                             let kind = message.as_ref().map_or(MessageKind::Info, |m| m.kind);
-                            let sender = seq_ev.event.source.as_str().to_string();
                             pending_notifications.push(PendingNotification {
                                 message_id: seq_ev.event.id,
                                 kind,
@@ -4294,12 +5349,32 @@ async fn run_session_supervisor(
                         notify_deadline = Some(Instant::now() + BURST_COALESCE_WINDOW);
                     }
                 } else if !pending_notifications.is_empty() {
-                    flush_pending_notifications(
+                    let delivered = flush_pending_notifications(
                         &entry,
                         &mut pending_notifications,
                         &*bus,
                         &*clock,
                     ).await;
+                    if !delivered.is_empty() && task_approved_at.is_some() {
+                        delivered_after_approval.extend(delivered);
+                        close_approved_deadline = None;
+                    }
+                }
+            }
+            approved_item = approved_stream.next(), if approved_stream_open => {
+                match approved_item {
+                    Some(Ok(seq_ev)) => {
+                        task_approved_at = Some(seq_ev.event.ts);
+                        delivered_after_approval.clear();
+                        close_approved_deadline = None;
+                    }
+                    Some(Err(err)) => {
+                        warn!(session = %entry.id, error = %err, "erro no stream de aprovação da task");
+                        approved_stream_open = false;
+                    }
+                    None => {
+                        approved_stream_open = false;
+                    }
                 }
             }
             () = sleep_until_opt(pause_settle_deadline), if pause_settle_deadline.is_some() => {
@@ -4358,7 +5433,7 @@ async fn run_session_supervisor(
                             change,
                         ).await
                     {
-                        handle_reactive_on_state_change(
+                        let delivered = handle_reactive_on_state_change(
                             &entry,
                             published.state,
                             &mut pending_initial_prompt,
@@ -4369,6 +5444,10 @@ async fn run_session_supervisor(
                             &*bus,
                             &*clock,
                         ).await;
+                        if !delivered.is_empty() && task_approved_at.is_some() {
+                            delivered_after_approval.extend(delivered);
+                            close_approved_deadline = None;
+                        }
                     }
                     let signals = detector.on_screen_signals(&screen);
                     if !signals.is_empty() {
@@ -4394,7 +5473,7 @@ async fn run_session_supervisor(
                         change,
                     ).await
                 {
-                    handle_reactive_on_state_change(
+                    let delivered = handle_reactive_on_state_change(
                         &entry,
                         published.state,
                         &mut pending_initial_prompt,
@@ -4405,8 +5484,30 @@ async fn run_session_supervisor(
                         &*bus,
                         &*clock,
                     ).await;
+                    if !delivered.is_empty() && task_approved_at.is_some() {
+                        delivered_after_approval.extend(delivered);
+                        close_approved_deadline = None;
+                    }
                 }
                 infer_handoff_if_idle(&entry, current_state);
+            }
+            () = sleep_until_opt(idle_worker_deadline), if idle_worker_deadline.is_some() => {
+                idle_worker_deadline = None;
+                idle_worker_notified = true;
+                let task_id = entry.info.lock().expect("session info mutex poisoned").task_id.clone();
+                if let (Some(task_id), Some(lead), Some(inner)) = (task_id, entry.lead_session_id.as_ref(), weak_inner.upgrade()) {
+                    let svc = SessionService { inner };
+                    if !svc.is_run_pausing_or_paused(entry.run_id.as_ref())
+                        && entry.auto_submit_in_progress.load(Ordering::Acquire) == 0
+                        && entry.pending_lead_questions.lock().expect("questions mutex poisoned").is_empty()
+                        && !svc.inner.approvals.has_open(&entry.id)
+                        && bus.get_task_state(&task_id).await.ok().flatten().is_some_and(|state| state.status == TaskStatus::InProgress)
+                        && matches!(auto_submit_commit(&svc, &task_id, &entry.spec.workdir).await, Ok(None))
+                    {
+                        let seconds = idle_worker_since.elapsed().as_secs();
+                        svc.publish_runtime_message(lead, Some(&task_id), format!("worker {} da task {} está parado há {} s; pode estar esperando um comando em segundo plano. Pergunte ao worker ou veja com `octryx attach {}`.", entry.id, task_id, seconds, entry.id)).await;
+                    }
+                }
             }
             () = sleep_until_opt(attention_deadline), if attention_deadline.is_some() && !attention_notified => {
                 attention_notified = true;
@@ -4427,6 +5528,91 @@ async fn run_session_supervisor(
                     let body = format!("sessão {session} sem atividade desde um pedido da ferramenta {tool}; pode estar esperando permissão no terminal: o humano confere com `octryx attach {session}`");
                     send_attention_notice(&entry, &weak_inner, &body).await;
                 }
+            }
+            () = sleep_until_opt(close_approved_deadline), if close_approved_deadline.is_some() => {
+                close_approved_deadline = None;
+                let (Some(configured), Some(approved_at_utc), Some(task_id), Some(inner)) = (
+                    entry.close_approved_after,
+                    task_approved_at,
+                    worker_task_id.clone(),
+                    weak_inner.upgrade(),
+                ) else {
+                    continue;
+                };
+                let timeout = inner
+                    .close_approved_after_override
+                    .read()
+                    .ok()
+                    .and_then(|g| *g)
+                    .unwrap_or(configured);
+                let svc = SessionService { inner };
+                if close_in_progress
+                    || entry.is_exited()
+                    || current_state != SessionState::Idle
+                    || entry.snapshot_info().attached_clients > 0
+                    || has_pending_lead_msg
+                    || entry.is_pausing()
+                    || svc.is_run_pausing_or_paused(entry.run_id.as_ref())
+                {
+                    continue;
+                }
+                if let Some(rem) = entry.human_input_remaining(timeout) {
+                    close_approved_deadline = Some(Instant::now() + rem);
+                    continue;
+                }
+                if !bus
+                    .get_task_state(&task_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|state| state.status == TaskStatus::Approved)
+                {
+                    task_approved_at = None;
+                    continue;
+                }
+                if has_undelivered_lead_message(
+                    &entry,
+                    &*bus,
+                    approved_at_utc,
+                    &delivered_after_approval,
+                )
+                .await
+                {
+                    close_approved_deadline = Some(Instant::now() + timeout);
+                    continue;
+                }
+                close_in_progress = true;
+                let entry_kill = Arc::clone(&entry);
+                let lead = entry.lead_session_id.clone();
+                tokio::spawn(async move {
+                    if entry_kill.is_exited() {
+                        return;
+                    }
+                    entry_kill.set_end_reason_if_unset("task_approved");
+                    match svc.kill(&entry_kill.id, None).await {
+                        Ok(info) if info.end_reason.as_deref() == Some("task_approved") => {
+                            if let Some(ref lead_id) = lead {
+                                svc.publish_runtime_message(
+                                    lead_id,
+                                    Some(&task_id),
+                                    format!(
+                                        "worker {} da task {} encerrado após aprovação; branch e worktree mantidos.",
+                                        entry_kill.id, task_id
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                        Ok(_) | Err(SessionError::Exited(_)) => {}
+                        Err(err) => {
+                            warn!(
+                                session = %entry_kill.id,
+                                error = %err,
+                                "falha ao encerrar worker após aprovação"
+                            );
+                        }
+                    }
+                });
             }
         }
     };
@@ -4479,6 +5665,20 @@ async fn run_session_supervisor(
     }
     remove_profile(entry.sandbox_profile_path.as_deref());
 
+    let ended_at = clock.now();
+    let reason = entry
+        .end_reason_override
+        .lock()
+        .expect("end_reason mutex poisoned")
+        .clone()
+        .unwrap_or_else(|| "exit".to_string());
+    // Antes do estado: quem lê `exited` já encontra o motivo e o horário.
+    {
+        let mut guard = entry.info.lock().expect("session info mutex poisoned");
+        guard.ended_at = Some(ended_at);
+        guard.end_reason = Some(reason.clone());
+    }
+
     if let Some(change) = detector.on_exit(exit_code) {
         let _ = apply_state_change(
             &entry,
@@ -4491,21 +5691,11 @@ async fn run_session_supervisor(
         .await;
     }
 
-    let ended_at = clock.now();
-    let reason = entry
-        .end_reason_override
-        .lock()
-        .expect("end_reason mutex poisoned")
-        .clone()
-        .unwrap_or_else(|| "exit".to_string());
-
     let task_id = {
         let mut guard = entry.info.lock().expect("session info mutex poisoned");
         let final_state = SessionState::Exited { code: exit_code };
         guard.state = final_state;
         guard.pid = None;
-        guard.ended_at = Some(ended_at);
-        guard.end_reason = Some(reason.clone());
         guard.attached_clients = 0;
         let _ = entry.state_watch_tx.send(final_state);
         guard.task_id.clone()
@@ -4667,6 +5857,8 @@ fn spawn_auto_submit_check(
     let token = token.to_string();
     let workdir = entry.spec.workdir.clone();
     let session_id = entry.id.clone();
+    let auto_submit_in_progress = Arc::clone(&entry.auto_submit_in_progress);
+    auto_submit_in_progress.fetch_add(1, Ordering::AcqRel);
     tokio::spawn(async move {
         // Carência: o hook `post-commit` ou a tool `submit` têm prioridade quando funcionam.
         tokio::time::sleep(AUTO_SUBMIT_GRACE).await;
@@ -4688,6 +5880,7 @@ fn spawn_auto_submit_check(
             Ok(None) => {}
             Err(err) => debug!(session = %session_id, error = %err, "checagem de entrega falhou"),
         }
+        auto_submit_in_progress.fetch_sub(1, Ordering::AcqRel);
     });
 }
 
@@ -4713,9 +5906,8 @@ async fn auto_submit_commit(
         async move {
             let out = tokio::time::timeout(
                 Duration::from_secs(10),
-                tokio::process::Command::new("git")
+                tokio::process::Command::from(crate::git_safe::cmd(&workdir))
                     .args(&args)
-                    .current_dir(&workdir)
                     .output(),
             )
             .await
@@ -4763,6 +5955,33 @@ async fn auto_submit_commit(
     Ok(Some(head))
 }
 
+async fn has_undelivered_lead_message(
+    entry: &SessionEntry,
+    bus: &dyn EventBus,
+    approved_at_utc: DateTime<Utc>,
+    delivered_after_approval: &HashSet<EventId>,
+) -> bool {
+    let Some(ref lead) = entry.lead_session_id else {
+        return false;
+    };
+    let consumer = inbox_consumer_name(&entry.id);
+    let Ok(unread_ids) = bus.unread_event_ids(&consumer).await else {
+        return false;
+    };
+    for id in unread_ids {
+        if delivered_after_approval.contains(&id) {
+            continue;
+        }
+        if let Ok(Some(seq_ev)) = bus.get_event_by_id(&id).await
+            && seq_ev.event.source == Participant::Agent(lead.as_str().to_string())
+            && seq_ev.event.ts >= approved_at_utc
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_reactive_on_state_change(
     entry: &SessionEntry,
@@ -4774,36 +5993,36 @@ async fn handle_reactive_on_state_change(
     weak_inner: &Weak<SessionServiceInner>,
     bus: &dyn EventBus,
     clock: &dyn Clock,
-) {
+) -> Vec<EventId> {
     if new_state == SessionState::Idle && entry.role == SessionRole::Worker && !entry.is_pausing() {
         spawn_auto_submit_check(entry, token, weak_inner);
     }
     if new_state != SessionState::Idle {
         *notify_deadline = None;
-        return;
+        return Vec::new();
     }
     if entry.is_pausing() {
         pending_notifications.retain(|n| entry.is_pause_handoff_msg(n.message_id));
         if !pending_notifications.is_empty() {
-            flush_pending_notifications(entry, pending_notifications, bus, clock).await;
+            return flush_pending_notifications(entry, pending_notifications, bus, clock).await;
         }
-        return;
+        return Vec::new();
     }
     if pending_initial_prompt.is_none() && pending_notifications.is_empty() {
-        return;
+        return Vec::new();
     }
     if let Some(rem) = entry.human_input_remaining(HUMAN_INPUT_ARBITRATION) {
         *notify_deadline = Some(Instant::now() + rem);
-        return;
+        return Vec::new();
     }
     if pending_initial_prompt.is_some() {
         deliver_initial_prompt(entry, pending_initial_prompt).await;
         if !pending_notifications.is_empty() {
             *notify_deadline = Some(Instant::now() + BURST_COALESCE_WINDOW);
         }
-        return;
+        return Vec::new();
     }
-    flush_pending_notifications(entry, pending_notifications, bus, clock).await;
+    flush_pending_notifications(entry, pending_notifications, bus, clock).await
 }
 
 async fn deliver_initial_prompt(entry: &SessionEntry, pending_initial_prompt: &mut Option<String>) {
@@ -4823,26 +6042,28 @@ async fn flush_pending_notifications(
     pending_notifications: &mut Vec<PendingNotification>,
     bus: &dyn EventBus,
     clock: &dyn Clock,
-) {
+) -> Vec<EventId> {
     if pending_notifications.is_empty() {
-        return;
+        return Vec::new();
     }
     let Some(pty) = entry.pty.get() else {
-        return;
+        return Vec::new();
     };
     let text = format_notification(pending_notifications);
     if let Err(err) = pty.paste(&text, true) {
         warn!(session = %entry.id, error = %err, "falha ao injetar notificação no PTY");
-        return;
+        return Vec::new();
     }
 
     let delivered = std::mem::take(pending_notifications);
+    let mut delivered_ids = Vec::with_capacity(delivered.len());
     let now = clock.now();
     let task_id = {
         let guard = entry.info.lock().expect("session info mutex poisoned");
         guard.task_id.clone()
     };
     for notif in delivered {
+        delivered_ids.push(notif.message_id);
         if entry.is_pause_handoff_msg(notif.message_id) {
             entry
                 .pause_instruction_delivered
@@ -4883,6 +6104,7 @@ async fn flush_pending_notifications(
             );
         }
     }
+    delivered_ids
 }
 
 fn format_notification(pending: &[PendingNotification]) -> String {
@@ -5080,12 +6302,8 @@ fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 fn is_linked_git_worktree(workdir: &Path) -> bool {
-    let out = std::process::Command::new("git")
+    let out = crate::git_safe::cmd(workdir)
         .args(["rev-parse", "--git-dir", "--git-common-dir"])
-        .current_dir(workdir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .output();
     let Ok(out) = out else {
         return false;
@@ -5229,23 +6447,25 @@ pub(crate) async fn publish_agent_event_with_run<T: serde::Serialize>(
     Ok(())
 }
 
-pub(crate) fn load_config_with_fallback(
-    workdir: &Path,
-    fallback_dir: Option<&Path>,
+pub(crate) fn config_da_sessao(
+    data_dir: &Path,
+    entry: &SessionEntry,
 ) -> Result<OctryxConfig, SessionError> {
-    let primary = workdir.join("octryx.toml");
-    let path = if primary.exists() {
-        primary
-    } else if let Some(fb) = fallback_dir {
-        let candidate = fb.join("octryx.toml");
-        if candidate.exists() {
-            candidate
-        } else {
-            primary
-        }
-    } else {
-        primary
-    };
+    let atual = load_session_config(&entry.spec.workdir, entry.config_dir.as_deref())?;
+    if let Some(run_id) = &entry.run_id {
+        crate::runs::config_da_run(data_dir, run_id, atual.clone(), false)?;
+    }
+    Ok(crate::runs::aplicar_config_protegida(
+        atual,
+        &entry.config_protegida,
+    ))
+}
+
+pub(crate) fn load_session_config(
+    workdir: &Path,
+    config_dir: Option<&Path>,
+) -> Result<OctryxConfig, SessionError> {
+    let path = config_dir.unwrap_or(workdir).join("octryx.toml");
     match fs::read_to_string(&path) {
         Ok(raw) => OctryxConfig::from_toml_str(&raw).map_err(|err| {
             SessionError::SpawnFailed(format!(
@@ -5301,13 +6521,7 @@ fn collect_missing_trust_entries(
 }
 
 fn git_cmd(cwd: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(cwd)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove(ENV_ALLOWED_REF);
-    cmd
+    crate::git_safe::cmd(cwd)
 }
 
 fn resolve_managed_allowed_ref(workdir: &Path, session_id: &SessionId) -> String {
@@ -5373,6 +6587,93 @@ fn worker_git_write_set(workdir: &Path, allowed_ref: Option<&str>) -> Option<Git
     })
 }
 
+/// Valida a sintaxe e resolve `base_ref` para um commit no repositório informado, sem `git fetch`.
+fn validate_base_ref_in_repo(repo_dir: &Path, base_ref: &str) -> Result<String, SessionError> {
+    octryx_checks::validate_git_ref("base_ref", base_ref)
+        .map_err(|err| SessionError::InvalidParams(err.to_string()))?;
+    let start_out = git_cmd(repo_dir)
+        .args(["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")])
+        .output()
+        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
+    if !start_out.status.success() {
+        let stderr = String::from_utf8_lossy(&start_out.stderr);
+        return Err(SessionError::InvalidParams(format!(
+            "base_ref '{base_ref}' não aponta para um commit do repositório '{}'; o Octryx não \
+             faz git fetch: traga a referência antes ou recrie a task com outra ({})",
+            repo_dir.display(),
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&start_out.stdout)
+        .trim()
+        .to_string())
+}
+
+fn git_is_ancestor(
+    repo_dir: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool, SessionError> {
+    let out = git_cmd(repo_dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()
+        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(SessionError::InvalidParams(format!(
+                "falha ao verificar se '{ancestor}' é ancestral de '{descendant}' em '{}': {}",
+                repo_dir.display(),
+                stderr.trim()
+            )))
+        }
+    }
+}
+
+fn git_symbolic_head_ref(repo_dir: &Path) -> Option<String> {
+    let out = git_cmd(repo_dir)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+fn git_reachable_from_other_ref(
+    repo_dir: &Path,
+    commit: &str,
+    excluded_refs: &[String],
+) -> Result<bool, SessionError> {
+    let out = git_cmd(repo_dir)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("--contains={commit}"),
+            "refs/heads",
+            "refs/tags",
+            "refs/remotes",
+        ])
+        .output()
+        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(SessionError::InvalidParams(format!(
+            "falha ao listar refs que contêm '{commit}' em '{}': {}",
+            repo_dir.display(),
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        let r = line.trim();
+        !r.is_empty() && !excluded_refs.iter().any(|excl| excl == r)
+    }))
+}
+
 /// Cria o worktree a partir de `base_ref` ou, sem ele, do `HEAD` do lead. A referência é
 /// resolvida antes de criar branch ou pasta, e nunca com `git fetch`. Devolve a raiz do
 /// repositório e o commit de partida.
@@ -5396,38 +6697,41 @@ fn create_managed_worktree(
     }
     let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
 
-    if let Some(base_ref) = base_ref {
-        octryx_checks::validate_git_ref("base_ref", base_ref)
-            .map_err(|err| SessionError::InvalidParams(err.to_string()))?;
-    }
-    let start = base_ref.unwrap_or("HEAD");
-    let start_out = git_cmd(&repo_root)
-        .args(["rev-parse", "--verify", &format!("{start}^{{commit}}")])
-        .output()
-        .map_err(|err| SessionError::SpawnFailed(format!("falha ao executar git: {err}")))?;
-    if !start_out.status.success() {
-        let stderr = String::from_utf8_lossy(&start_out.stderr);
-        return Err(match base_ref {
-            Some(base_ref) => SessionError::InvalidParams(format!(
-                "base_ref '{base_ref}' não aponta para um commit do repositório '{}'; o Octryx não \
-                 faz git fetch: traga a referência antes ou recrie a task com outra ({})",
-                repo_root.display(),
-                stderr.trim()
-            )),
-            None => SessionError::SpawnFailed(format!(
-                "repositório '{}' sem HEAD válido: {}",
-                repo_root.display(),
-                stderr.trim()
-            )),
-        });
-    }
-    let start_commit = String::from_utf8_lossy(&start_out.stdout)
-        .trim()
-        .to_string();
+    let start_commit = match base_ref {
+        Some(base_ref) => validate_base_ref_in_repo(&repo_root, base_ref)?,
+        None => {
+            let start_out = git_cmd(&repo_root)
+                .args(["rev-parse", "--verify", "HEAD^{commit}"])
+                .output()
+                .map_err(|err| {
+                    SessionError::SpawnFailed(format!("falha ao executar git: {err}"))
+                })?;
+            if !start_out.status.success() {
+                let stderr = String::from_utf8_lossy(&start_out.stderr);
+                return Err(SessionError::SpawnFailed(format!(
+                    "repositório '{}' sem HEAD válido: {}",
+                    repo_root.display(),
+                    stderr.trim()
+                )));
+            }
+            String::from_utf8_lossy(&start_out.stdout)
+                .trim()
+                .to_string()
+        }
+    };
 
-    let add_out = git_cmd(&repo_root)
-        .arg("worktree")
-        .arg("add")
+    // Com filtro na árvore, o checkout inicial sai depois, com os filtros normais, no sandbox do
+    // worker: o git do daemon não executa filtro nem hook do repositório.
+    let com_filtro = crate::git_safe::tree_has_filter_attr(&repo_root, &start_commit)
+        .map_err(|err| SessionError::SpawnFailed(format!("falha ao consultar filtros: {err}")))?;
+    let mut add = crate::git_safe::worktree_cmd(&repo_root).map_err(|err| {
+        SessionError::SpawnFailed(format!("git worktree add não executado: {err}"))
+    })?;
+    add.arg("worktree").arg("add");
+    if com_filtro {
+        add.arg("--no-checkout");
+    }
+    let add_out = add
         .arg("-b")
         .arg(branch)
         .arg(worktree_path)
@@ -5445,6 +6749,45 @@ fn create_managed_worktree(
     Ok((repo_root, start_commit))
 }
 
+/// Ambiente do checkout inicial: o que o worker recebe, sem o token nem dados da sessão, mais o
+/// básico (`HOME`, `PATH`...) quando o perfil não o define.
+fn checkout_env(
+    inherited: &BTreeMap<String, String>,
+    worker: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = ["HOME", "PATH", "USER", "LANG", "TMPDIR"]
+        .into_iter()
+        .filter_map(|k| Some((k.to_string(), inherited.get(k)?.clone())))
+        .collect();
+    env.extend(
+        worker
+            .iter()
+            .filter(|(k, _)| {
+                ![SESSION_TOKEN_ENV, DATA_DIR_ENV, ENV_ALLOWED_REF].contains(&k.as_str())
+            })
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    env
+}
+
+/// Checkout inicial com filtros (prazo de 120 s, que mata o grupo de processos).
+async fn run_checkout_inicial<F>(
+    workdir: &Path,
+    env: BTreeMap<String, String>,
+    wrap: F,
+) -> Result<(), String>
+where
+    F: Fn(Vec<String>) -> (String, Vec<String>) + Send + 'static,
+{
+    let workdir = workdir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::git_safe::checkout_inicial(&workdir, &env, &wrap, crate::git_safe::PRAZO_CHECKOUT)
+    })
+    .await
+    .map_err(|err| format!("checkout inicial com filtros interrompido: {err}"))?
+    .map_err(|err| format!("não foi possível criar o worktree com os filtros do projeto: {err}"))
+}
+
 fn remove_failed_worktree(
     repo_root: &Path,
     worktree_path: &Path,
@@ -5452,12 +6795,17 @@ fn remove_failed_worktree(
     hook_lock: &Mutex<()>,
 ) {
     let _guard = hook_lock.lock().expect("hook_lock mutex poisoned");
-    let _ = git_cmd(repo_root)
-        .arg("worktree")
-        .arg("remove")
-        .arg("--force")
-        .arg(worktree_path)
-        .output();
+    match crate::git_safe::worktree_cmd(repo_root) {
+        Ok(mut cmd) => {
+            let _ = cmd
+                .arg("worktree")
+                .arg("remove")
+                .arg("--force")
+                .arg(worktree_path)
+                .output();
+        }
+        Err(err) => warn!(worktree = %worktree_path.display(), %err, "worktree não removido"),
+    }
     let _ = git_cmd(repo_root).args(["branch", "-D", branch]).output();
 }
 
@@ -5567,6 +6915,50 @@ mod tests {
     use octryx_bus::{SqliteBus, SystemClock};
     use octryx_core::SessionRole;
     use tempfile::TempDir;
+
+    #[test]
+    fn configuracao_do_lead_ignora_worktree() {
+        let lead = TempDir::new().unwrap();
+        let worker = TempDir::new().unwrap();
+        fs::write(
+            lead.path().join("octryx.toml"),
+            "[notify]\ncommand = []\n[policy]\napproval_timeout_seconds = 37\n",
+        )
+        .unwrap();
+        fs::write(worker.path().join("octryx.toml"), "[policy]\nworker_sandbox = \"none\"\ndeny_patterns = []\nask_patterns = []\n[notify]\ncommand = [\"touch\", \"invasao\"]\n").unwrap();
+        let cfg = load_session_config(worker.path(), Some(lead.path())).unwrap();
+        assert_eq!(cfg.policy.approval_timeout_seconds, 37);
+        assert!(!cfg.policy.deny_patterns.is_empty());
+        assert_eq!(
+            cfg.policy.worker_sandbox,
+            octryx_core::config::WorkerSandboxMode::Auto
+        );
+        assert!(cfg.notify.command.is_empty());
+        fs::write(worker.path().join("octryx.toml"), "não é toml = [").unwrap();
+        assert_eq!(
+            load_session_config(worker.path(), Some(lead.path()))
+                .unwrap()
+                .policy
+                .approval_timeout_seconds,
+            37
+        );
+        assert_eq!(
+            load_session_config(lead.path(), Some(lead.path()))
+                .unwrap()
+                .policy
+                .approval_timeout_seconds,
+            37
+        );
+        fs::remove_file(lead.path().join("octryx.toml")).unwrap();
+        assert_eq!(
+            load_session_config(worker.path(), Some(lead.path()))
+                .unwrap()
+                .policy
+                .approval_timeout_seconds,
+            120
+        );
+        assert!(load_session_config(worker.path(), None).is_err());
+    }
 
     #[test]
     fn intervalos_de_pausa_sao_fundidos() {
@@ -5731,6 +7123,7 @@ mod tests {
                         lead_profile: "fake".to_string(),
                         workdir: config_dir.path().to_path_buf(),
                         managed_worktree: false,
+                        lead_no_sandbox: false,
                         worker_sessions: Vec::new(),
                         all_sessions: Vec::new(),
                         manifest: None,
@@ -5877,6 +7270,7 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 managed_worktree: true,
+                no_sandbox: false,
             })
             .await
             .unwrap();
@@ -5927,6 +7321,7 @@ mod tests {
             cols: 80,
             rows: 24,
             managed_worktree: false,
+            no_sandbox: false,
         };
         // A retomada (`run.resume`) usa o mesmo `spawn_inner`, com o id nativo e o run existentes.
         let res = if resume {
@@ -6070,6 +7465,7 @@ mod tests {
                     cols: 80,
                     rows: 24,
                     managed_worktree: false,
+                    no_sandbox: false,
                 },
                 Box::new(TrustOnlyDetector),
             )
@@ -6108,5 +7504,53 @@ mod tests {
         );
 
         service.shutdown_all().await;
+    }
+
+    #[test]
+    fn parse_turn_failure_handles_missing_fields_sanitizes_and_truncates_utf8() {
+        let (err, detail) = parse_turn_failure(&serde_json::json!({}), None);
+        assert_eq!(err, "unknown");
+        assert!(detail.is_empty());
+
+        let (err, detail) = parse_turn_failure(&serde_json::Value::Null, None);
+        assert_eq!(err, "unknown");
+        assert!(detail.is_empty());
+
+        let (err, detail) =
+            parse_turn_failure(&serde_json::json!({ "error": "billing_error" }), None);
+        assert_eq!(err, "billing_error");
+        assert!(detail.is_empty());
+
+        let long_utf8 = format!("ação🚀{}fim", "é".repeat(320));
+        let (err, detail) = parse_turn_failure(
+            &serde_json::json!({
+                "error": "rate_limit",
+                "last_assistant_message": long_utf8,
+                "error_details": "429",
+            }),
+            None,
+        );
+        assert_eq!(err, "rate_limit");
+        assert_eq!(detail.chars().count(), MAX_TURN_FAILURE_CHARS);
+        assert!(detail.ends_with("..."));
+        assert!(detail.starts_with("ação🚀é"));
+
+        let tok = "tok-secreto-123";
+        // Montada em partes para a varredura de dados sensíveis não acusar o arquivo.
+        let chave = format!("sk-{}-{}", "ant", "1234567890".repeat(3));
+        let (err, detail) = parse_turn_failure(
+            &serde_json::json!({
+                "error": "server_error\n\t",
+                "last_assistant_message": format!("falha\x1b[31m com {tok}\nsegredo {chave}"),
+                "error_details": "HTTP 500",
+            }),
+            Some(tok),
+        );
+        assert_eq!(err, "server_error");
+        assert!(!detail.contains('\n'));
+        assert!(!detail.contains('\x1b'));
+        assert!(!detail.contains(tok));
+        assert!(!detail.contains(&chave));
+        assert!(detail.contains("(HTTP 500)"));
     }
 }

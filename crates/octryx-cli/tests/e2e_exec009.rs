@@ -282,7 +282,7 @@ hook_approve_res = subprocess.run(
     input=json.dumps({
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
-        "tool_input": {"command": "rm -rf ./tmp_build"},
+        "tool_input": {"command": "rm -rf /nonexistent-octryx-outside/tmp_build"},
     }),
     capture_output=True,
     text=True,
@@ -369,6 +369,7 @@ command = []
 grace_seconds = 1
 
 [policy]
+lead_sandbox = "none"
 approval_timeout_seconds = 10
 
 [roles.reviewer]
