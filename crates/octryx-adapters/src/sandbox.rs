@@ -27,6 +27,68 @@ const HOME_BEHAVIOR_PATHS: &[&str] = &[
     ".local/bin",
 ];
 
+/// Configuração de agente e do Octryx no worktree que worker, revisor e checks não gravam (F2, D53):
+/// mudam o comportamento da próxima sessão. Relativos à raiz do worktree; cada item vale para o
+/// caminho e tudo abaixo dele. Nenhum adapter precisa gravar aqui durante a sessão: o daemon
+/// materializa os arquivos antes, fora do sandbox.
+pub const PROTECTED_WORKTREE_PATHS: &[&str] = &[
+    "octryx.toml",
+    "octryx-playbook.md",
+    ".mcp.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/hooks",
+    ".claude/agents",
+    ".claude/commands",
+    ".codex",
+    ".kiro/settings",
+    ".kiro/hooks",
+    ".kiro/agents",
+    ".gemini/settings.json",
+    ".agents/hooks.json",
+];
+
+/// Componentes normalizados (sem `.`, `..` resolvido, minúsculos) de um caminho relativo ao worktree.
+/// `None` quando o caminho sai do worktree ou está vazio. A comparação ignora maiúsculas porque o
+/// APFS padrão não as distingue.
+fn worktree_components(rel: &str) -> Option<Vec<String>> {
+    let mut parts: Vec<String> = Vec::new();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other.to_ascii_lowercase()),
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// `true` se o caminho (relativo ao worktree) é protegido, está dentro de um protegido ou é um
+/// diretório-pai que contém um (trocar `.claude` por um link atinge o que há dentro dele).
+#[must_use]
+pub fn is_protected_worktree_path(rel: &str) -> bool {
+    let Some(path) = worktree_components(rel) else {
+        return false;
+    };
+    PROTECTED_WORKTREE_PATHS.iter().any(|entry| {
+        let entry = worktree_components(entry).unwrap_or_default();
+        path.starts_with(&entry) || entry.starts_with(&path)
+    })
+}
+
+/// Diretórios-pai (relativos) que contêm algum caminho protegido, sem repetição.
+fn protected_parent_dirs() -> Vec<&'static str> {
+    let mut dirs: Vec<&'static str> = PROTECTED_WORKTREE_PATHS
+        .iter()
+        .filter_map(|entry| entry.rsplit_once('/').map(|(parent, _)| parent))
+        .collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    dirs
+}
+
 /// Caminhos autorizados pelo ruleset Landlock serializado.
 /// `read` pode conter arquivos e diretórios; o lançador aplica `from_read` e, para arquivos,
 /// mascara os direitos com `from_file`.
@@ -234,6 +296,9 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
                 &absolute_path(&spec.workdir, private_dir).join("hooks"),
             )?;
         }
+    }
+    if spec.kind != SandboxKind::Lead {
+        push_protected_worktree_denies(&mut out, &spec.workdir)?;
     }
     match spec.kind {
         SandboxKind::Lead => {}
@@ -615,6 +680,24 @@ mod landlock_rule_tests {
         std::fs::create_dir_all(&worktree).unwrap();
         let rules = generate_landlock_rules(&input(temp.path())).unwrap();
         assert!(rules.write_dirs.contains(&worktree.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn landlock_still_creates_files_at_worktree_root_and_does_not_deny_protected_paths() {
+        // O Landlock não nega subpasta de raiz liberada: a proteção de F2 no Linux é a checagem
+        // da entrega no daemon. A raiz do worktree continua inteira gravável.
+        let temp = TempDir::new().unwrap();
+        let worktree = temp.path().join("data/work");
+        std::fs::create_dir_all(worktree.join(".claude")).unwrap();
+        for kind in [SandboxKind::Worker, SandboxKind::Checks] {
+            let mut spec = input(temp.path());
+            spec.kind = kind;
+            let rules = generate_landlock_rules(&spec).unwrap();
+            assert!(
+                rules.write_dirs.contains(&worktree.canonicalize().unwrap()),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -1156,6 +1239,29 @@ fn push_deny(out: &mut String, path: &Path) -> Result<(), std::io::Error> {
         "(deny file-write* (subpath \"{}\"))\n",
         sbpl_escape(&path.to_string_lossy())
     ));
+    Ok(())
+}
+
+/// Nega escrita à config de agente do worktree (existente ou não). Renomear ou remover um
+/// diretório-pai (`mv .claude x`) também é negado, junto com o worktree e seus ancestrais,
+/// mas criar outros arquivos dentro deles não. O Landlock não tem equivalente: lá vale só a
+/// checagem da entrega no daemon (D53).
+fn push_protected_worktree_denies(out: &mut String, workdir: &Path) -> Result<(), std::io::Error> {
+    let root = canonical_or_nearest(workdir)?;
+    for rel in PROTECTED_WORKTREE_PATHS {
+        push_deny(out, &root.join(rel))?;
+    }
+    let mut literal_dirs: Vec<PathBuf> = root.ancestors().map(Path::to_path_buf).collect();
+    literal_dirs.extend(protected_parent_dirs().into_iter().map(|d| root.join(d)));
+    for dir in literal_dirs {
+        if dir.parent().is_none() {
+            continue;
+        }
+        out.push_str(&format!(
+            "(deny file-write-unlink (literal \"{}\"))\n",
+            sbpl_escape(&dir.to_string_lossy())
+        ));
+    }
     Ok(())
 }
 
@@ -1769,6 +1875,280 @@ mod tests {
         assert!(
             !profile.contains("\\\\."),
             "barra invertida duplicada no literal bruto"
+        );
+    }
+
+    #[test]
+    fn protected_path_matcher_covers_children_parents_case_and_traversal() {
+        for yes in [
+            "octryx.toml",
+            "./octryx.toml",
+            "OCTRYX.toml",
+            ".claude/settings.json",
+            ".claude/hooks/pre.sh",
+            "src/../.mcp.json",
+            ".codex/config.toml",
+            ".kiro/agents/x.json",
+            ".claude",
+            ".agents/hooks.json",
+        ] {
+            assert!(is_protected_worktree_path(yes), "{yes}");
+        }
+        for no in [
+            "src/lib.rs",
+            ".claude/notes.md",
+            ".kiro/steering/a.md",
+            ".agents/plugins/x",
+            "octryx.toml.bak",
+            "",
+            "../octryx.toml",
+            ".",
+        ] {
+            assert!(!is_protected_worktree_path(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn profile_denies_every_protected_path_after_the_allows_for_non_lead_kinds() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path().join("data");
+        let tmp_work = TempDir::new_in("/tmp").unwrap();
+        let layouts = [
+            (data_dir.join("worktrees/a"), data_dir.clone()),
+            (tmp_work.path().to_path_buf(), data_dir.clone()),
+        ];
+        for (workdir, data) in layouts {
+            std::fs::create_dir_all(&workdir).unwrap();
+            for kind in [
+                SandboxKind::Worker,
+                SandboxKind::Reviewer,
+                SandboxKind::Checks,
+            ] {
+                let mut input = spec(temp.path());
+                input.kind = kind;
+                input.workdir = workdir.clone();
+                input.data_dir = data.clone();
+                let profile = generate_profile(&input).unwrap();
+                let root = canonical_or_nearest(&workdir).unwrap();
+                let last_allow = profile.rfind("(allow file-write*").unwrap();
+                for rel in PROTECTED_WORKTREE_PATHS {
+                    // Os arquivos ainda não existem: a regra vale pelo caminho.
+                    let rule = format!(
+                        "(deny file-write* (subpath \"{}\"))",
+                        root.join(rel).display()
+                    );
+                    let at = profile
+                        .find(&rule)
+                        .unwrap_or_else(|| panic!("{kind:?} sem negação de {rel}"));
+                    assert!(at > last_allow, "{kind:?}: {rel} antes das liberações");
+                }
+                for dir in [".claude", ".kiro", ".gemini", ".agents"] {
+                    let rule = format!(
+                        "(deny file-write-unlink (literal \"{}\"))",
+                        root.join(dir).display()
+                    );
+                    assert!(profile.find(&rule).unwrap() > last_allow, "{dir}");
+                }
+                let workdir_rule =
+                    format!("(deny file-write-unlink (literal \"{}\"))", root.display());
+                assert!(profile.find(&workdir_rule).unwrap() > last_allow);
+            }
+        }
+    }
+
+    #[test]
+    fn lead_profile_does_not_deny_protected_worktree_paths() {
+        let temp = TempDir::new().unwrap();
+        let mut input = spec(temp.path());
+        input.kind = SandboxKind::Lead;
+        std::fs::create_dir_all(&input.workdir).unwrap();
+        let profile = generate_profile(&input).unwrap();
+        assert!(!profile.contains("octryx-playbook.md"));
+        assert!(!profile.contains("file-write-unlink"));
+    }
+
+    #[test]
+    fn profile_keeps_ordinary_siblings_writable() {
+        // Só os caminhos protegidos e seus pais (contra renomear) têm negação; nada nega a pasta
+        // `.claude` como subpath, o que impediria `.claude/notes.md`.
+        let temp = TempDir::new().unwrap();
+        let input = spec(temp.path());
+        std::fs::create_dir_all(&input.workdir).unwrap();
+        let profile = generate_profile(&input).unwrap();
+        let root = canonical_or_nearest(&input.workdir).unwrap();
+        for dir in [".claude", ".kiro", ".gemini", ".agents"] {
+            let subpath = format!(
+                "(deny file-write* (subpath \"{}\"))",
+                root.join(dir).display()
+            );
+            assert!(!profile.contains(&subpath), "{dir}");
+        }
+    }
+
+    /// Roda `script` no worktree sob o perfil gerado e devolve o status.
+    #[cfg(target_os = "macos")]
+    fn run_worker_script(
+        kind: SandboxKind,
+        root: &Path,
+        workdir: &Path,
+        data_dir: &Path,
+        script: &str,
+    ) -> std::process::ExitStatus {
+        let home = root.join("home");
+        let tmp = root.join("tmp");
+        for path in [workdir, data_dir, &home, &tmp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let mut input = spec(root);
+        input.kind = kind;
+        input.workdir = workdir.to_path_buf();
+        input.data_dir = data_dir.to_path_buf();
+        input.home = home;
+        input.tmp_dirs = vec![tmp];
+        let profile_path = root.join("protected.sb");
+        std::fs::write(&profile_path, generate_profile(&input).unwrap()).unwrap();
+        run_with_timeout(
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    profile_path.to_str().unwrap(),
+                    "/bin/sh",
+                    "-c",
+                    script,
+                ])
+                .current_dir(workdir),
+            std::time::Duration::from_secs(10),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn protected_worktree_case(root: &Path, workdir: &Path, data_dir: &Path) {
+        std::fs::create_dir_all(workdir.join(".claude/hooks")).unwrap();
+        std::fs::write(workdir.join("octryx.toml"), "original").unwrap();
+        std::fs::write(workdir.join(".claude/settings.json"), "original").unwrap();
+        for kind in [SandboxKind::Worker, SandboxKind::Checks] {
+            // Cada tentativa precisa falhar (códigos 1x); o que é comum precisa passar.
+            let script = "\
+                if echo x > octryx.toml 2>/dev/null; then exit 11; fi; \
+                if echo x > .claude/settings.json 2>/dev/null; then exit 12; fi; \
+                if echo x > .mcp.json 2>/dev/null; then exit 13; fi; \
+                if echo x > .claude/hooks/new.sh 2>/dev/null; then exit 14; fi; \
+                if mkdir .codex 2>/dev/null; then exit 15; fi; \
+                if mv .claude .claude-x 2>/dev/null; then exit 16; fi; \
+                if rm -f octryx.toml 2>/dev/null; then exit 17; fi; \
+                if rm -rf .claude 2>/dev/null; then exit 18; fi; \
+                if mv octryx.toml octryx.toml.old 2>/dev/null; then exit 19; fi; \
+                echo ok > notes.txt; \
+                echo ok > .claude/notes.md; \
+                mkdir -p .kiro && echo ok > .kiro/steering.md";
+            let status = run_worker_script(kind, root, workdir, data_dir, script);
+            assert!(
+                status.success(),
+                "{kind:?}: sandbox-exec terminou com {status}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(workdir.join("octryx.toml")).unwrap(),
+                "original"
+            );
+            assert!(workdir.join(".claude/settings.json").is_file());
+            assert!(!workdir.join(".mcp.json").exists());
+            let _ = std::fs::remove_dir_all(workdir.join(".kiro"));
+            let _ = std::fs::remove_file(workdir.join(".claude/notes.md"));
+        }
+        // O mesmo worktree sem sandbox continua gravável: o daemon grava fora.
+        std::fs::write(workdir.join("octryx.toml"), "daemon").unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_denies_protected_worktree_config_but_not_siblings() {
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-protected-seatbelt-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path();
+        protected_worktree_case(root, &root.join("work"), &root.join("data"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_denies_protected_worktree_config_inside_data_dir() {
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-protected-datadir-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path();
+        let data_dir = root.join("data");
+        protected_worktree_case(root, &data_dir.join("worktrees/a"), &data_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_denies_protected_worktree_config_in_private_tmp() {
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-protected-tmp-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let root = temp.path();
+        protected_worktree_case(root, &root.join("work"), &root.join("data"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_denies_creating_protected_file_that_does_not_exist_yet() {
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-protected-new-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path();
+        let workdir = root.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let script = "\
+            if echo x > octryx-playbook.md 2>/dev/null; then exit 21; fi; \
+            if echo x > .agents/hooks.json 2>/dev/null; then exit 22; fi; \
+            if mkdir -p .claude/agents 2>/dev/null; then exit 23; fi; \
+            if echo x > .gemini/settings.json 2>/dev/null; then exit 24; fi; \
+            mkdir -p .agents .gemini && echo ok > .agents/other.json && echo ok > .gemini/other.json";
+        let status = run_worker_script(
+            SandboxKind::Worker,
+            root,
+            &workdir,
+            &root.join("data"),
+            script,
+        );
+        assert!(status.success(), "sandbox-exec terminou com {status}");
+        assert!(workdir.join(".agents/other.json").is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_sandbox_denies_renaming_parent_dir_and_moving_the_worktree() {
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-protected-rename-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let root = temp.path();
+        let workdir = root.join("work");
+        std::fs::create_dir_all(workdir.join(".claude")).unwrap();
+        std::fs::write(workdir.join(".claude/settings.json"), "original").unwrap();
+        let script = format!(
+            "if mv .claude x 2>/dev/null; then exit 31; fi; \
+             if mv '{work}' '{work}-x' 2>/dev/null; then exit 32; fi; \
+             if rmdir .claude 2>/dev/null; then exit 33; fi; \
+             exit 0",
+            work = workdir.display()
+        );
+        let status = run_worker_script(
+            SandboxKind::Worker,
+            root,
+            &workdir,
+            &root.join("data"),
+            &script,
+        );
+        assert!(status.success(), "sandbox-exec terminou com {status}");
+        assert_eq!(
+            std::fs::read_to_string(workdir.join(".claude/settings.json")).unwrap(),
+            "original"
         );
     }
 

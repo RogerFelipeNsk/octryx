@@ -7,7 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.7] - 2026-12-24
+## [0.1.8] - 2026-12-24
+
+This release includes the changes from the untagged 0.1.6 and 0.1.7 builds listed below. If you're upgrading from 0.1.5, finish or pause active runs before restarting the daemon. Check `octryx doctor` for sandbox support and review your project's policy settings.
+
+### Added
+
+- Agents pause after three consecutive denials or twenty in one session. Set `[policy] max_consecutive_denials` and `max_session_denials` to change the limits. Zero disables the corresponding limit. A run keeps its original settings.
+- `octryx approvals` shows the last five masked denials. Approving the pause resets the counters. The next command still needs its own policy decision. Denying keeps the pause in place. The agent can ask again after five minutes. Reads and Octryx tools remain available during a pause.
+- A worker delivery that changes protected configuration waits for human approval before checks. The request lists up to ten paths and applies to one commit. Denying returns the task to the worker with your note in the same round. The task clock pauses while the request is open.
+
+### Security
+
+- On macOS, Seatbelt blocks writes to protected Octryx and agent configuration by sandboxed workers, reviewers and checks. On both platforms the worker hook checks file edits and the daemon compares delivered commits with the task base. Linux Landlock still permits writes inside the worktree before submission.
+- The internal `octryx-netproxy` library has offline tests for authenticated HTTP and CONNECT. This release does not route agent traffic through it or restrict agent domains.
+
+### Fixed
+
+- The daemon explicitly releases its lock on shutdown so a restart can proceed while a child process is starting.
+
+## 0.1.7 — included in 0.1.8
 
 ### Added
 
@@ -58,7 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Human-only actions (approve, deny, apply policy, pause or end a run, stop all) are now refused for any caller inside an OS sandbox, even if it detached itself from the session's process tree; run them from a terminal outside the sandbox.
 - `docker`/`podman volume prune` asks for approval like `volume rm`, and global options with a value (`--context x`, `-H x`) no longer hide the subcommand.
 
-## [0.1.6] - 2026-12-22
+## 0.1.6 — included in 0.1.8
 
 ### Added
 
@@ -173,8 +192,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.7...HEAD
-[0.1.7]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.5...v0.1.7
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.5...v0.1.8
 [0.1.5]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.2...v0.1.3

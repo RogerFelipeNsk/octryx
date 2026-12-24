@@ -370,6 +370,29 @@ async fn comando_negado_ou_recusado_nao_gera_ponto_e_aprovado_gera() {
     assert!(refs_undo(repo, "sess-undo-b").is_empty());
     assert!(amb.eventos_undo("sess-undo-b").await.is_empty());
 
+    // Três negativas param a sessão. Retomá-la não aprova o comando
+    // nem cria um ponto de retorno por conta própria.
+    let list: ApprovalListResult = serde_json::from_value(
+        amb.rpc
+            .call(METHOD_APPROVAL_LIST, serde_json::json!({}))
+            .await["result"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(list.pending.len(), 1);
+    let stop = &list.pending[0];
+    assert_eq!(stop.tool, "octryx:denial_limit");
+    let resumed = amb
+        .rpc
+        .call(
+            METHOD_APPROVAL_DECIDE,
+            serde_json::json!({"approval_id": stop.approval_id, "approve": true}),
+        )
+        .await;
+    assert!(resumed.get("error").is_none(), "{resumed:?}");
+    assert!(refs_undo(repo, "sess-undo-b").is_empty());
+    assert!(amb.eventos_undo("sess-undo-b").await.is_empty());
+
     // Aprovado pelo humano: ponto antes de responder ao hook.
     assert_eq!(
         amb.hook_com_aprovacao(&token, repo, "git restore src", true)

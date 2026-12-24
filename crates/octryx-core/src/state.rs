@@ -80,6 +80,14 @@ const TRANSITIONS: &[TransitionRule] = &[
         actor: ActorRule::Core,
         round_effect: RoundEffect::Keep,
     },
+    // Entrega que mexe em config de agente e o humano negou: volta ao worker na mesma rodada (F2).
+    TransitionRule {
+        from: TaskStatus::Submitted,
+        to: TaskStatus::InProgress,
+        event_type: "returned",
+        actor: ActorRule::Core,
+        round_effect: RoundEffect::Keep,
+    },
     TransitionRule {
         from: TaskStatus::Submitted,
         to: TaskStatus::Checking,

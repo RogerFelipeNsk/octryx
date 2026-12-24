@@ -425,6 +425,12 @@ pub struct PolicyConfig {
     /// descarta algo no projeto. Depende da análise de `destructive_guard`.
     #[serde(default = "default_undo_checkpoints")]
     pub undo_checkpoints: bool,
+    /// Negações seguidas que param a sessão (padrão 3; `0` desliga).
+    #[serde(default = "default_max_consecutive_denials")]
+    pub max_consecutive_denials: u32,
+    /// Negações no total, na sessão, que a param (padrão 20; `0` desliga).
+    #[serde(default = "default_max_session_denials")]
+    pub max_session_denials: u32,
     /// Sandbox do Codex quando ele é o **lead** (o Codex não tem hook de pré-execução, então o
     /// sandbox nativo é a única proteção). O worker Codex sempre usa `workspace-write`.
     #[serde(default)]
@@ -533,6 +539,14 @@ fn default_undo_checkpoints() -> bool {
     true
 }
 
+fn default_max_consecutive_denials() -> u32 {
+    3
+}
+
+fn default_max_session_denials() -> u32 {
+    20
+}
+
 impl Default for PolicyConfig {
     fn default() -> Self {
         let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
@@ -556,6 +570,8 @@ impl Default for PolicyConfig {
             approval_timeout_seconds: default_approval_timeout_seconds(),
             destructive_guard: default_destructive_guard(),
             undo_checkpoints: default_undo_checkpoints(),
+            max_consecutive_denials: default_max_consecutive_denials(),
+            max_session_denials: default_max_session_denials(),
             codex_lead_sandbox: CodexSandboxMode::default(),
             lead_sandbox: LeadSandboxMode::default(),
             lead_writable: Vec::new(),
@@ -583,6 +599,14 @@ mod tests {
         );
         assert!(cfg.policy.destructive_guard);
         assert!(cfg.policy.undo_checkpoints);
+        assert_eq!(cfg.policy.max_consecutive_denials, 3);
+        assert_eq!(cfg.policy.max_session_denials, 20);
+        let cfg = OctryxConfig::from_toml_str(
+            "[policy]\nmax_consecutive_denials = 0\nmax_session_denials = 7\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.policy.max_consecutive_denials, 0);
+        assert_eq!(cfg.policy.max_session_denials, 7);
         let cfg = OctryxConfig::from_toml_str("[policy]\nundo_checkpoints = false\n").unwrap();
         assert!(!cfg.policy.undo_checkpoints);
         let cfg = OctryxConfig::from_toml_str("").unwrap();

@@ -9,11 +9,12 @@ members = [
   "crates/octryx-adapters",
   "crates/octryx-checks",
   "crates/octryx-confinement",
+  "crates/octryx-netproxy",
 ]
 exclude = ["spikes", "spikes/*"]
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = ""

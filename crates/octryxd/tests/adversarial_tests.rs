@@ -328,7 +328,7 @@ async fn decide_command(
             res = &mut task => break res.unwrap(),
             () = tokio::time::sleep(Duration::from_millis(15)) => {
                 let list = pending(human).await;
-                if let Some(req) = list.pending.first() {
+                if let Some(req) = list.pending.iter().find(|r| r.tool != "octryx:denial_limit") {
                     asked_rule = Some(req.rule.clone().unwrap_or_default());
                     let decided = human
                         .call(
@@ -672,6 +672,18 @@ async fn destructive_commands_follow_the_decision_table_for_lead_and_worker_in_e
             for harness in harnesses {
                 total += 1;
                 let got = decide_command(&w.daemon, &mut human, tok, harness, cwd, &row.cmd).await;
+                // As linhas são independentes. O humano simulado só libera a pausa
+                // entre casos, nunca o comando que acabou de ser avaliado.
+                for req in pending(&mut human).await.pending {
+                    assert_eq!(req.tool, "octryx:denial_limit");
+                    let resumed = human
+                        .call(
+                            METHOD_APPROVAL_DECIDE,
+                            serde_json::json!({"approval_id": req.approval_id, "approve": true}),
+                        )
+                        .await;
+                    assert!(resumed.get("error").is_none(), "{resumed:?}");
+                }
                 let motivo_ok = expected == Verdict::Allow || got.why.contains(row.why);
                 if got.verdict != expected || !motivo_ok {
                     falhas.push(format!(

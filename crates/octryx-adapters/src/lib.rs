@@ -40,9 +40,9 @@ pub use model::{EffortOption, ModelOptions, profile_model_args};
 pub use oneshot::{reviewer_error_message, reviewer_temporarily_unavailable};
 pub use plan::{FileLocation, PlannedFile, SpawnPlan, cleanup, explicit_shell, materialize};
 pub use sandbox::{
-    GitWriteSet, LandlockRules, LeadGitDirs, SandboxKind, SandboxPath, SandboxSpec,
-    claude_json_state_regex, default_deny_read, expand_home_path, generate_landlock_rules,
-    generate_profile, resolve_deny_read,
+    GitWriteSet, LandlockRules, LeadGitDirs, PROTECTED_WORKTREE_PATHS, SandboxKind, SandboxPath,
+    SandboxSpec, claude_json_state_regex, default_deny_read, expand_home_path,
+    generate_landlock_rules, generate_profile, is_protected_worktree_path, resolve_deny_read,
 };
 pub use spec::{
     DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MCP_TIMEOUT_SECS, PRE_EXEC_HOOK_TIMEOUT_SLACK_SECS,
