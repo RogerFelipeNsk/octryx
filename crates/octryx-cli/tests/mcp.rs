@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use octryx_core::SessionRole;
 use octryx_core::api::{
     ERR_FORBIDDEN, ERR_GUARDRAIL, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK,
-    METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_WHOAMI,
-    METHOD_EVENTS_WAIT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND,
-    METHOD_RUN_END, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_TASK_SIGNAL, tools, tools_for_role,
+    METHOD_AGENT_REVIEW, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
+    METHOD_AGENT_WHOAMI, METHOD_EVENTS_WAIT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY,
+    METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_TASK_SIGNAL, tools,
+    tools_for_role,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -173,6 +174,7 @@ fn dispatch_daemon(method: &str, params: &Value) -> (bool, Value) {
             true,
             json!({"items": [], "unread": 1, "timed_out": method == METHOD_EVENTS_WAIT}),
         ),
+        METHOD_AGENT_REVIEW => (true, json!({"untrusted_review_json":"abc","next_offset":6})),
         METHOD_AGENT_TASK_CREATE => {
             if role_for_token(token) != Some(SessionRole::Lead) {
                 return (
@@ -408,7 +410,30 @@ fn handshake_list_call_and_errors_by_role() {
     );
     assert_ne!(status["result"]["isError"], true, "{status}");
     assert_eq!(tool_text(&status)["run_id"], "run-example");
+    let wave = lead.request(
+        "tools/call",
+        json!({
+            "name":tools::STATUS,"arguments":{"summary":true,"offset":4}
+        }),
+    );
+    assert_ne!(wave["result"]["isError"], true);
+    assert!(daemon.calls.lock().unwrap().contains(&(
+        METHOD_AGENT_STATUS.into(),
+        json!({"token":"tok-lead","summary":true,"offset":4})
+    )));
 
+    let review = lead.request(
+        "tools/call",
+        json!({
+            "name": tools::READ_REVIEW,
+            "arguments":{"task_id":"T-42","round":2,"commit":"abc","offset":3,"limit":3}
+        }),
+    );
+    assert_eq!(tool_text(&review)["next_offset"], 6);
+    assert!(daemon.calls.lock().unwrap().contains(&(
+        METHOD_AGENT_REVIEW.into(),
+        json!({"token":"tok-lead","task_id":"T-42","round":2,"commit":"abc","offset":3,"limit":3})
+    )));
     let playbook = lead.request(
         "tools/call",
         json!({ "name": tools::GET_PLAYBOOK, "arguments": {} }),
@@ -441,6 +466,7 @@ fn handshake_list_call_and_errors_by_role() {
     let worker_tools = tool_names(&worker.request("tools/list", json!({})));
     assert!(!worker_tools.contains(&tools::GET_PLAYBOOK.to_string()));
     assert!(!worker_tools.contains(&tools::SPAWN_AGENT.to_string()));
+    assert!(!worker_tools.contains(&tools::READ_REVIEW.to_string()));
     assert!(!worker_tools.contains(&tools::CREATE_TASK.to_string()));
     assert!(!worker_tools.contains(&tools::UPDATE_TASK_BASE.to_string()));
     assert!(worker_tools.contains(&tools::ASK.to_string()));

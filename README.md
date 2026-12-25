@@ -398,6 +398,7 @@ The new values apply to sessions opened afterwards.
 octryx status                          # daemon ping
 octryx sessions [--all]
 octryx sessions show sess-w1
+octryx sessions metrics sess-w1
 octryx task show TASK-101
 octryx events list --filter 'tasks.TASK-101.>' --limit 50
 octryx events tail --filter '>'
@@ -407,6 +408,10 @@ octryx runs [--all]
 `--json` is global. Event subjects and payloads are data: treat agent-written text as untrusted.
 
 `octryx sessions` includes `warning` when a harness reports an operational problem. A common cause is a global hook resolving an outdated binary earlier in `PATH` (for example, an old `rtk`); `octryx doctor` helps identify missing or duplicate hook commands.
+
+Session metrics include unique and repeated message bodies, retries, empty waits and payload sizes. A pending count or a terminal hint can refer to a message without repeating its body. The lead gets a short approval notice and can fetch details with `read_review`. Use `status(summary=true)` for a compact task summary. See the [delivery guide](docs/plans/executions/022-eventos/plan.md) and [local usage monitor](docs/plans/executions/021-consumo/plan.md) for role totals and quota alerts.
+
+The installed CLI includes the monitor. Only this command requires Python 3. Run `octryx consumo onda --vigiar` from a Codex session, or supply the lead JSONL with `--sessao FILE`. Include separate sessions with `--worker FILE` and `--revisor FILE`. The monitor prints changes to the terminal at 30%, 20% and 10% remaining quota. Add `--continuo` to keep monitoring after 10%.
 
 ## Diagnosing the environment
 
@@ -630,6 +635,8 @@ flowchart LR
 Code lives under [`crates/`](crates/): `octryx-core`, `octryx-bus`, `octryx-pty`, `octryx-adapters`, `octryx-checks`, `octryxd`, `octryx-cli`.
 
 ## Contributing
+
+For compact validation output, use `scripts/check-resumido.sh local`, `linux` or `dados`. Each check keeps a private local log and returns its original exit status. The [EXEC-021 guide](docs/plans/executions/021-consumo/plan.md) covers optional local Codex usage measurements, quota alerts and comparisons across matched tasks. CI uses synthetic data.
 
 Useful work right now: adapters as harnesses change, deterministic tests, threat-model gaps, and Linux validation. Before opening a pull request, run `scripts/check.sh` and `scripts/check-sensitive.sh --all` (secret and personal-data scan). Tests never call real harnesses; the real-session driver and its fake-harness self-test are documented in [`scripts/real/`](scripts/real/README.md). Open an issue to start a discussion.
 

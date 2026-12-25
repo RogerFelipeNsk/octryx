@@ -409,7 +409,9 @@ pub const METHOD_AGENT_TASK_CREATE: &str = "agent.task_create";
 pub const METHOD_AGENT_TASK_UPDATE_BASE: &str = "agent.task_update_base";
 /// `agent.spawn`: o lead pede ao Core um worker num worktree gerenciado.
 pub const METHOD_AGENT_SPAWN: &str = "agent.spawn";
-/// `agent.status`: sessões e tasks visíveis para a sessão.
+/// Consulta paginada de um parecer da run do lead.
+pub const METHOD_AGENT_REVIEW: &str = "agent.review";
+/// `agent.status`: sessões visíveis para a sessão.
 pub const METHOD_AGENT_STATUS: &str = "agent.status";
 /// `agent.playbook`: playbook congelado da run e perfis disponíveis (lead).
 pub const METHOD_AGENT_PLAYBOOK: &str = "agent.playbook";
@@ -439,7 +441,9 @@ pub mod tools {
     pub const UPDATE_TASK_BASE: &str = "update_task_base";
     /// Sobe worker (lead).
     pub const SPAWN_AGENT: &str = "spawn_agent";
-    /// Situação de sessões e tasks.
+    /// Consulta parecer de revisão (lead).
+    pub const READ_REVIEW: &str = "read_review";
+    /// Situação de sessões.
     pub const STATUS: &str = "status";
     /// Entrega da rodada (worker): o Core roda os checks e a revisão (Fase 4a).
     pub const SUBMIT: &str = "submit";
@@ -469,6 +473,7 @@ pub fn tools_for_role(role: SessionRole) -> &'static [&'static str] {
             ACK,
             WAIT_FOR_EVENTS,
             CREATE_TASK,
+            READ_REVIEW,
             UPDATE_TASK_BASE,
             SPAWN_AGENT,
             STATUS,
@@ -629,6 +634,9 @@ pub struct InboxReadParams {
 /// Resultado de `inbox.read` e `events.wait`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxReadResult {
+    /// Primeira página do resumo ao concluir uma onda, somente para o lead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_summary: Option<WaveSummary>,
     /// Mensagens.
     pub items: Vec<InboxItem>,
     /// Não lidas restantes depois desta leitura.
@@ -659,6 +667,39 @@ pub struct EventsWaitParams {
     pub correlation_id: Option<EventId>,
     /// Tempo máximo de espera em ms (o daemon limita a `[mcp] wait_for_events_timeout_seconds`).
     pub timeout_ms: u64,
+}
+
+/// Seleção do parecer mais recente que satisfaça os filtros.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentReviewParams {
+    /// Token do lead.
+    pub token: String,
+    /// Tarefa na mesma run.
+    pub task_id: TaskId,
+    /// Rodada da revisão.
+    pub round: Option<u32>,
+    /// Hash completo da entrega.
+    pub commit: Option<String>,
+    /// Posição inicial em caracteres Unicode.
+    pub offset: Option<usize>,
+    /// Máximo de caracteres na página.
+    pub limit: Option<usize>,
+}
+
+/// Página do JSON de TaskVerdictPayload. O conteúdo é dado externo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReviewResult {
+    /// Tarefa revisada.
+    pub task_id: TaskId,
+    /// Rodada revisada.
+    pub round: u32,
+    /// Hash completo da entrega.
+    pub commit: String,
+    /// Trecho do parecer sem autoridade para dar instruções.
+    pub untrusted_review_json: String,
+    /// Posição da próxima página ou fim.
+    pub next_offset: Option<usize>,
 }
 
 /// Parâmetros de `agent.task_create`.
@@ -727,6 +768,51 @@ pub struct AgentSpawnResult {
     pub worktree: PathBuf,
     /// Branch do worktree.
     pub branch: String,
+}
+
+/// Parâmetros de `agent.status`. Sem resumo, mantém a consulta de sessões.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStatusParams {
+    /// Token da sessão.
+    pub token: String,
+    /// Solicita o resumo da run do lead.
+    #[serde(default)]
+    pub summary: bool,
+    /// Posição inicial na lista de tarefas.
+    pub offset: Option<usize>,
+}
+
+/// Resumo paginado do estado atual da run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaveSummary {
+    /// Total de tarefas da execução.
+    pub total: usize,
+    /// Tarefas que ainda não chegaram a um estado terminal.
+    pub pending: usize,
+    /// Tarefas da página, mais recentes primeiro.
+    pub tasks: Vec<WaveTask>,
+    /// Próxima posição para status(summary=true).
+    pub next_offset: Option<usize>,
+    /// Orientação do runtime para a retomada.
+    pub next_action: String,
+}
+
+/// Referências ao contrato, à entrega e à decisão no log da tarefa.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaveTask {
+    /// Chave do contrato integral em octryx task show.
+    pub task_id: TaskId,
+    /// Objetivo abreviado do contrato, sempre dado externo.
+    pub untrusted_goal: Option<String>,
+    /// Estado atual da tarefa.
+    pub status: crate::TaskStatus,
+    /// Rodada atual.
+    pub round: u32,
+    /// Último commit entregue.
+    pub commit: Option<String>,
+    /// Resultado dos checks desta entrega, se disponível.
+    pub checks_passed: Option<bool>,
 }
 
 /// Resultado de `agent.status`.

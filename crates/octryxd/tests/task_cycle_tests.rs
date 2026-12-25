@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use octryx_adapters::{Adapter, AdapterError, SessionSpec, SpawnPlan, StateDetector, VersionCheck};
 use octryx_core::api::{
-    AgentSpawnResult, ERR_FORBIDDEN, ERR_INVALID_TOKEN, InboxReadResult, METHOD_AGENT_SPAWN,
-    METHOD_AGENT_TASK_CREATE, METHOD_AGENT_TASK_UPDATE_BASE, METHOD_INBOX_READ,
-    METHOD_SESSION_SPAWN, METHOD_TASK_SIGNAL,
+    AgentSpawnResult, ERR_FORBIDDEN, ERR_INVALID_TOKEN, InboxReadResult, METHOD_AGENT_REVIEW,
+    METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
+    METHOD_AGENT_TASK_UPDATE_BASE, METHOD_INBOX_READ, METHOD_SESSION_SPAWN, METHOD_TASK_SIGNAL,
 };
 use octryx_core::{
     OscSequence, ScreenView, StartupDialog, StateChange, SubjectFilter, TaskId, TaskStatus,
@@ -354,6 +354,51 @@ time.sleep(30)
     assert!(spawn_lead2.get("error").is_none());
     let lead2_tok = wait_for_file(&w1_tok_file).await;
     fs::write(&w1_tok_file, "").unwrap();
+
+    for (token, code) in [
+        ("invalid-token", ERR_INVALID_TOKEN),
+        (w_not_owner_tok.as_str(), ERR_FORBIDDEN),
+        (lead2_tok.as_str(), ERR_FORBIDDEN),
+    ] {
+        let response = rpc
+            .call(
+                METHOD_AGENT_REVIEW,
+                serde_json::json!({"token":token,"task_id":"T-SIG-1"}),
+            )
+            .await;
+        assert_eq!(response["error"]["code"], code, "{response:?}");
+    }
+
+    let other_run = rpc
+        .call(
+            METHOD_AGENT_STATUS,
+            serde_json::json!({
+                "token":lead2_tok,"summary":true
+            }),
+        )
+        .await;
+    assert_eq!(
+        other_run["result"]["wave_summary"]["total"], 0,
+        "{other_run:?}"
+    );
+    let pending = rpc
+        .call(
+            METHOD_AGENT_STATUS,
+            serde_json::json!({
+                "token":lead_tok,"summary":true
+            }),
+        )
+        .await;
+    assert_eq!(pending["result"]["wave_summary"]["pending"], 1);
+    let forbidden = rpc
+        .call(
+            METHOD_AGENT_STATUS,
+            serde_json::json!({
+                "token":w_not_owner_tok,"summary":true
+            }),
+        )
+        .await;
+    assert_eq!(forbidden["error"]["code"], ERR_FORBIDDEN);
 
     let agent_spawn = rpc
         .call(
@@ -1069,6 +1114,39 @@ async fn checks_and_review_use_the_commit_the_worktree_started_from() {
                 .await
                 .unwrap();
             assert_eq!(status, TaskStatus::Approved, "{id}: {events:?}");
+            let commit = git_in(&spawned.worktree, &["rev-parse","HEAD"]);
+            let review = rpc.call(METHOD_AGENT_REVIEW, serde_json::json!({
+                "token":lead_token,"task_id":id,"commit":commit
+            })).await;
+            let payload: Value = serde_json::from_str(review["result"]["untrusted_review_json"].as_str().unwrap_or_else(|| panic!("{review:?}"))).unwrap();
+            assert_eq!(payload["verdict"]["summary"], "ok");
+            let expected = format!("{id} · {} · {commit} · aprovada · 0 observações · merge humano", spawned.session_id);
+            loop {
+                let response = rpc.call(METHOD_INBOX_READ, serde_json::json!({"token":lead_token})).await;
+                let inbox: InboxReadResult = serde_json::from_value(response["result"].clone()).unwrap();
+                if let Some(item) = inbox.items.iter().find(|item| item.body.starts_with(id)) {
+                    assert_eq!(item.body, expected);
+                    let summary = inbox.wave_summary.expect("resumo ao concluir a onda");
+                    assert_eq!(summary.pending, 0);
+                    let task = &summary.tasks[0];
+                    assert_eq!(task.task_id, task_id);
+                    assert_eq!(task.commit.as_deref(), Some(commit.as_str()));
+                    assert_eq!(task.checks_passed, Some(true));
+                    assert_eq!(task.untrusted_goal.as_deref(), Some("g"));
+                    if id=="T-NO-MAIN" {
+                        let continued = rpc.call(METHOD_AGENT_STATUS, serde_json::json!({
+                            "token":lead_token,"summary":true,"offset":3
+                        })).await;
+                        assert!(continued["result"].get("sessions").is_none());
+                        let page = &continued["result"]["wave_summary"];
+                        assert_eq!(page["total"],4);
+                        assert_eq!(page["tasks"][0]["task_id"],"T-OMITTED");
+                        assert!(page["next_offset"].is_null());
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let prompt = fs::read_to_string(reviewer_script.with_extension("prompt")).unwrap();
             assert!(prompt.contains(&format!("+// entrega {id}")), "{id}: {prompt}");
             assert!(!prompt.contains("lead.txt"), "{id}: {prompt}");

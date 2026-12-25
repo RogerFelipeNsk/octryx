@@ -1087,20 +1087,22 @@ async fn reviewer_resume_changes_with_dead_worker_notifies_lead() {
         .call("task.resume", serde_json::json!({"task_id":id}))
         .await;
     wait_task_terminal(&f.daemon, &task, TaskStatus::InProgress).await;
-    let events = f
-        .daemon
-        .bus()
-        .list(
-            &SubjectFilter::parse("msgs.lead-inv").unwrap(),
-            Some(1),
-            100,
-        )
-        .await
-        .unwrap();
-    assert!(events.iter().any(|event| {
-        let p = event.event.payload.to_string();
-        p.contains("spawn_agent") && p.contains(id) && p.contains("feedback.md")
-    }));
+    // A transição de estado e a publicação da mensagem são eventos distintos.
+    let filter = SubjectFilter::parse("msgs.lead-inv").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = f.daemon.bus().list(&filter, Some(1), 100).await.unwrap();
+            if events.iter().any(|event| {
+                let p = event.event.payload.to_string();
+                p.contains("spawn_agent") && p.contains(id) && p.contains("feedback.md")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("lead não recebeu instrução para substituir o worker");
     f.daemon.shutdown().await.unwrap();
 }
 

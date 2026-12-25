@@ -916,6 +916,33 @@ async fn unacked_message_returns_to_inbox_after_ack_wait() {
         )
         .await;
     assert!(ack.get("error").is_none());
+    let again = rpc
+        .call(
+            METHOD_INBOX_ACK,
+            serde_json::json!({
+                "token":tok_b,"message_ids":[sent.message_id]
+            }),
+        )
+        .await;
+    assert_eq!(again["result"]["acked"], 0);
+    assert_eq!(again["result"]["already_acked"], 1);
+    let foreign = rpc
+        .call(
+            METHOD_INBOX_ACK,
+            serde_json::json!({
+                "token":tok_a,"message_ids":[sent.message_id]
+            }),
+        )
+        .await;
+    assert!(foreign.get("error").is_some());
+    let traffic = daemon
+        .sessions()
+        .metrics(&octryx_core::SessionId::new("sess-ab").unwrap())
+        .await
+        .unwrap()
+        .traffic;
+    assert_eq!((traffic.distinct_bodies, traffic.repeated_bodies), (1, 1));
+    assert_eq!(traffic.channels["read"].retries, 1);
 
     clock.advance_ms(60_000);
     let after_ack: InboxReadResult = serde_json::from_value(

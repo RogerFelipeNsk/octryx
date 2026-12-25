@@ -554,3 +554,129 @@ fn generic_permission_denied_error_is_not_a_permission_prompt() {
         Some(SessionState::NeedsAttention)
     );
 }
+
+#[test]
+fn generic_default_permission_requires_an_explicit_request_or_opposing_options() {
+    let adapter = GenericAdapter::new(
+        "fake",
+        r"(?m)[$#>❯]\s*$",
+        Some(GenericAdapter::DEFAULT_PERMISSION),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = spec(dir.path(), dir.path());
+    for rows in [
+        "Allow? [y/n]",
+        "Do you want to proceed?",
+        "Press enter to confirm or esc to cancel",
+        "This needs your permission",
+        "Permission required to run rm",
+        "Allow / Deny",
+        "❯ 1. Allow once\n  2. Always allow\n  3. Deny",
+        "1) Yes, approve\n2) No, reject",
+    ] {
+        let screen = Rows(rows.lines().map(str::to_owned).collect());
+        let mut detector = adapter.detector(&spec);
+        for next in ["executando", "$"] {
+            let request = detector.on_screen(&screen).unwrap();
+            assert_eq!(request.state, SessionState::NeedsAttention, "{rows}");
+            assert!(detector.on_output(b"redraw").is_none());
+            assert!(detector.on_silence(Duration::from_secs(60)).is_none());
+            assert!(detector.on_screen(&screen).is_none());
+            let resumed = detector.on_screen(&Rows(vec![next.to_owned()])).unwrap();
+            assert_eq!(
+                resumed.state,
+                if next == "$" {
+                    SessionState::Idle
+                } else {
+                    SessionState::Busy
+                }
+            );
+        }
+    }
+
+    let distant = CursorLines {
+        lines: &[
+            "Allow once",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "Deny",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ],
+        cursor: (0, 0),
+    };
+    assert_eq!(
+        adapter.detector(&spec).on_screen(&distant).unwrap().state,
+        SessionState::Busy
+    );
+
+    for rows in [
+        "Permission denied",
+        "Permiss\nion denied",
+        "Permission granted",
+        "confirm changes in the docs",
+        "Esc to cancel",
+        "Log: Allow / Deny",
+        "1. Allow once",
+        "2. Reject",
+        "1. Allow once\nlog\nlog\nlog\n2. Reject",
+        "Allow once\n$",
+        "Allow? [y/n]\n$",
+        "Allow once\nDeny\n$",
+    ] {
+        let screen = Rows(rows.lines().map(str::to_owned).collect());
+        let state = adapter.detector(&spec).on_screen(&screen).unwrap().state;
+        assert_ne!(state, SessionState::NeedsAttention, "{rows}");
+    }
+}
+
+#[test]
+fn generic_osc_permission_survives_prompt_redraw_until_resumed() {
+    let adapter = GenericAdapter::new(
+        "fake",
+        r"(?m)[$#>❯]\s*$",
+        Some(GenericAdapter::DEFAULT_PERMISSION),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut detector = adapter.detector(&spec(dir.path(), dir.path()));
+    let signal = |data: &str| OscSequence {
+        code: 7501,
+        data: data.into(),
+    };
+    assert_eq!(
+        detector
+            .on_osc(&signal("state=blocked:kind=permission"))
+            .unwrap()
+            .state,
+        SessionState::NeedsAttention
+    );
+    assert!(
+        detector
+            .on_screen(&Lines(&["Allow? [y/n]", "fake> "]))
+            .is_none()
+    );
+    assert!(detector.on_silence(Duration::from_secs(3)).is_none());
+    assert_eq!(
+        detector.on_osc(&signal("state=working")).unwrap().state,
+        SessionState::Busy
+    );
+    assert_eq!(
+        detector.on_screen(&Lines(&["fake> "])).unwrap().state,
+        SessionState::Idle
+    );
+}

@@ -30,6 +30,20 @@ pub struct GenericAdapter {
 }
 
 impl GenericAdapter {
+    /// Pedidos explícitos ou menu com opções opostas. Palavras soltas em logs
+    /// ("permission", "confirm") e um rodapé "Esc to cancel" não bastam.
+    pub const DEFAULT_PERMISSION: &'static str = concat!(
+        r"(?im)^[ \t│┃>❯]*(",
+        r"allow\?|do you want to proceed\?|confirm\?|",
+        r"permission (?:required|request)\b|requesting permission for\b|",
+        r"[\w.-]+ needs your permission\b|",
+        r"(?:press )?enter to confirm[^\n]*esc to cancel\b|",
+        r"(?:allow|approve)\b[ \t]*(?:/|\|)[ \t]*(?:deny|reject)\b|",
+        r"(?:\d+[.)] *)?(?:yes, *)?(?:allow|approve)(?: once| for this session)?[ \t│┃]*$",
+        r"(?:\n[^\n]*){0,2}\n[ \t│┃>❯]*(?:\d+[.)] *)?(?:no, *)?(?:deny|reject)\b",
+        r")",
+    );
+
     /// `prompt` casa o texto inteiro da tela. `permission` só as últimas linhas
     /// e a região do cursor, para um "Allow?" antigo acima do prompt não prender
     /// a sessão em `NeedsAttention`. `silence_after` é o tempo mínimo sem saída
@@ -80,7 +94,7 @@ impl Adapter for GenericAdapter {
                     "pty-generic não injeta hooks nem MCP; o launcher precisa definir {} no ambiente do processo",
                     spec.token_env
                 ),
-                "detecção só por regex de tela e por silêncio".to_string(),
+                "detecção por tela, silêncio e bloqueio de permissão OSC 7501".to_string(),
             ],
         })
     }
@@ -92,6 +106,7 @@ impl Adapter for GenericAdapter {
             permission: self.permission.clone(),
             silence_after: self.silence_after,
             state: None,
+            osc_blocked: false,
         }))
     }
 
@@ -115,19 +130,31 @@ static PERMISSION_DENIED: LazyLock<Regex> = LazyLock::new(|| {
         .expect("regex constante válida")
 });
 
-fn permission_region(screen: &dyn ScreenView) -> String {
+fn permission_visible(screen: &dyn ScreenView, permission: &Regex, prompt: &Regex) -> bool {
     let (_, rows) = screen.size();
-    if rows == 0 {
-        return String::new();
-    }
     let (crow, _) = screen.cursor();
-    let last_start = rows.saturating_sub(PERMISSION_WINDOW);
-    let cursor_start = crow.saturating_sub(PERMISSION_WINDOW.saturating_sub(1));
-    (0..rows)
-        .filter(|row| *row >= last_start || (*row >= cursor_start && *row <= crow))
-        .map(|row| screen.row_text(row))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let cursor_end = crow.saturating_add(1).min(rows);
+    let tail = rows.saturating_sub(PERMISSION_WINDOW);
+    let start = cursor_end.saturating_sub(PERMISSION_WINDOW);
+    // Não forme um menu juntando opções de regiões distantes.
+    let regions = if cursor_end < tail {
+        [start..cursor_end, tail..rows]
+    } else {
+        [start..rows, rows..rows]
+    };
+    regions.into_iter().any(|region| {
+        if region.is_empty() {
+            return false;
+        }
+        let text = region
+            .map(|row| screen.row_text(row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = PERMISSION_DENIED.replace_all(&text, "");
+        // Um novo prompt abaixo do pedido indica que a interação já terminou.
+        let last_prompt = prompt.find_iter(&text).last().map_or(0, |m| m.start());
+        permission.find_iter(&text).any(|m| m.end() > last_prompt)
+    })
 }
 
 struct GenericDetector {
@@ -135,6 +162,7 @@ struct GenericDetector {
     permission: Option<Regex>,
     silence_after: Duration,
     state: Option<SessionState>,
+    osc_blocked: bool,
 }
 
 impl GenericDetector {
@@ -176,26 +204,39 @@ impl StateDetector for GenericDetector {
         )
     }
 
-    fn on_osc(&mut self, _osc: &OscSequence) -> Option<StateChange> {
-        None
+    fn on_osc(&mut self, osc: &OscSequence) -> Option<StateChange> {
+        if self.exited() || osc.code != 7501 {
+            return None;
+        }
+        // O cliente pode redesenhar o prompt enquanto aguarda uma decisão.
+        let state = match crate::codex::osc_fields(&osc.data) {
+            ("blocked", Some("permission")) => SessionState::NeedsAttention,
+            ("working", _) if self.osc_blocked => SessionState::Busy,
+            ("idle" | "done" | "clear", _) if self.osc_blocked => SessionState::Idle,
+            _ => return None,
+        };
+        self.osc_blocked = state == SessionState::NeedsAttention;
+        self.emit(state, StateSource::Osc, "permissão OSC 7501".into())
     }
 
     fn on_screen(&mut self, screen: &dyn ScreenView) -> Option<StateChange> {
-        if self.exited() {
+        if self.exited() || self.osc_blocked {
             return None;
         }
         let text = screen.text();
         if let Some(permission) = &self.permission
-            && permission.is_match(&PERMISSION_DENIED.replace_all(&permission_region(screen), ""))
+            && permission_visible(screen, permission, &self.prompt)
         {
-            let detail = format!("permissão /{}/", permission.as_str());
+            let detail = "pedido de permissão na tela".to_string();
             return self.emit(SessionState::NeedsAttention, StateSource::Screen, detail);
         }
         if self.prompt.is_match(&text) {
             let detail = format!("prompt /{}/", self.prompt.as_str());
             return self.emit(SessionState::Idle, StateSource::Screen, detail);
         }
-        if !self.needs_attention() && text.chars().any(|ch| !ch.is_whitespace()) {
+        // Uma tela preenchida após fechar o modal pode mostrar a execução
+        // em andamento, sem prompt. Bytes isolados ou silêncio não bastam.
+        if text.chars().any(|ch| !ch.is_whitespace()) {
             return self.emit(
                 SessionState::Busy,
                 StateSource::Screen,

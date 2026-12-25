@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
+### Added
+
+- Inspect message traffic with `octryx sessions metrics`. Monitor local Codex usage by role and quota thresholds with `octryx consumo` (requires Python 3).
+- Fetch full reviews on demand with `read_review` and resume from a compact run summary with `status(summary=true)`.
+
+### Changed
+
+- Send abbreviated approvals to the lead and include a summary when the latest approval closes a wave.
+- Separate pending counts from message bodies and suppress redundant terminal hints after inbox delivery.
+
+### Fixed
+
+- Accept repeated acknowledgements for recent messages in the same session and preserve retries for unconfirmed messages.
+- Recognize explicit permission requests in generic terminal clients and preserve OSC permission blocks across prompt redraws.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
@@ -215,7 +232,8 @@ This release includes the changes from the untagged 0.1.6 and 0.1.7 builds liste
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.5...v0.1.8
 [0.1.5]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.4...v0.1.5

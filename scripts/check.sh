@@ -14,6 +14,7 @@ run_step() {
   fi
 }
 
+run_step "EXEC-021" python3 -B -m unittest discover -s scripts/tests
 run_step "cargo fmt --all --check" cargo fmt --all --check
 run_step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings
 run_step "cargo test --workspace" cargo test --workspace

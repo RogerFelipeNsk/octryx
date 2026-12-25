@@ -751,7 +751,7 @@ fn thread_id(event: &HookEvent) -> Option<&str> {
         })
 }
 
-fn osc_fields(data: &str) -> (&str, Option<&str>) {
+pub(crate) fn osc_fields(data: &str) -> (&str, Option<&str>) {
     let mut state = "";
     let mut kind = None;
     for part in data.split(':') {
