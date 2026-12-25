@@ -631,6 +631,8 @@ Code lives under [`crates/`](crates/): `octryx-core`, `octryx-bus`, `octryx-pty`
 
 ## Contributing
 
+For compact validation output, use `scripts/check-resumido.sh local`, `linux` or `dados`. Each check keeps a private local log and returns its original exit status. The [EXEC-021 guide](docs/plans/executions/021-consumo/plan.md) covers optional local Codex usage measurements, quota alerts and comparisons across matched tasks. CI uses synthetic data.
+
 Useful work right now: adapters as harnesses change, deterministic tests, threat-model gaps, and Linux validation. Before opening a pull request, run `scripts/check.sh` and `scripts/check-sensitive.sh --all` (secret and personal-data scan). Tests never call real harnesses; the real-session driver and its fake-harness self-test are documented in [`scripts/real/`](scripts/real/README.md). Open an issue to start a discussion.
 
 ## License

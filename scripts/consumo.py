@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Medição local por onda do Codex e comparação de entregas da EXEC-021."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+from fractions import Fraction
+from statistics import median
+import sys
+import time
+
+
+def instante(texto):
+    valor = datetime.fromisoformat(texto.replace("Z", "+00:00"))
+    if valor.tzinfo is None:
+        raise ValueError("informe o fuso horário")
+    return valor.astimezone(timezone.utc)
+
+
+def numero(valor):
+    return type(valor) in (int, float) and math.isfinite(valor)
+
+
+def limites(payload, agora):
+    resultado = {}
+    for nome in ("primary", "secondary"):
+        janela = (payload.get("rate_limits") or {}).get(nome) or {}
+        usado = janela.get("used_percent")
+        fim = janela.get("resets_at")
+        minutos = janela.get("window_minutes")
+        if fim is not None and not numero(fim):
+            continue
+        if numero(usado) and 0 <= usado <= 100 and (fim is None or fim > agora):
+            resultado[nome] = {
+                "saldo": 100 - usado,
+                "minutos": minutos if numero(minutos) else None,
+                "reinicio": fim,
+            }
+    return resultado
+
+
+def decidir(janelas):
+    saldo = min((v["saldo"] for v in janelas.values()), default=None)
+    if saldo is None:
+        return "indisponivel", 1
+    if saldo <= 10:
+        return "alerta", 0
+    if saldo <= 30 or len(janelas) < 2:
+        return "economia", 1
+    return "normal", 2
+
+
+def contadores(info):
+    dados = info.get("total_token_usage") or {}
+    valores = tuple(dados.get(k) for k in (
+        "input_tokens", "cached_input_tokens", "output_tokens"
+    ))
+    if (not all(type(n) is int and n >= 0 for n in valores)
+            or valores[1] > valores[0]):
+        raise ValueError("contadores inválidos")
+    return valores
+
+
+class Sessao:
+    """Lê somente o trecho novo a cada atualização do monitor."""
+
+    def __init__(self, inicio, fim):
+        self.inicio, self.fim = inicio, fim
+        self.identificador = None
+        self.pai = None
+        self.posicao = 0
+        self.base = (0, 0, 0)
+        self.ultimo = None
+        self.amostras = 0
+        self.inicial = None
+        self.contexto = None
+        self.janelas = {}
+        self.data_limites = None
+        self.chamadas = self.caracteres = 0
+        self.incompleto = False
+
+    def ler(self, arquivo):
+        with arquivo.open("rb") as fluxo:
+            if fluxo.seek(0, 2) < self.posicao:
+                raise ValueError("histórico truncado")
+            fluxo.seek(self.posicao)
+            while True:
+                linha = fluxo.readline()
+                if not linha:
+                    break
+                try:
+                    evento = json.loads(linha)
+                except ValueError:
+                    if not linha.endswith(b"\n"):
+                        break  # Escrita concorrente, tentar de novo na próxima leitura.
+                    raise ValueError("registro inválido") from None
+                self.registrar(evento)
+                self.posicao = fluxo.tell()
+
+    def registrar(self, evento):
+        tipo = evento.get("type")
+        dados = evento.get("payload") or {}
+        if tipo == "session_meta":
+            if self.identificador and self.identificador != dados["id"]:
+                raise ValueError("identificadores conflitantes")
+            self.identificador = dados["id"]
+            origem = dados.get("source")
+            if isinstance(origem, dict):
+                self.pai = origem.get("subagent", {}).get("thread_spawn", {}).get("parent_thread_id")
+            return
+        if tipo not in ("event_msg", "response_item"):
+            return
+        data = instante(evento["timestamp"])
+        if self.fim and data > self.fim:
+            return
+        anterior = self.inicio and data < self.inicio
+        if tipo == "response_item":
+            if not anterior and dados.get("type") in ("custom_tool_call_output", "function_call_output"):
+                self.chamadas += 1
+                self.caracteres += len(str(dados.get("output", "")))
+            return
+        if dados.get("type") != "token_count":
+            return
+        if dados.get("rate_limits"):
+            self.janelas = limites(dados, data.timestamp())
+            self.data_limites = data
+        info = dados.get("info")
+        if not info:
+            return
+        atual = contadores(info)
+        if anterior:
+            self.base = atual
+            return
+        delta = [n - v for n, v in zip(atual, self.ultimo or self.base)]
+        if min(delta) < 0 or delta[1] > delta[0]:
+            self.incompleto = True
+        self.ultimo = atual
+        self.amostras += 1
+        chamada = info.get("last_token_usage") or {}
+        if self.amostras == 1:
+            entrada = chamada.get("input_tokens")
+            self.inicial = entrada if type(entrada) is int else None
+        janela = info.get("model_context_window")
+        tamanho = chamada.get("total_tokens")
+        if numero(janela) and janela > 0 and numero(tamanho):
+            self.contexto = round(100 * tamanho / janela, 1)
+
+    def resumo(self):
+        volume = None
+        if self.ultimo and not self.incompleto:
+            entrada, cache, saida = (n - v for n, v in zip(self.ultimo, self.base))
+            volume = dict(entrada_sem_cache=entrada - cache, cache=cache, saida=saida,
+                          volume=entrada - cache + saida)
+        return dict(tokens=volume, amostras=self.amostras, primeira_entrada=self.inicial,
+                    contexto_percentual=self.contexto, retornos=self.chamadas,
+                    caracteres=self.caracteres)
+
+
+def resumir(sessoes, agora):
+    principal = sessoes[0]
+    ids = {s.identificador for s in sessoes}
+    if not all(ids) or len(ids) != len(sessoes):
+        raise ValueError("sessão repetida ou ausente")
+    if any(s.pai != principal.identificador for s in sessoes[1:]):
+        raise ValueError("agente de outra sessão")
+    partes = [s.resumo() for s in sessoes]
+    total = None
+    if all(p["tokens"] is not None for p in partes):
+        total = sum(p["tokens"]["volume"] for p in partes)
+    janelas = {k: v for k, v in principal.janelas.items()
+               if v["reinicio"] is None or v["reinicio"] > agora.timestamp()}
+    modo, maximo = decidir(janelas)
+    avisos = []
+    if total is None:
+        avisos.append("Contagem incompleta ou reiniciada. Medição inconclusiva.")
+    if modo == "alerta":
+        avisos.append("Saldo de até 10%. Avise o usuário e salve a retomada.")
+    if modo == "indisponivel":
+        avisos.append("Cota indisponível.")
+    if (principal.contexto or 0) >= 70:
+        avisos.append("Prepare um resumo de retomada.")
+    if principal.caracteres > 60000:
+        avisos.append("Revise leituras repetidas e resuma os logs.")
+    if any((p["primeira_entrada"] or 0) > 20000 for p in partes[1:]):
+        avisos.append("Revise o contexto inicial dos agentes.")
+    return dict(volume=total, sessoes=partes, janelas=janelas, modo=modo,
+                max_agentes_simultaneos=maximo, avisos=avisos,
+                leitura=principal.data_limites.isoformat() if principal.data_limites else None)
+
+
+def avaliar(pares):
+    if not isinstance(pares, list):
+        raise ValueError("lista esperada")
+    vistos = set()
+    economias, tempos = [], []
+    qualidade = True
+    for par in pares:
+        chave = par["par"]
+        if type(chave) is not int or chave <= 0 or chave in vistos:
+            raise ValueError("par inválido ou repetido")
+        vistos.add(chave)
+        if par["comparavel"] is not True:
+            continue
+        referencia, piloto = par["referencia"], par["piloto"]
+        for etapa in (referencia, piloto):
+            for campo in ("volume", "aceites", "segundos_ativos"):
+                if type(etapa[campo]) is not int or etapa[campo] < 0:
+                    raise ValueError("contagem inválida")
+        if not all(etapa[k] for etapa in (referencia, piloto)
+                   for k in ("volume", "aceites", "segundos_ativos")):
+            continue
+        qualidade &= piloto["checks_ok"] is True and piloto["retrabalho_contexto"] is False
+        razao = Fraction(referencia["aceites"], piloto["aceites"])
+        economias.append(100 * (1 - piloto["volume"] * razao / referencia["volume"]))
+        tempos.append(100 * (piloto["segundos_ativos"] * razao / referencia["segundos_ativos"] - 1))
+    estado = "inconclusivo"
+    if len(economias) >= 3 and len(economias) == len(pares):
+        passou = (qualidade and median(economias) >= 30 and median(tempos) <= 20)
+        estado = "aprovado" if passou else "revisar"
+    return dict(estado=estado, pares_validos=len(economias),
+                economias=[round(float(n), 2) for n in economias],
+                tempos=[round(float(n), 2) for n in tempos],
+                economia_mediana=round(float(median(economias)), 2) if economias else None,
+                tempo_mediano=round(float(median(tempos)), 2) if tempos else None)
+
+
+def arquivo_atual():
+    chave = os.environ.get("CODEX_THREAD_ID", "")
+    if not re.fullmatch(r"[a-fA-F0-9-]{32,36}", chave):
+        raise ValueError("informe --sessao")
+    base = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    arquivos = list(base.glob(f"sessions/*/*/*/*-{chave}.jsonl"))
+    if len(arquivos) != 1:
+        raise ValueError("sessão local indisponível")
+    return arquivos[0]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    comandos = parser.add_subparsers(dest="comando", required=True)
+    onda = comandos.add_parser("onda", help="mede a sessão atual ou arquivos explícitos")
+    onda.add_argument("--sessao", type=Path, help="JSONL do orquestrador")
+    onda.add_argument("--agente", type=Path, action="append", default=[])
+    onda.add_argument("--agregado", action="store_true", help="a raiz já contabiliza os filhos")
+    onda.add_argument("--inicio", type=instante, help="ISO 8601 com fuso")
+    onda.add_argument("--fim", type=instante, help="ISO 8601 com fuso")
+    onda.add_argument("--vigiar", action="store_true", help="avisa nas mudanças de faixa")
+    comparar = comandos.add_parser("avaliar", help="avalia pares de tarefas")
+    comparar.add_argument("arquivo", type=Path)
+    args = parser.parse_args()
+    if args.comando == "avaliar":
+        print(json.dumps(avaliar(json.loads(args.arquivo.read_text(encoding="utf-8")))))
+        return
+    if args.agregado and args.agente:
+        parser.error("não some agentes a uma contagem agregada")
+    if args.fim and (args.vigiar or (args.inicio and args.fim <= args.inicio)):
+        parser.error("intervalo inválido ou incompatível com --vigiar")
+    arquivos = [args.sessao or arquivo_atual(), *args.agente]
+    sessoes = [Sessao(args.inicio, args.fim) for _ in arquivos]
+    anterior = None
+    while True:
+        for sessao, arquivo in zip(sessoes, arquivos):
+            sessao.ler(arquivo)
+        resumo = resumir(sessoes, args.fim or datetime.now(timezone.utc))
+        faixa = (resumo["modo"], resumo["avisos"], tuple(v["reinicio"] for v in resumo["janelas"].values()))
+        if faixa != anterior:
+            print(json.dumps(resumo, ensure_ascii=False), flush=True)
+            anterior = faixa
+        if not args.vigiar or resumo["modo"] == "alerta":
+            return
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        sys.exit("Medição indisponível. Confira os arquivos, o formato e os contadores.")
