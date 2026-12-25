@@ -1,10 +1,12 @@
 """Cenários locais sem clientes, credenciais ou históricos reais."""
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -64,11 +66,71 @@ class Medicao(unittest.TestCase):
         self.executar("--agregado", "--agente", str(self.filho), sucesso=False)
         self.assertEqual(self.executar("--agregado")["volume"], 240)
 
+    def test_papeis_e_tentativas(self):
+        outra = self.filho.with_name("segunda.jsonl")
+        worker = self.filho.with_name("worker.jsonl")
+        gravar(worker, meta("worker"), evento(1, 7, 4, 1))
+        gravar(self.filho, meta("r1", "privado"), evento(1, 10, 3, 1))
+        gravar(outra, meta("r2"), evento(1, 15, 5, 2))
+        r = self.executar("--worker", worker, "--revisor", self.filho, "--revisor", outra)
+        self.assertEqual(r["volume"], 264)
+        self.assertEqual(r["volume_por_papel"], dict(lead=240, worker=4, revisor=20))
+        self.assertEqual(r["cobertura"]["codex"], dict(informadas=4, medidas=4))
+        self.assertEqual([p["tentativa"] for p in r["sessoes"][2:]], [1, 2])
+        self.assertEqual(r["sessoes"][2]["origem"], "token_count.info.total_token_usage")
+        self.assertEqual(self.executar("--papel", "revisor")["volume_por_papel"]["revisor"], 240)
+        self.executar("--agente", worker, sucesso=False)
+        self.executar("--agregado", "--revisor", outra, sucesso=False)
+        self.executar("--revisor", outra, "--worker", outra, sucesso=False)
+        self.assertIsNone(self.executar("--agregado")["volume_por_papel"]["lead"])
+
+    def test_cobertura_parcial(self):
+        parcial = evento(1, 10, 3, 1)
+        del parcial["payload"]["info"]["total_token_usage"]["cached_input_tokens"]
+        gravar(self.filho, meta("r1"), parcial)
+        r = self.executar("--revisor", self.filho, "--sem-telemetria", "worker", "claude")
+        self.assertIsNone(r["volume"])
+        self.assertEqual(r["volume_por_papel"], dict(lead=240, worker=None, revisor=None))
+        self.assertEqual(r["cobertura"]["codex"], dict(informadas=2, medidas=1))
+        self.assertEqual(r["cobertura"]["claude"], dict(informadas=1, medidas=0))
+        self.assertEqual(r["sessoes"][1]["origem"], "indisponivel")
+
     def test_faixas(self):
-        for saldo, limite in [(31, 2), (30, 1), (11, 1), (10, 0), (0, 0)]:
+        for saldo, modo, limite in [(31, "normal", 2), (30, "economia", 1),
+                                    (21, "economia", 1), (20, "retomada", 0),
+                                    (11, "retomada", 0), (10, "alerta", 0), (0, "alerta", 0)]:
             janelas = dict(primary=dict(saldo=98), secondary=dict(saldo=saldo))
-            self.assertEqual(consumo.decidir(janelas)[1], limite)
+            self.assertEqual(consumo.decidir(janelas), (modo, limite))
         self.assertEqual(consumo.decidir({}), ("indisponivel", 1))
+
+    def test_prioridade_oscilacao_e_reinicio_independente(self):
+        emitidos = {}
+        janelas = dict(primary=dict(saldo=30, reinicio=10), secondary=dict(saldo=10, reinicio=20))
+        self.assertEqual(consumo.alertar(janelas, emitidos), dict(faixa=10, janelas=["secondary"]))
+        self.assertIsNone(consumo.alertar({}, emitidos))
+        self.assertIsNone(consumo.alertar(janelas, emitidos))
+        janelas["secondary"]["saldo"] = 20
+        self.assertIsNone(consumo.alertar(janelas, emitidos))
+        janelas["primary"]["reinicio"] = 30
+        self.assertEqual(consumo.alertar(janelas, emitidos), dict(faixa=30, janelas=["primary"]))
+
+    def test_monitor_continuo(self):
+        saldos = iter([30, 30, 21, 20, 20, 11, 10, 10, 31, 20, 10])
+
+        def atualizar(_):
+            saldo = next(saldos, None)
+            if saldo is None:
+                raise KeyboardInterrupt
+            gravar(self.arquivo, evento(4, 350, 150, 40, saldo))
+
+        args = ["consumo.py", "onda", "--sessao", str(self.arquivo), "--vigiar", "--continuo"]
+        with patch.object(sys, "argv", args), patch.object(sys, "stdout", io.StringIO()) as saida, \
+                patch.object(consumo.time, "sleep", atualizar), self.assertRaises(KeyboardInterrupt):
+            consumo.main()
+        leituras = [json.loads(l) for l in saida.getvalue().splitlines()]
+        self.assertEqual([r["modo"] for r in leituras],
+                         ["normal", "economia", "retomada", "alerta", "normal", "retomada", "alerta"])
+        self.assertEqual([r["alerta"]["faixa"] for r in leituras if r["alerta"]], [30, 20, 10])
 
     def test_ausencia_e_reinicio(self):
         self.arquivo.write_text(json.dumps(meta("privado")) + "\n")

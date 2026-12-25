@@ -13,12 +13,14 @@ pub mod landlock;
 mod network;
 pub mod policy;
 mod resume;
+mod review;
 pub mod rpc;
 pub mod runs;
 mod sandbox;
 pub mod security;
 pub mod service;
 pub mod sessions;
+mod wave;
 
 pub use daemon::{
     DaemonConfig, DaemonHandle, MAX_UNIX_SOCKET_PATH_BYTES, default_data_dir, start_daemon,

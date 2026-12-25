@@ -263,6 +263,8 @@ enum SignalKind {
 
 #[derive(Debug, Subcommand)]
 enum SessionsAction {
+    /// Métricas de atividade e tráfego em JSON.
+    Metrics { id: String },
     /// Detalhes de uma sessão.
     Show {
         /// Id da sessão.
@@ -754,6 +756,15 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Sessions { all, action } => match action {
+            Some(SessionsAction::Metrics { id }) => {
+                let params = SessionRef {
+                    session_id: SessionId::new(id)?,
+                };
+                let res = client
+                    .call("session.metrics", serde_json::to_value(params)?)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
             Some(SessionsAction::Show { id }) => {
                 let session_id = SessionId::new(id)?;
                 let params = SessionRef { session_id };

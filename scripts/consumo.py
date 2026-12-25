@@ -43,12 +43,41 @@ def limites(payload, agora):
     return resultado
 
 
+PAPEIS = ("lead", "worker", "revisor")
+AVISOS = {
+    10: "Saldo de até 10%. Avise o usuário e consolide a retomada.",
+    20: "Saldo de até 20%. Evite novas frentes e prepare a retomada.",
+    30: "Saldo de até 30%. Limite a uma frente.",
+}
+
+
+def faixa(saldo):
+    return next((n for n in AVISOS if saldo <= n), None)
+
+
+def alertar(janelas, emitidos):
+    """Memoriza a faixa mais grave por janela, mesmo se a leitura oscilar."""
+    novos = {}
+    for nome, janela in janelas.items():
+        atual = faixa(janela["saldo"])
+        chave = (nome, janela["reinicio"])
+        if atual is not None and atual < emitidos.get(chave, 100):
+            emitidos[chave] = atual
+            novos[nome] = atual
+    if not novos:
+        return None
+    grave = min(novos.values())
+    return dict(faixa=grave, janelas=[k for k, v in novos.items() if v == grave])
+
+
 def decidir(janelas):
     saldo = min((v["saldo"] for v in janelas.values()), default=None)
     if saldo is None:
         return "indisponivel", 1
     if saldo <= 10:
         return "alerta", 0
+    if saldo <= 20:
+        return "retomada", 0
     if saldo <= 30 or len(janelas) < 2:
         return "economia", 1
     return "normal", 2
@@ -59,6 +88,8 @@ def contadores(info):
     valores = tuple(dados.get(k) for k in (
         "input_tokens", "cached_input_tokens", "output_tokens"
     ))
+    if None in valores:
+        return None
     if (not all(type(n) is int and n >= 0 for n in valores)
             or valores[1] > valores[0]):
         raise ValueError("contadores inválidos")
@@ -68,7 +99,9 @@ def contadores(info):
 class Sessao:
     """Lê somente o trecho novo a cada atualização do monitor."""
 
-    def __init__(self, inicio, fim):
+    def __init__(self, inicio, fim, papel=None, exige_pai=True):
+        self.papel = papel
+        self.exige_pai = exige_pai
         self.inicio, self.fim = inicio, fim
         self.identificador = None
         self.pai = None
@@ -132,6 +165,9 @@ class Sessao:
         if not info:
             return
         atual = contadores(info)
+        if atual is None:
+            self.incompleto = True
+            return
         if anterior:
             self.base = atual
             return
@@ -160,14 +196,42 @@ class Sessao:
                     caracteres=self.caracteres)
 
 
-def resumir(sessoes, agora):
+def consolidar(partes):
+    cobertura = {}
+    por_papel = dict.fromkeys(PAPEIS)
+    revisoes = 0
+    for parte in partes:
+        papel = parte["papel"]
+        if papel == "revisor":
+            revisoes += 1
+            parte["tentativa"] = revisoes
+        cliente = cobertura.setdefault(parte["cliente"], dict(informadas=0, medidas=0))
+        cliente["informadas"] += 1
+        cliente["medidas"] += int(parte["tokens"] is not None)
+    for papel in PAPEIS:
+        grupo = [p["tokens"] for p in partes if p["papel"] == papel]
+        if grupo and all(grupo):
+            por_papel[papel] = sum(t["volume"] for t in grupo)
+    return cobertura, por_papel
+
+
+def resumir(sessoes, agora, emitidos=None, ausentes=()):
     principal = sessoes[0]
     ids = {s.identificador for s in sessoes}
     if not all(ids) or len(ids) != len(sessoes):
         raise ValueError("sessão repetida ou ausente")
-    if any(s.pai != principal.identificador for s in sessoes[1:]):
-        raise ValueError("agente de outra sessão")
-    partes = [s.resumo() for s in sessoes]
+    partes = []
+    for i, sessao in enumerate(sessoes):
+        if i and sessao.pai != principal.identificador and (sessao.exige_pai or sessao.pai is not None):
+            raise ValueError("agente de outra sessão")
+        parte = sessao.resumo()
+        funcao = sessao.papel or ("worker" if i else "lead")
+        parte.update(papel=funcao, cliente="codex",
+                     origem="token_count.info.total_token_usage" if parte["tokens"] else "indisponivel")
+        partes.append(parte)
+    for funcao, cliente in ausentes:
+        partes.append(dict(papel=funcao, cliente=cliente, tokens=None, origem="indisponivel"))
+    cobertura, por_papel = consolidar(partes)
     total = None
     if all(p["tokens"] is not None for p in partes):
         total = sum(p["tokens"]["volume"] for p in partes)
@@ -177,17 +241,19 @@ def resumir(sessoes, agora):
     avisos = []
     if total is None:
         avisos.append("Contagem incompleta ou reiniciada. Medição inconclusiva.")
-    if modo == "alerta":
-        avisos.append("Saldo de até 10%. Avise o usuário e salve a retomada.")
+    alerta = alertar(janelas, {} if emitidos is None else emitidos)
     if modo == "indisponivel":
         avisos.append("Cota indisponível.")
     if (principal.contexto or 0) >= 70:
         avisos.append("Prepare um resumo de retomada.")
     if principal.caracteres > 60000:
         avisos.append("Revise leituras repetidas e resuma os logs.")
-    if any((p["primeira_entrada"] or 0) > 20000 for p in partes[1:]):
+    if any((p.get("primeira_entrada") or 0) > 20000 for p in partes[1:]):
         avisos.append("Revise o contexto inicial dos agentes.")
+    if alerta:
+        avisos.append(AVISOS[alerta["faixa"]])
     return dict(volume=total, sessoes=partes, janelas=janelas, modo=modo,
+                alerta=alerta, cobertura=cobertura, volume_por_papel=por_papel,
                 max_agentes_simultaneos=maximo, avisos=avisos,
                 leitura=principal.data_limites.isoformat() if principal.data_limites else None)
 
@@ -245,6 +311,12 @@ def main():
     onda = comandos.add_parser("onda", help="mede a sessão atual ou arquivos explícitos")
     onda.add_argument("--sessao", type=Path, help="JSONL do orquestrador")
     onda.add_argument("--agente", type=Path, action="append", default=[])
+    onda.add_argument("--papel", choices=PAPEIS, default="lead", help="papel da raiz")
+    onda.add_argument("--worker", type=Path, action="append", default=[])
+    onda.add_argument("--revisor", type=Path, action="append", default=[])
+    onda.add_argument("--sem-telemetria", nargs=2, metavar=("PAPEL", "CLIENTE"),
+                      action="append", default=[])
+    onda.add_argument("--continuo", action="store_true", help="mantém --vigiar após 10%")
     onda.add_argument("--agregado", action="store_true", help="a raiz já contabiliza os filhos")
     onda.add_argument("--inicio", type=instante, help="ISO 8601 com fuso")
     onda.add_argument("--fim", type=instante, help="ISO 8601 com fuso")
@@ -255,22 +327,35 @@ def main():
     if args.comando == "avaliar":
         print(json.dumps(avaliar(json.loads(args.arquivo.read_text(encoding="utf-8")))))
         return
-    if args.agregado and args.agente:
+    if args.continuo and not args.vigiar:
+        parser.error("--continuo exige --vigiar")
+    for papel, cliente in args.sem_telemetria:
+        if papel not in PAPEIS or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", cliente):
+            parser.error("papel ou nome curto do cliente inválido")
+    if args.agregado and (args.agente or args.worker or args.revisor or args.sem_telemetria):
         parser.error("não some agentes a uma contagem agregada")
     if args.fim and (args.vigiar or (args.inicio and args.fim <= args.inicio)):
         parser.error("intervalo inválido ou incompatível com --vigiar")
-    arquivos = [args.sessao or arquivo_atual(), *args.agente]
-    sessoes = [Sessao(args.inicio, args.fim) for _ in arquivos]
+    raiz = "agregado" if args.agregado else args.papel
+    fontes = [(args.sessao or arquivo_atual(), raiz, False)]
+    fontes.extend((a, "worker", True) for a in args.agente)
+    fontes.extend((a, "worker", False) for a in args.worker)
+    fontes.extend((a, "revisor", False) for a in args.revisor)
+    sessoes = [Sessao(args.inicio, args.fim, papel, exige) for _, papel, exige in fontes]
     anterior = None
+    emitidos = {}
     while True:
-        for sessao, arquivo in zip(sessoes, arquivos):
+        for sessao, (arquivo, _, _) in zip(sessoes, fontes):
             sessao.ler(arquivo)
-        resumo = resumir(sessoes, args.fim or datetime.now(timezone.utc))
-        faixa = (resumo["modo"], resumo["avisos"], tuple(v["reinicio"] for v in resumo["janelas"].values()))
-        if faixa != anterior:
+        resumo = resumir(sessoes, args.fim or datetime.now(timezone.utc), emitidos,
+                         args.sem_telemetria)
+        avisos = [a for a in resumo["avisos"] if a not in AVISOS.values()]
+        estado = (resumo["modo"], avisos,
+                  [(k, v["reinicio"], faixa(v["saldo"])) for k, v in resumo["janelas"].items()])
+        if estado != anterior or resumo["alerta"]:
             print(json.dumps(resumo, ensure_ascii=False), flush=True)
-            anterior = faixa
-        if not args.vigiar or resumo["modo"] == "alerta":
+            anterior = estado
+        if not args.vigiar or (resumo["modo"] == "alerta" and not args.continuo):
             return
         time.sleep(30)
 

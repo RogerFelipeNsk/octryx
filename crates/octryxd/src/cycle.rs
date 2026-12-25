@@ -1538,11 +1538,11 @@ async fn run_oneshot_review(
             );
             params
                 .sessions
-                .notify_lead_task_outcome(
+                .notify_lead_approved(
                     &params.worker_session_id,
                     &params.task_id,
-                    "aprovada pelo revisor; o merge da branch do worker é do humano",
-                    &verdict.summary,
+                    &params.commit,
+                    verdict.items.len(),
                 )
                 .await;
         }

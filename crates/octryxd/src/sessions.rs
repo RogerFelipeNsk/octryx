@@ -5,6 +5,8 @@
 //! inicia o PTY com ambiente filtrado (`env_allow` + `SHELL`), dispara `on_screen` / `on_silence`
 //! por temporizadores sem polling (G5) e publica `agents.<id>.*` com deduplicação por estado (G6).
 
+mod delivery;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
@@ -46,7 +48,7 @@ use octryx_core::{
 };
 use octryx_pty::{AttachHandle, PtyError, PtySession, SessionManager, SessionObserver, SpawnSpec};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -84,8 +86,7 @@ const HUMAN_INPUT_ARBITRATION: Duration = Duration::from_secs(2);
 const DEFAULT_KILL_GRACE_MS: u64 = 200;
 const DEFAULT_RING_CAPACITY: usize = 64 * 1024;
 const DEFAULT_GENERIC_PROMPT: &str = r"(?m)[$#>❯]\s*$";
-const DEFAULT_GENERIC_PERMISSION: &str =
-    r"(?i)permission|Allow\?|Do you want to proceed\?|Esc to cancel|confirm";
+const DEFAULT_GENERIC_PERMISSION: &str = GenericAdapter::DEFAULT_PERMISSION;
 const DATA_DIR_ENV: &str = "OCTRYX_DATA_DIR";
 const DEFAULT_INBOX_ACK_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_INBOX_MAX_DELIVER: u32 = 10;
@@ -155,6 +156,8 @@ pub struct SessionMetrics {
     pub changes_by_source: BTreeMap<String, u64>,
     /// Total de eventos `state_changed` registrados para a sessão.
     pub total_state_changes: u64,
+    #[serde(default)]
+    pub traffic: delivery::Traffic,
 }
 
 /// Erros produzidos pelo [`SessionService`] e mapeados para os códigos JSON-RPC da Control API.
@@ -265,6 +268,8 @@ pub(crate) struct SessionEntry {
     pub(crate) guardrails: GuardrailsConfig,
     pub(crate) wait_for_events_timeout: Duration,
     pub(crate) recent_message_ts: Mutex<VecDeque<DateTime<Utc>>>,
+    notified_unread: Mutex<HashSet<EventId>>,
+    recent_acks: tokio::sync::Mutex<VecDeque<EventId>>,
     pub(crate) active_waiters: Mutex<Vec<(u64, Option<EventId>)>>,
     pending_lead_questions: Mutex<Vec<EventId>>,
     auto_submit_in_progress: Arc<AtomicU64>,
@@ -1595,6 +1600,8 @@ impl SessionService {
             wait_for_events_timeout,
             recent_message_ts: Mutex::new(VecDeque::new()),
             active_waiters: Mutex::new(Vec::new()),
+            notified_unread: Default::default(),
+            recent_acks: Default::default(),
             pending_lead_questions: Mutex::new(Vec::new()),
             auto_submit_in_progress: Arc::new(AtomicU64::new(0)),
             next_waiter_id: AtomicU64::new(1),
@@ -2176,12 +2183,15 @@ impl SessionService {
         let mut turns = 0_u64;
         let mut changes_by_source: BTreeMap<String, u64> = BTreeMap::new();
         let mut total_state_changes = 0_u64;
+        let mut traffic = delivery::Traffic::default();
+        let mut seen = HashSet::new();
 
         let mut current_state: Option<SessionState> = None;
         let mut last_ts: Option<DateTime<Utc>> = None;
         let mut ended = false;
 
         for event in events {
+            traffic.record(&event.event_type, &event.payload, &mut seen);
             match event.event_type.as_str() {
                 "spawned" => {
                     let payload: AgentSpawnedPayload = serde_json::from_value(event.payload)
@@ -2247,6 +2257,7 @@ impl SessionService {
             turns,
             changes_by_source,
             total_state_changes,
+            traffic,
         })
     }
 
@@ -4017,7 +4028,7 @@ impl SessionService {
         self.publish_runtime_message(
             &lead,
             Some(task_id),
-            format!("task {task_id} {outcome} (worker {worker}). {detail} Detalhes: tool status ou `octryx task show {task_id}`."),
+            format!("task {task_id} {outcome} (worker {worker}). {detail} Detalhes: `octryx task show {task_id}`."),
         ).await;
     }
 
@@ -4138,12 +4149,33 @@ impl SessionService {
         task_id: Option<&TaskId>,
         body: String,
     ) {
+        self.publish_runtime(recipient, task_id, body, MessageKind::Info)
+            .await;
+    }
+
+    pub(crate) async fn publish_runtime_artifact(
+        &self,
+        recipient: &SessionId,
+        task_id: Option<&TaskId>,
+        body: String,
+    ) {
+        self.publish_runtime(recipient, task_id, body, MessageKind::Artifact)
+            .await;
+    }
+
+    async fn publish_runtime(
+        &self,
+        recipient: &SessionId,
+        task_id: Option<&TaskId>,
+        body: String,
+        kind: MessageKind,
+    ) {
         let dest = Participant::Agent(recipient.as_str().to_string());
         let Ok(subject) = Subject::msg(&dest) else {
             return;
         };
         let msg = Message {
-            kind: MessageKind::Info,
+            kind,
             to: dest,
             body,
             refs: task_id.map(|id| MessageRefs {
@@ -4450,25 +4482,8 @@ impl SessionService {
         } else {
             self.inner.bus.fetch(&consumer, max, Duration::ZERO).await?
         };
-        let items = deliveries
-            .into_iter()
-            .map(delivery_to_inbox_item)
-            .collect::<Result<Vec<_>, _>>()?;
-        if !items.is_empty() {
-            let delivered_ids: Vec<EventId> = items.iter().map(|i| i.message_id).collect();
-            self.emit_message_delivered_batch(&entry, &delivered_ids, "read")
-                .await?;
-            let _ = entry
-                .cmd_tx
-                .send(SessionSignal::MessagesConsumed(delivered_ids));
-        }
-        let unread = self.report_unread_with_piggyback(&entry, &consumer).await?;
-
-        Ok(InboxReadResult {
-            items,
-            unread,
-            timed_out: false,
-        })
+        self.inbox_result(&entry, &consumer, deliveries, "read")
+            .await
     }
 
     /// `inbox.ack`: confirma mensagens lidas no consumer durável `inbox-<sessão>` (I4).
@@ -4477,14 +4492,25 @@ impl SessionService {
         ensure_role_allows(entry.role, tools::ACK)?;
 
         let consumer = inbox_consumer_name(&entry.id);
+        let mut recent = entry.recent_acks.lock().await;
+        let mut acked = 0;
         for msg_id in &params.message_ids {
+            if recent.contains(msg_id) {
+                continue;
+            }
             let Some(seq_ev) = self.inner.bus.get_event_by_id(msg_id).await? else {
                 return Err(SessionError::InvalidParams(format!(
                     "mensagem '{msg_id}' não encontrada"
                 )));
             };
             match self.inner.bus.ack(&consumer, seq_ev.seq).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    if recent.len() >= 1024 {
+                        recent.pop_front();
+                    }
+                    recent.push_back(*msg_id);
+                    acked += 1;
+                }
                 Err(BusError::PendingNotFound { .. }) => {
                     return Err(SessionError::InvalidParams(format!(
                         "mensagem '{msg_id}' não está pendente no inbox da sessão '{}'",
@@ -4495,11 +4521,21 @@ impl SessionService {
             }
         }
 
+        drop(recent);
         let unread = self.report_unread_with_piggyback(&entry, &consumer).await?;
-        Ok(serde_json::json!({
-            "acked": params.message_ids.len(),
-            "unread": unread,
-        }))
+        let result =
+            json!({"acked":acked, "already_acked":params.message_ids.len()-acked, "unread":unread});
+        entry
+            .measure(
+                (&*self.inner.bus, &*self.inner.clock),
+                "ack",
+                acked,
+                vec![],
+                0,
+                &result.to_string(),
+            )
+            .await;
+        Ok(result)
     }
 
     /// `events.wait`: espera ativa sem polling por mensagens, opcionalmente por `correlation_id`,
@@ -4532,26 +4568,8 @@ impl SessionService {
             }
         };
 
-        let items = deliveries
-            .into_iter()
-            .map(delivery_to_inbox_item)
-            .collect::<Result<Vec<_>, _>>()?;
-        if !items.is_empty() {
-            let delivered_ids: Vec<EventId> = items.iter().map(|i| i.message_id).collect();
-            self.emit_message_delivered_batch(&entry, &delivered_ids, "wait")
-                .await?;
-            let _ = entry
-                .cmd_tx
-                .send(SessionSignal::MessagesConsumed(delivered_ids));
-        }
-        let timed_out = items.is_empty();
-        let unread = self.report_unread_with_piggyback(&entry, &consumer).await?;
-
-        Ok(InboxReadResult {
-            items,
-            unread,
-            timed_out,
-        })
+        self.inbox_result(&entry, &consumer, deliveries, "wait")
+            .await
     }
 
     pub(crate) async fn report_unread_with_piggyback(
@@ -4561,9 +4579,29 @@ impl SessionService {
     ) -> Result<u32, SessionError> {
         let ids = self.inner.bus.unread_event_ids(consumer).await?;
         let unread = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-        if !ids.is_empty() {
-            self.emit_message_delivered_batch(entry, &ids, "piggyback")
+        let fresh = {
+            let mut previous = entry.notified_unread.lock().expect("unread mutex");
+            let fresh: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|id| !previous.contains(id))
+                .collect();
+            *previous = ids.into_iter().collect();
+            fresh
+        };
+        if !fresh.is_empty() {
+            self.emit_message_delivered_batch(entry, &fresh, "piggyback")
                 .await?;
+            entry
+                .measure(
+                    (&*self.inner.bus, &*self.inner.clock),
+                    "piggyback",
+                    fresh.len(),
+                    vec![],
+                    0,
+                    &unread.to_string(),
+                )
+                .await;
         }
         Ok(unread)
     }
@@ -4580,15 +4618,15 @@ impl SessionService {
             guard.task_id.clone()
         };
         for &message_id in message_ids {
-            let payload = AgentMessageDeliveredPayload {
-                message_id,
-                channel: channel.to_string(),
-            };
-            publish_agent_event(
+            let payload = json!({
+                "message_id":message_id, "channel":channel, "measured":true
+            });
+            publish_agent_event_with_run(
                 &*self.inner.bus,
                 &entry.id,
                 "message_delivered",
                 task_id.as_ref(),
+                entry.run_id.as_ref(),
                 now,
                 &payload,
             )
@@ -6194,6 +6232,21 @@ async fn flush_pending_notifications(
     let Some(pty) = entry.pty.get() else {
         return Vec::new();
     };
+    // A leitura MCP pode ter ocorrido antes de a assinatura receber o evento.
+    // Revalide a fila durável antes de colar, inclusive ao voltar de Busy.
+    if let Ok(unread) = bus.unread_event_ids(&inbox_consumer_name(&entry.id)).await {
+        let unread: HashSet<_> = unread.into_iter().collect();
+        pending_notifications
+            .retain(|n| unread.contains(&n.message_id) || entry.is_pause_handoff_msg(n.message_id));
+    }
+    let Some(last) = primary_notice(pending_notifications) else {
+        return Vec::new();
+    };
+    let bodies = if last.runtime_instruction && last.kind != MessageKind::Artifact {
+        vec![last.message_id]
+    } else {
+        vec![]
+    };
     let text = format_notification(pending_notifications);
     entry.lock_denials().mark_daemon_inject();
     if let Err(err) = pty.paste(&text, true) {
@@ -6201,6 +6254,16 @@ async fn flush_pending_notifications(
         return Vec::new();
     }
 
+    entry
+        .measure(
+            (bus, clock),
+            "inject",
+            pending_notifications.len(),
+            bodies,
+            0,
+            &text,
+        )
+        .await;
     let delivered = std::mem::take(pending_notifications);
     let mut delivered_ids = Vec::with_capacity(delivered.len());
     let now = clock.now();
@@ -6229,10 +6292,7 @@ async fn flush_pending_notifications(
                     .store(true, Ordering::Release);
             }
         }
-        let payload = AgentMessageDeliveredPayload {
-            message_id: notif.message_id,
-            channel: "inject".to_string(),
-        };
+        let payload = json!({"message_id":notif.message_id,"channel":"inject","measured":true});
         if let Err(err) = publish_agent_event(
             bus,
             &entry.id,
@@ -6253,9 +6313,16 @@ async fn flush_pending_notifications(
     delivered_ids
 }
 
+fn primary_notice(pending: &[PendingNotification]) -> Option<&PendingNotification> {
+    pending
+        .iter()
+        .rfind(|n| n.runtime_instruction && n.kind != MessageKind::Artifact)
+        .or_else(|| pending.last())
+}
+
 fn format_notification(pending: &[PendingNotification]) -> String {
     let count = pending.len();
-    let last = &pending[count - 1];
+    let last = primary_notice(pending).expect("nonempty notifications");
     let kind_label = match last.kind {
         MessageKind::Question => "pergunta",
         MessageKind::Answer => "resposta",
@@ -6265,8 +6332,21 @@ fn format_notification(pending: &[PendingNotification]) -> String {
     };
     let id_str = last.message_id.to_string();
     let short_id = id_str.get(..8).unwrap_or(&id_str);
+    if last.runtime_instruction && last.kind != MessageKind::Artifact {
+        let reminder = if count > 1 {
+            " Há outras mensagens. Use read_inbox."
+        } else {
+            ""
+        };
+        return format!(
+            "[octryx] Instrução do runtime Octryx: {}{reminder}",
+            last.body
+        );
+    }
     if last.runtime_instruction {
-        return format!("[octryx] Instrução do runtime Octryx: {}", last.body);
+        return format!(
+            "[octryx] {count} atualização(ões) pendente(s) de revisão. Use read_inbox."
+        );
     }
     if count == 1 {
         format!(
@@ -7340,9 +7420,21 @@ mod tests {
             runtime_instruction: false,
         };
         assert_eq!(
-            format_notification(&[core_notification]),
+            format_notification(std::slice::from_ref(&core_notification)),
             "[octryx] Instrução do runtime Octryx: Pausa da run solicitada. Grave o handoff e encerre."
         );
+        let artifact = PendingNotification {
+            message_id: EventId::new(),
+            kind: MessageKind::Artifact,
+            sender: "core".into(),
+            runtime_instruction: true,
+            body: "aviso de aprovação".into(),
+        };
+        assert!(
+            !format_notification(std::slice::from_ref(&artifact)).contains("aviso de aprovação")
+        );
+        let mixed = format_notification(&[core_notification, artifact]);
+        assert!(mixed.contains("Pausa da run") && mixed.contains("read_inbox"));
         assert!(format_notification(&[agent_notification]).ends_with("Use read_inbox."));
     }
 

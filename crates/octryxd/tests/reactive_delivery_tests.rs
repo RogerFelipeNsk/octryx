@@ -287,6 +287,15 @@ async fn reactive_delivery_handles_idle_busy_needs_attention_burst_and_all_chann
     )
     .unwrap();
     assert_eq!(pig_send.unread, 2);
+    let repeated = rpc
+        .call(
+            METHOD_MSG_SEND,
+            serde_json::json!({
+                "token": target_tok, "to":"sender-r", "kind":"info", "body":"pong 2"
+            }),
+        )
+        .await;
+    assert_eq!(repeated["result"]["unread"], 2);
 
     // Target vai para NeedsAttention -> mais 1 mensagem, NUNCA injeta.
     send_hook(
@@ -385,6 +394,18 @@ async fn reactive_delivery_handles_idle_busy_needs_attention_burst_and_all_chann
         lines_before_wait,
         "mensagem entregue por events.wait não deveria injetar notificação no terminal"
     );
+
+    let traffic = daemon
+        .sessions()
+        .metrics(&SessionId::new("target-r").unwrap())
+        .await
+        .unwrap()
+        .traffic;
+    assert_eq!(traffic.channels["piggyback"].messages, 2);
+    assert_eq!(traffic.channels["read"].bodies, 3);
+    assert_eq!(traffic.channels["wait"].bodies, 1);
+    assert_eq!(traffic.channels["inject"].bodies, 0);
+    assert_eq!((traffic.distinct_bodies, traffic.repeated_bodies), (4, 0));
 
     // 6. Confirma eventos agents.target-r.message_delivered com os 4 canais.
     let delivered_events = daemon
