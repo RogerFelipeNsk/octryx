@@ -411,6 +411,8 @@ octryx runs [--all]
 
 Session metrics include unique and repeated message bodies, retries, empty waits and payload sizes. A pending count or a terminal hint can refer to a message without repeating its body. The lead gets a short approval notice and can fetch details with `read_review`. Use `status(summary=true)` for a compact task summary. See the [delivery guide](docs/plans/executions/022-eventos/plan.md) and [local usage monitor](docs/plans/executions/021-consumo/plan.md) for role totals and quota alerts.
 
+The installed CLI includes the monitor. Only this command requires Python 3. Run `octryx consumo onda --vigiar` from a Codex session, or supply the lead JSONL with `--sessao FILE`. Include separate sessions with `--worker FILE` and `--revisor FILE`. The monitor prints changes to the terminal at 30%, 20% and 10% remaining quota. Add `--continuo` to keep monitoring after 10%.
+
 ## Diagnosing the environment
 
 Use `octryx doctor --no-harness-exec` to locate clients without starting them. The report marks versions as unchecked. This also works with `--json`. The default version checks execute each client's version command, which may access OS services.

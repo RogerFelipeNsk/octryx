@@ -316,7 +316,7 @@ def main():
     onda.add_argument("--revisor", type=Path, action="append", default=[])
     onda.add_argument("--sem-telemetria", nargs=2, metavar=("PAPEL", "CLIENTE"),
                       action="append", default=[])
-    onda.add_argument("--continuo", action="store_true", help="mantém --vigiar após 10%")
+    onda.add_argument("--continuo", action="store_true", help="mantém --vigiar após 10%%")
     onda.add_argument("--agregado", action="store_true", help="a raiz já contabiliza os filhos")
     onda.add_argument("--inicio", type=instante, help="ISO 8601 com fuso")
     onda.add_argument("--fim", type=instante, help="ISO 8601 com fuso")

@@ -72,6 +72,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Mede consumo local do Codex e compara ondas (requer Python 3).
+    #[command(disable_help_flag = true)]
+    Consumo {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Configura os perfis e os limites do usuário ou projeto, sem abrir clientes.
     Setup(setup::Args),
     /// Consulta a configuração efetiva e a origem de cada campo.
@@ -406,6 +412,23 @@ async fn main() -> Result<()> {
         );
     }
     match cli.command {
+        Commands::Consumo { args } => {
+            use std::os::unix::process::CommandExt;
+            // Programa fixo incorporado. -I exclui módulos do projeto e PYTHONPATH.
+            let err = std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    concat!(
+                        "import sys; sys.argv[0] = 'octryx consumo'\n",
+                        include_str!("../../../scripts/consumo.py")
+                    ),
+                ])
+                .args(args)
+                .exec();
+            return Err(err).context("octryx consumo requer python3 no PATH");
+        }
         Commands::Setup(args) => return setup::run(args, cli.data_dir, cli.json).await,
         Commands::Config {
             action: setup::ConfigAction::Show,
@@ -454,7 +477,8 @@ async fn main() -> Result<()> {
     let mut client = ControlClient::connect(&data_dir).await?;
 
     match cli.command {
-        Commands::Setup(_)
+        Commands::Consumo { .. }
+        | Commands::Setup(_)
         | Commands::Config { .. }
         | Commands::Sandbox(_)
         | Commands::Init { .. }
