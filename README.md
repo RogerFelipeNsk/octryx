@@ -11,20 +11,22 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/status-v1-7c3aed?style=flat-square" alt="Status: v1">
-  <img src="https://img.shields.io/badge/platform-macOS-informational?style=flat-square" alt="Platform: macOS">
+  <img src="https://img.shields.io/github/v/release/RogerFelipeNsk/octryx?style=flat-square" alt="Latest GitHub release">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-informational?style=flat-square" alt="Platforms: macOS and Linux">
   <img src="https://img.shields.io/badge/rust-2024_edition-orange?style=flat-square" alt="Rust 2024 edition">
   <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue?style=flat-square" alt="License: MIT or Apache-2.0">
 </p>
 
 ---
 
-Octryx is a local orchestration runtime for AI coding agents. You pick any supported harness as **lead**. The lead plans and delegates; workers execute in visible terminals; a oneshot reviewer scores each delivery; a deterministic core owns state, checks, limits and security.
+Octryx is a local orchestration runtime for AI coding agents. Choose a **lead** to plan and delegate work. Workers run in terminals you can attach to. The daemon checks each submitted commit before a separate reviewer returns a verdict.
 
 It is **vendor-agnostic**. Claude Code, Codex CLI, Antigravity (`agy`) and Kiro CLI have dedicated adapters and can take any role. Other CLIs, such as Cursor's `cursor-agent`, run as workers through the generic PTY adapter.
 
 > [!NOTE]
-See the [architecture overview](docs/architecture.md) in Portuguese for the main components and their responsibilities.
+> For teams that separate implementation, QA, Git operations and releases, see [role-based workflows](docs/workflows.md). The [example configuration](docs/workflows.example.toml) uses dry-run commands.
+>
+> See the [architecture overview](docs/architecture.md) in Portuguese for the main components and their responsibilities.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
 
@@ -35,6 +37,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 - [Why Octryx?](#why-octryx)
 - [Supported harnesses and platforms](#supported-harnesses-and-platforms)
 - [Install](#install)
+- [Upgrade an existing installation](#upgrade-an-existing-installation)
 - [Install from source](#install-from-source)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
@@ -42,9 +45,10 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 - [Pause, resume and end](#pause-resume-and-end)
 - [Prefix shortcuts](#prefix-shortcuts)
 - [Command policy and approvals](#command-policy-and-approvals)
-- [GitHub for the lead](#github-for-the-lead)
+- [GitHub access by session](#github-access-by-session)
 - [Inspecting runs](#inspecting-runs)
 - [Diagnosing the environment](#diagnosing-the-environment)
+- [Cleaning old worktrees](#cleaning-old-worktrees)
 - [Security model](#security-model)
 - [Architecture](#architecture)
 - [Contributing](#contributing)
@@ -91,13 +95,35 @@ Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and arm6
 curl -fsSL https://raw.githubusercontent.com/RogerFelipeNsk/octryx/main/scripts/install.sh | sh
 ```
 
-The script picks your platform, downloads the latest release, checks its SHA-256 and installs `octryx`, `octryxd` and, on Linux, `octryx-sandbox` into `~/.local/bin` (no `sudo`). `OCTRYX_VERSION=0.1.0` pins a version and `OCTRYX_INSTALL_DIR` changes the folder. Keep the binaries together: the CLI and the daemon look for each other in their own folder. After an upgrade, run `octryx stop --all` to end live sessions and the running daemon; the next session starts the new binary. The 0.1.0 and 0.1.1 CLIs leave the daemon running, so use the command from the new version.
+The script picks your platform, downloads the latest release, checks its SHA-256 and installs `octryx`, `octryxd` and, on Linux, `octryx-sandbox` into `~/.local/bin` (no `sudo`).
 
-The macOS binaries are not signed. `curl` does not set the quarantine flag, so they run as installed; a tarball downloaded with a browser needs `xattr -d com.apple.quarantine` on each binary.
+## Upgrade an existing installation
+
+Octryx 0.3.0 has no built-in `update` or `rollback` command. For a release installation, rerun the installer in the directory containing the current binaries. Check the path first. If you build from source, follow the [source instructions](#install-from-source) instead.
+
+```sh
+command -v octryx
+octryx --version
+octryxd --version
+octryx status
+```
+
+If the daemon is running, inspect `octryx sessions` and finish or pause active runs first. When it is safe to end **all** sessions, run `octryx stop --all`. Skip this step if the daemon is already stopped.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/RogerFelipeNsk/octryx/main/scripts/install.sh |
+  OCTRYX_INSTALL_DIR="$(dirname "$(command -v octryx)")" sh
+octryx --version
+octryxd --version
+```
+
+The example assumes `command -v octryx` points to the executable in a writable directory. Keep the binaries together. To pin a release, add `OCTRYX_VERSION=0.3.0` alongside `OCTRYX_INSTALL_DIR`. The next lead launch starts the daemon. Check its version with `octryx status`.
+
+The installer checks the downloaded checksum. For GitHub build attestations and manual package verification, see the [release guide](docs/releasing.md). macOS packages are not notarized.
 
 ## Install from source
 
-You need Git, Rust 1.85 or newer (the workspace uses the 2024 edition; tested with 1.100) and the harness CLIs you want to use, already installed and logged in.
+You need Git, Rust with 2024 edition support (CI uses Rust 1.100) and the harness CLIs you want to use, already installed and logged in.
 
 ```bash
 git clone https://github.com/RogerFelipeNsk/octryx.git
@@ -121,11 +147,11 @@ From a git repository:
 octryx init
 ```
 
-That writes `octryx.toml` with the default profiles (`claude`, `codex`, `agy`, `kiro`, `cursor`), policy, guardrails and notify settings, plus a commented `octryx-playbook.md` template (never overwritten, even with `--force`). Commit both on the base branch so later diffs stay in scope.
+That writes `octryx.toml` with the default profiles (`claude`, `codex`, `agy`, `kiro`, `cursor`), policy, guardrails and notify settings, plus a commented `octryx-playbook.md` template (never overwritten, even with `--force`). Review both files before sharing them. Keep private paths, credentials and machine-specific settings out of the repository.
 
-The default reviewer is Claude Code (`[roles.reviewer] profile = "claude"`). If you do not use Claude Code, point it at another profile before the first run, for example `profile = "codex"`.
+Without a workflow, the default reviewer is Claude Code (`[roles.reviewer] profile = "claude"`). If you do not use Claude Code, point it at another profile before the first run, for example `profile = "codex"`.
 
-Start a lead. Profile names (`claude`, `codex`, `agy`, `kiro`, `cursor`, or any other key in `octryx.toml`) are a clap *external subcommand*: they are not listed under `octryx --help` Commands. The launcher starts `octryxd` if needed, spawns the harness in a PTY, and intercepts `Ctrl-]`:
+Start a lead. Profile names (`claude`, `codex`, `agy`, `kiro`, or another lead-capable profile in `octryx.toml`) are a clap *external subcommand*: they are not listed under `octryx --help` Commands. The launcher starts `octryxd` if needed, spawns the harness in a PTY, and intercepts `Ctrl-]`:
 
 ```bash
 octryx claude
@@ -143,7 +169,7 @@ claude --octryx
 
 ### Slash commands and MCP tools
 
-Octryx injects slash commands into the lead session and an MCP server (`octryx mcp`) into every agent session:
+The dedicated adapters expose Octryx commands through the client’s own command or skill system. Names and invocation vary by client. The generic PTY adapter does not provide the same integration.
 
 | Slash command | What it does |
 | --- | --- |
@@ -154,11 +180,15 @@ Octryx injects slash commands into the lead session and an MCP server (`octryx m
 | `/pause` | Pause the run |
 | `/end` | End the run |
 
+The MCP server (`octryx mcp`) exposes the following tools by default for integrated clients.
+
 | Role | MCP tools |
 | --- | --- |
-| Lead | `get_playbook`, `create_task`, `update_task_base`, `spawn_agent`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `pause_run`, `end_run`, `handoff_done` |
+| Lead | `github`, `read_review`, `get_playbook`, `create_task`, `update_task_base`, `spawn_agent`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `pause_run`, `end_run`, `handoff_done` |
 | Worker | `submit`, `report_progress`, `status`, `send`, `ask`, `reply`, `read_inbox`, `ack`, `wait_for_events`, `handoff_done` |
 | Reviewer | none (oneshot, read-only) |
+
+With a workflow enabled, the session’s function narrows the catalog and can grant `flow` or `github` actions to eligible workers. The daemon checks each call. GitHub also needs [explicit session authorization](#github-access-by-session). See `octryx sessions show SESSION_ID` for the assigned function and permissions.
 
 ### `/start` and project playbook
 
@@ -202,7 +232,7 @@ octryx doctor --no-harness-exec
 
 ### Optional strict profile
 
-The default profile is `standard`. For a project that needs an explicit read list, run the following commands from a human terminal outside a session.
+Without an active workflow, the default sandbox profile is `standard`. An active workflow uses strict isolation. For a project that needs an explicit read list, run the following commands from a human terminal outside a session.
 
 ```sh
 octryx sandbox setup
@@ -262,9 +292,12 @@ With a default worker, use `/dispatch <task>` or omit `profile` in the MCP tool 
 | `[policy]` | `sandbox_profile`, `network_domains`, `isolate_caches`, `deny_patterns`, `ask_patterns`, `destructive_guard`, `undo_checkpoints`, `max_consecutive_denials`, `max_session_denials`, `approval_timeout_seconds`, `lead_sandbox`, `lead_writable`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
-| `[ui]` | `prefix_key`, `open_workers`, `status_line` |
+| `[ui]` | `prefix_key` for launcher shortcuts |
 | `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`, `needs_attention`, `reviewer_unavailable`); `command = []` turns notifications off. The text can come from agents: pass the placeholders as separate arguments, never inside a shell script |
-| `[daemon]` | `idle_shutdown_minutes` |
+| `workflow` and `[workflows.<name>]` | Active workflow name at the top level, with `lead`, `roles` and `default` in the named table |
+| `[functions.<name>]` | Role, profile, grants, project paths, delegation, checks, branch limits and approval requirements |
+
+The configuration parser also accepts `ui.open_workers`, `ui.status_line` and `daemon.idle_shutdown_minutes`. The current runtime does not use these settings to open windows, render a status line or shut down an idle daemon.
 
 ### Model and effort per profile
 
@@ -299,7 +332,7 @@ Before running checks, the daemon asks for human approval if the submitted commi
 
 The review covers root directories `.github/workflows`, `.github/actions`, `.circleci`, `.buildkite`, `ci`, `scripts`, `hooks`, `.githooks` and `.husky`. It also covers common build files at any depth, including `Makefile`, `Dockerfile`, `Cargo.toml`, `build.rs`, `package.json`, `pyproject.toml`, `pom.xml` and Gradle scripts. These paths are matched by name. Other project-specific scripts may still run as part of the checks. Workers can edit automation files before submitting them.
 
-A worker delivers by committing. The `post-commit` hook (or the MCP tool `submit`) signals the core:
+In the default workflow a worker delivers by committing. In the [separate GitFlow example](docs/workflows.md#delegation-example), the implementation worker hands off a patch and the GitFlow worker commits it. The `post-commit` hook (or the MCP tool `submit`) signals the core:
 
 1. **Checks** run (`octryx-checks`): allowed-path scope, secret/personal-data scan, then the commands in the task contract.
 2. Checks fail → the task returns to the worker with `.octryx/feedback.md` in the inbox.
@@ -397,9 +430,9 @@ octryx policy apply    # asks for confirmation; only works outside agent session
 
 The new values apply to sessions opened afterwards.
 
-## GitHub for the lead
+## GitHub access by session
 
-GitHub access starts disabled. In a separate human terminal, use the live lead ID from `octryx sessions` and the repository matching its local `origin`. The daemon needs Git and an authenticated GitHub CLI in a standard system or Homebrew binary directory. Use a GitHub account or credential scoped to the intended repository. Keep tokens out of prompts, project configuration and worker environments.
+GitHub access starts disabled. In a separate human terminal, use the authorized session’s ID from `octryx sessions` and the repository matching its local `origin`. The daemon needs Git and an authenticated GitHub CLI in a standard system or Homebrew binary directory. Use a GitHub account or credential scoped to the intended repository. Keep tokens out of prompts, project configuration and worker environments.
 
 ```sh
 octryx sessions
@@ -410,7 +443,7 @@ octryx approve APPROVAL_ID
 octryx github SESSION_ID off
 ```
 
-The lead can use the MCP tool `github`. Workers and reviewers cannot invoke it. The daemon sends requests to github.com and returns limited structured results. This does not change the client's network sandbox or shell command policy. Treat titles and paths as untrusted data.
+Without a workflow, only the lead can use `github`. With a workflow, the lead, QA, GitFlow and release functions can be granted read actions. Only GitFlow can request push and PR creation. Only the release function can request merge, tag and release. Reviewers have no GitHub tool. Enable access separately for each session. The daemon sends requests to github.com and returns limited structured results. This does not change the client's network sandbox or shell command policy. Treat titles and paths as untrusted data.
 
 | Action | Input and behavior |
 | --- | --- |
@@ -492,13 +525,13 @@ Everything is revalidated immediately before each removal. Worktrees are removed
 
 Octryx is a **local, same-user** runtime. It is not a container or a multi-tenant service. On macOS (Seatbelt) and Linux (Landlock) it adds an OS sandbox that limits what the lead, workers, review and checks can write; it does not isolate them from the rest of your user account.
 
-**What v1 does:**
+**Runtime controls**
 
 - Agents authenticate to `octryx mcp` with a per-session token (`OCTRYX_SESSION_TOKEN`). The MCP catalog is role-based: workers cannot create tasks, spawn agents, pause/end the run or approve work.
 - The core, not the lead, transitions task state. Worker-written messages are marked as data, not instructions.
 - Command policy (deny / ask / allow) plus harness-side deny lists. Human approval for `ask`.
-- Workers in managed worktrees get their own branch. Merge to the main line is a human step after `approved`.
-- On macOS (Seatbelt) and Linux (Landlock), the lead, every worker, the oneshot reviewer and task checks run inside the OS sandbox (Codex leads stay on Codex's native sandbox by default; see [OS sandbox for the lead](#os-sandbox-for-the-lead)). Workers and checks can write in the worktree, except agent and Octryx configuration files (see [Landlock on Linux](#landlock-on-linux) for the Linux limit); the reviewer cannot. Workers can update only their own managed branch in the shared Git directory.
+- Workers in managed worktrees get their own branch. Task approval does not merge the branch. A GitHub merge request needs a separate human decision.
+- On macOS (Seatbelt) and Linux (Landlock), the lead, every worker, the oneshot reviewer and task checks run inside the OS sandbox (Codex leads stay on Codex's native sandbox by default; see [OS sandbox for the lead](#os-sandbox-for-the-lead)). In the standard profile, workers and checks can write in the worktree, except agent and Octryx configuration files (see [Landlock on Linux](#landlock-on-linux) for the Linux limit); the reviewer cannot. In a role-based workflow, the daemon handles Git operations and enforces the configured branch and task scope.
 - `env_allow` per profile; reviewer sessions are oneshot and read-only.
 - Secret and personal-data scan on every delivery (`scripts/check-sensitive.sh` equivalent). Example paths such as `/Users/example/project` are allowed in docs and tests.
 - Process groups and `octryx stop --all` so children are not left behind.
@@ -603,7 +636,7 @@ Add only the extra state folders the harness needs to `sandbox_writable`. Set `w
 
 #### Codex as lead
 
-`octryx codex` starts the lead with `-s workspace-write`; the repository's git directory is a writable root, so the lead can still commit and merge. Writes outside the workspace are refused by the sandbox. Change it in `octryx.toml` (`octryx init` writes the key commented out):
+Outside role-based workflows, `octryx codex` defaults to `-s workspace-write`; the repository's git directory is a writable root, so the lead can still commit and merge. Writes outside the workspace are refused by the sandbox. Change it in `octryx.toml` (`octryx init` writes the key commented out):
 
 ```toml
 [policy]
@@ -625,13 +658,13 @@ A paused agent should write `.octryx/handoff.md` and call the `handoff_done` too
 
 For Codex and Claude sessions, Octryx can deliver the pause instruction during an active turn. The daemon waits for the handoff file or for the session to settle idle; agents that cannot accept input while busy receive the instruction at the next idle prompt.
 
-**What v1 does not guarantee:**
+**Limits**
 
 - Isolation from the OS user that started the daemon. A process with that uid that is *not* inside an agent session can still talk to the socket. Treat the machine as single-user.
 - Protection against a harness that the human has already granted broad permissions.
-- A sandbox of the operating system on platforms other than macOS and Linux (where `lead_sandbox = "os"`, `worker_sandbox = "auto"` and `"os"` now refuse to start instead of running unsandboxed). On macOS, Seatbelt limits writes for the lead, workers, review and checks (and all network for checks when `checks_network = "deny"`); on Linux, Landlock ABI 2+ limits writes and configured sensitive reads (and TCP `bind`/`connect` for checks on ABI 4+ / kernel 6.7+ when `checks_network = "deny"`). General disk reads and lead/worker/reviewer network remain unrestricted by the Octryx OS sandbox.
-- For the lead sandbox specifically: `.git/config` stays writable, and the sandbox does not contain out-of-sandbox processes triggered via system services (`open`, `launchctl`, Docker), nor network or remote services.
-- Worker/reviewer network, CPU or cloud-spend caps beyond the configured time/round guardrails (and UDP/Unix-socket blocking for checks on Linux).
+- A sandbox of the operating system on platforms other than macOS and Linux (where `lead_sandbox = "os"`, `worker_sandbox = "auto"` and `"os"` now refuse to start instead of running unsandboxed). On macOS, Seatbelt limits writes for the lead, workers, review and checks (and all network for checks when `checks_network = "deny"`); on Linux, Landlock ABI 2+ limits writes and configured sensitive reads (and TCP `bind`/`connect` for checks on ABI 4+ / kernel 6.7+ when `checks_network = "deny"`). The standard profile permits broad reads and network access by default. See [strict profiles](#optional-strict-profile) for additional restrictions.
+- For the standard lead sandbox specifically, `.git/config` stays writable, and the sandbox does not contain out-of-sandbox processes triggered via system services (`open`, `launchctl`, Docker), nor network or remote services.
+- CPU or cloud-spend caps. Linux network restrictions cover TCP and leave UDP and Unix sockets outside that control.
 - Windows / ConPTY.
 - Automatic merge of worker branches.
 
@@ -653,7 +686,7 @@ flowchart LR
     W1 -. MCP .-> Daemon
 ```
 
-Code lives under [`crates/`](crates/): `octryx-core`, `octryx-bus`, `octryx-pty`, `octryx-adapters`, `octryx-checks`, `octryxd`, `octryx-cli`.
+Code lives under [`crates/`](crates/): `octryx-core`, `octryx-bus`, `octryx-pty`, `octryx-adapters`, `octryx-checks`, `octryx-confinement`, `octryx-netproxy`, `octryxd`, `octryx-cli`. See the [crate map](crates/README.md) and [architecture guide](docs/architecture.md).
 
 ## Contributing
 

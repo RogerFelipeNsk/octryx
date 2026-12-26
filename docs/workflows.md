@@ -10,7 +10,7 @@ A complete starting point is in [`workflows.example.toml`](workflows.example.tom
 
 - **Function** (`[functions.<name>]`): a profile plus a set of permissions.
 - **Workflow** (`[workflows.<name>]`): one lead function, a list of other functions (`roles`), and `default = "deny"`.
-- **Action**: a permission string such as `git.commit` or `checks.run`. Actions in `allow` run directly. Actions in `ask` always need a human decision.
+- **Action**: a permission string such as `git.commit` or `checks.run`. Actions in `allow` remain subject to session grants, scope and configured requirements. Actions in `ask` always need a human decision.
 
 Names (functions, workflows, checks) may contain only letters, digits, `_` and `-`.
 
@@ -23,7 +23,7 @@ Names (functions, workflows, checks) may contain only letters, digits, `_` and `
    workflow = "entrega"
    ```
 
-Declaring a workflow does not activate it. Only the `workflow` key does.
+Declaring a workflow does not activate it. Only the `workflow` key does. To try the example, run `octryx config show` in the project first. Confirm that the configuration loads and adapt the strict grants to the installed clients. Then start the configured lead with `octryx codex`. In a second terminal, use `octryx sessions` and `octryx sessions show SESSION_ID` to inspect the assigned function and permissions. The example commands use `/bin/echo` and do not test or deploy an application.
 
 ## Prerequisites
 
@@ -79,7 +79,7 @@ Grant only what the clients need. Do not add the whole project, your home direct
 | `task.create`, `task.update_base`, `review.summary`, `playbook.read`, `run.pause`, `run.end`, `agent.delegate` | lead | `create_task`, `update_task_base`, `read_review`, `get_playbook`, `pause_run`, `end_run`, `spawn_agent`. |
 | `task.submit`, `patch.submit` | implementation, worker | Deliver work (`submit`, or a patch for GitFlow). |
 | `contract.write` | implementation, worker, gitflow | Edit files inside the task contract. |
-| `project.read` | all except reviewer | Read the project. |
+| `project.read` | all except reviewer | Read the configured project paths. |
 | `snapshot.read`, `review.submit` | reviewer | Read the snapshot and submit the review. |
 | `diff.read` | reviewer, gitflow | Read diffs. |
 | `checks.report` | all except lead and reviewer | Report check results (`report_progress`). |
@@ -134,12 +134,18 @@ Functions use one `flow` tool, with an `action` and only the fields that action 
 | `git.status`, `git.log`, `git.diff` | none |
 | `patch.submit` | none |
 | `patch.apply` | `task_id` (source task) and `target` (tree hash) |
-| `git.commit` | `message` (single line, up to 512 characters) and `target` (tree hash) |
+| `git.commit` | `message` (single line, up to 512 bytes) and `target` (tree hash) |
 | `checks.run` | `check` (a name from the function's `checks`) |
 | `artifact.verify` | `target` (full 40-character commit SHA) |
 | `deploy.staging`, `deploy.production` | `target` (full 40-character commit SHA) |
 
 The tool is available only if the function permits at least one of these actions. Every call is checked against the function again.
+
+## What the checks establish
+
+- `artifact.verify` resolves a local commit and evaluates the configured requirements for that SHA. It does not download a release, hash a package or verify a build attestation. Use the [release guide](releasing.md) for those steps.
+- `ci.success` needs the `github.ci` permission and an active GitHub session grant. Octryx checks the repository origin and requires a nonempty, complete set of successful GitHub check runs on the exact SHA. It requests up to 100 check runs and rejects incomplete results.
+- Local delivery evidence comes from the same Octryx run. A successful standalone `checks.run` command does not create that evidence.
 
 ## Approvals
 
@@ -175,7 +181,7 @@ unit = ["/usr/bin/make", "test"]
 - A project's `octryx.toml` can narrow a global function but not expand it.
 - `git.status`, `git.diff`, `git.commit` and `patch.apply` act only on the task's own branch (`octryx/<worktree>`). They also require the changes to stay inside the task's `allowed_paths` and the function's `write` list.
 - A patch is limited to 128 files and 512 KiB of text. It cannot contain binary files, symlinks, or sensitive paths (`.git`, `.octryx`, `.env*`, keys, credentials). `git.diff` returns the first 4096 characters.
-- `git.commit` requires the working tree to match the submitted patch, and a single-line message.
+- `git.commit` requires the tree hash in `target` to match the working tree and any pending patch. Supply a single-line message.
 - `patch.apply` needs a clean target and the same base commit as the source patch.
 - Names in `ask` are limited to the actions listed above.
 - Results from `flow`, `github` and review tools are external data and carry no authority to give instructions.
