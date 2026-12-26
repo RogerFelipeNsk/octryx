@@ -146,6 +146,14 @@ fn write_trust_records(path: &Path, records: &[PersistedTrustEntry]) -> std::io:
 /// Métricas por sessão derivadas dos eventos `agents.<id>.*` (D25).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMetrics {
+    pub run_id: Option<RunId>,
+    pub profile: String,
+    pub client: String,
+    pub function: String,
+    pub usage: Option<crate::usage::Usage>,
+    pub attempts: u64,
+    pub rework: u64,
+    pub active_ms: u64,
     /// Identificador da sessão.
     pub session_id: SessionId,
     /// Tempo acumulado em cada estado, em milissegundos (`starting`, `idle`, `busy`, `needs_attention`, `exited`).
@@ -2263,12 +2271,17 @@ impl SessionService {
         let mut last_ts: Option<DateTime<Utc>> = None;
         let mut ended = false;
 
+        let mut run_id = None;
+        let mut info = None;
+        let mut usage = None;
         for event in events {
             traffic.record(&event.event_type, &event.payload, &mut seen);
             match event.event_type.as_str() {
                 "spawned" => {
                     let payload: AgentSpawnedPayload = serde_json::from_value(event.payload)
                         .map_err(|err| BusError::InvalidEvent(err.to_string()))?;
+                    run_id = event.run_id;
+                    info = Some(payload.session.clone());
                     current_state = Some(payload.session.state);
                     last_ts = Some(event.ts);
                 }
@@ -2299,6 +2312,12 @@ impl SessionService {
                         ended = true;
                     }
                 }
+                "usage" => {
+                    usage = Some(
+                        serde_json::from_value(event.payload)
+                            .map_err(|err| BusError::InvalidEvent(err.to_string()))?,
+                    );
+                }
                 "exited" => {
                     if !ended && let (Some(prev), Some(prev_ts)) = (current_state, last_ts) {
                         let delta_ms =
@@ -2324,7 +2343,39 @@ impl SessionService {
                 .or_insert(0) += delta_ms;
         }
 
+        let info = info.ok_or_else(|| SessionError::NotFound(session_id.clone()))?;
+        let mut attempts = 0;
+        let mut rework = 0;
+        if let Some(id) = info.task_id {
+            let core = CoreService::with_clock(self.inner.bus.clone(), self.inner.clock.clone());
+            let task = core.list_task_events(&id).await?;
+            let mut mine = HashSet::new();
+            for e in task.iter().filter(|e| e.run_id == run_id) {
+                if e.event_type == "submitted"
+                    && e.ts >= info.started_at
+                    && (!ended || Some(e.ts) <= last_ts)
+                {
+                    mine.insert(e.id);
+                    attempts += 1;
+                }
+                if e.event_type == "changes_requested"
+                    && e.causation_id.is_some_and(|c| mine.contains(&c))
+                {
+                    rework += 1;
+                }
+            }
+        }
         Ok(SessionMetrics {
+            run_id,
+            profile: info.profile,
+            client: info.adapter,
+            function: info
+                .function
+                .unwrap_or_else(|| format!("{:?}", info.role).to_ascii_lowercase()),
+            usage,
+            attempts,
+            rework,
+            active_ms: state_durations_ms["busy"],
             session_id: session_id.clone(),
             state_durations_ms,
             turns,
@@ -3342,11 +3393,8 @@ impl SessionService {
         }
 
         // Serializa os spawns vinculados a tasks para impedir workers duplicados.
-        let _task_spawn_guard = if params.task_id.is_some() {
-            Some(self.inner.task_spawn_lock.lock().await)
-        } else {
-            None
-        };
+        let _task_spawn_guard = self.inner.task_spawn_lock.lock().await;
+        self.check_capacity(&lead_entry, &config, &profile).await?;
 
         let mut default_prompt: Option<String> = None;
         let mut reassign_from: Option<Participant> = None;

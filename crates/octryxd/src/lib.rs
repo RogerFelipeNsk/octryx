@@ -22,6 +22,7 @@ mod sandbox;
 pub mod security;
 pub mod service;
 pub mod sessions;
+pub mod usage;
 mod wave;
 mod workflow;
 mod workspace;

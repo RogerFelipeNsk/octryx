@@ -258,9 +258,67 @@ def resumir(sessoes, agora, emitidos=None, ausentes=()):
                 leitura=principal.data_limites.isoformat() if principal.data_limites else None)
 
 
+def metricas(registros):
+    """Agrega uma única fotografia por sessão da mesma execução."""
+    grupos, vistos = {}, set()
+    if not registros or len({r["run_id"] for r in registros}) != 1:
+        raise ValueError("informe uma execução")
+    for r in registros:
+        sid = r["session_id"]
+        if not sid or sid in vistos:
+            raise ValueError("sessão ausente ou repetida")
+        vistos.add(sid)
+        chave = (r["client"], r["function"])
+        g = grupos.setdefault(chave, dict(cliente=chave[0], funcao=chave[1],
+            sessoes=0, sem_telemetria=0, entrada_sem_cache=0, cache=0, saida=0,
+            creditos_mili_declarados=0, com_creditos=0, ativos_ms=0, duracao_ms=0,
+            esperas_vazias=0, repetidas=0, tentativas=0, retrabalho=0))
+        g["sessoes"] += 1
+        g["ativos_ms"] += r["active_ms"]
+        g["duracao_ms"] += sum(r["state_durations_ms"].values())
+        g["tentativas"] += r["attempts"]
+        g["retrabalho"] += r["rework"]
+        g["repetidas"] += r["traffic"]["repeated_bodies"]
+        g["esperas_vazias"] += sum(c["empty_waits"] for c in r["traffic"]["channels"].values())
+        uso = r["usage"] or {}
+        if uso.get("credits_milli") is not None:
+            g["creditos_mili_declarados"] += uso["credits_milli"]
+            g["com_creditos"] += 1
+        t = uso.get("tokens")
+        if t is None:
+            g["sem_telemetria"] += 1
+        else:
+            if not 0 <= t["cached"] <= t["input"] or t["output"] < 0:
+                raise ValueError("contadores inválidos")
+            g["entrada_sem_cache"] += t["input"] - t["cached"]
+            g["cache"] += t["cached"]
+            g["saida"] += t["output"]
+    return dict(grupos=list(grupos.values()), completa=all(
+        not g["sem_telemetria"] for g in grupos.values()))
+
+
+def exportar(resumo):
+    t = resumo["sessoes"][0]["tokens"]
+    dados = {}
+    if t:
+        dados["tokens"] = dict(input=t["entrada_sem_cache"] + t["cache"],
+                               cached=t["cache"], output=t["saida"])
+    validas = [j for j in resumo["janelas"].values() if j["reinicio"] is not None]
+    if validas:
+        janela = min(validas, key=lambda j: j["saldo"])
+        dados["account"] = dict(remaining_percent=int(janela["saldo"]),
+                                resets_at=int(janela["reinicio"]))
+    if not dados:
+        raise ValueError("sem telemetria")
+    return dados
+
+
 def avaliar(pares):
     if not isinstance(pares, list):
         raise ValueError("lista esperada")
+    campo_volume = "entrada_sem_cache" if any(
+        "entrada_sem_cache" in p.get(k, {}) for p in pares for k in ("referencia", "piloto")
+    ) else "volume"
     vistos = set()
     economias, tempos = [], []
     qualidade = True
@@ -273,21 +331,21 @@ def avaliar(pares):
             continue
         referencia, piloto = par["referencia"], par["piloto"]
         for etapa in (referencia, piloto):
-            for campo in ("volume", "aceites", "segundos_ativos"):
+            for campo in (campo_volume, "aceites", "segundos_ativos"):
                 if type(etapa[campo]) is not int or etapa[campo] < 0:
                     raise ValueError("contagem inválida")
         if not all(etapa[k] for etapa in (referencia, piloto)
-                   for k in ("volume", "aceites", "segundos_ativos")):
+                   for k in (campo_volume, "aceites", "segundos_ativos")):
             continue
         qualidade &= piloto["checks_ok"] is True and piloto["retrabalho_contexto"] is False
         razao = Fraction(referencia["aceites"], piloto["aceites"])
-        economias.append(100 * (1 - piloto["volume"] * razao / referencia["volume"]))
+        economias.append(100 * (1 - piloto[campo_volume] * razao / referencia[campo_volume]))
         tempos.append(100 * (piloto["segundos_ativos"] * razao / referencia["segundos_ativos"] - 1))
     estado = "inconclusivo"
     if len(economias) >= 3 and len(economias) == len(pares):
         passou = (qualidade and median(economias) >= 30 and median(tempos) <= 20)
         estado = "aprovado" if passou else "revisar"
-    return dict(estado=estado, pares_validos=len(economias),
+    return dict(estado=estado, metrica=campo_volume, pares_validos=len(economias),
                 economias=[round(float(n), 2) for n in economias],
                 tempos=[round(float(n), 2) for n in tempos],
                 economia_mediana=round(float(median(economias)), 2) if economias else None,
@@ -308,7 +366,10 @@ def arquivo_atual():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     comandos = parser.add_subparsers(dest="comando", required=True)
+    leitura = comandos.add_parser("metricas", help="agrupa arquivos de sessions metrics")
+    leitura.add_argument("arquivos", nargs="+", type=Path)
     onda = comandos.add_parser("onda", help="mede a sessão atual ou arquivos explícitos")
+    onda.add_argument("--exportar", action="store_true", help="JSON cumulativo para sessions usage")
     onda.add_argument("--sessao", type=Path, help="JSONL do orquestrador")
     onda.add_argument("--agente", type=Path, action="append", default=[])
     onda.add_argument("--papel", choices=PAPEIS, default="lead", help="papel da raiz")
@@ -324,9 +385,15 @@ def main():
     comparar = comandos.add_parser("avaliar", help="avalia pares de tarefas")
     comparar.add_argument("arquivo", type=Path)
     args = parser.parse_args()
+    if args.comando == "metricas":
+        print(json.dumps(metricas([json.loads(p.read_text(encoding="utf-8")) for p in args.arquivos])))
+        return
     if args.comando == "avaliar":
         print(json.dumps(avaliar(json.loads(args.arquivo.read_text(encoding="utf-8")))))
         return
+    if args.exportar and (args.agregado or args.inicio or args.fim or args.vigiar or
+                         args.worker or args.revisor or args.agente or args.sem_telemetria):
+        parser.error("--exportar exige uma única sessão completa")
     if args.continuo and not args.vigiar:
         parser.error("--continuo exige --vigiar")
     for papel, cliente in args.sem_telemetria:
@@ -349,6 +416,9 @@ def main():
             sessao.ler(arquivo)
         resumo = resumir(sessoes, args.fim or datetime.now(timezone.utc), emitidos,
                          args.sem_telemetria)
+        if args.exportar:
+            print(json.dumps(exportar(resumo)))
+            return
         avisos = [a for a in resumo["avisos"] if a not in AVISOS.values()]
         estado = (resumo["modo"], avisos,
                   [(k, v["reinicio"], faixa(v["saldo"])) for k, v in resumo["janelas"].items()])
