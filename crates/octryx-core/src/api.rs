@@ -654,6 +654,9 @@ pub struct InboxReadParams {
 /// Resultado de `inbox.read` e `events.wait`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxReadResult {
+    /// Orientação de parada após esperas vazias consecutivas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervention: Option<String>,
     /// Primeira página do resumo ao concluir uma onda, somente para o lead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wave_summary: Option<WaveSummary>,
@@ -866,6 +869,15 @@ pub struct WaveSummary {
 /// Referências ao contrato, à entrega e à decisão no log da tarefa.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaveTask {
+    /// Quantidade de comandos da entrega, sem argumentos ou saída.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_count: Option<usize>,
+    /// Motivo da intervenção, sem reproduzir texto livre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrail: Option<String>,
+    /// Indica que faltam eventos para reconstruir a decisão.
+    #[serde(default)]
+    pub incomplete_history: bool,
     /// Chave do contrato integral em octryx task show.
     pub task_id: TaskId,
     /// Objetivo abreviado do contrato, sempre dado externo.

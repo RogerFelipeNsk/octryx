@@ -163,6 +163,17 @@ pub(crate) async fn publish_run_event<T: Serialize>(
     ts: DateTime<Utc>,
     payload: &T,
 ) -> Result<(), SessionError> {
+    let event = run_event(run_id, event_name, ts, payload)?;
+    bus.publish(event).await?;
+    Ok(())
+}
+
+fn run_event<T: Serialize>(
+    run_id: &RunId,
+    event_name: &str,
+    ts: DateTime<Utc>,
+    payload: &T,
+) -> Result<Event, SessionError> {
     let subject =
         Subject::run(run_id, event_name).map_err(|err| BusError::InvalidEvent(err.to_string()))?;
     let payload_val = serde_json::to_value(payload).map_err(BusError::Serialization)?;
@@ -170,8 +181,7 @@ pub(crate) async fn publish_run_event<T: Serialize>(
         .run_id(run_id.clone())
         .payload(payload_val)
         .build_with_source(Participant::Core, EventId::new(), ts);
-    bus.publish(event).await?;
-    Ok(())
+    Ok(event)
 }
 
 /// Lista todos os eventos que casam com `filter` em ordem cronológica.
@@ -275,7 +285,13 @@ pub(crate) async fn reconstruct_runs_from_log(
                     for ws in &manifest.sessions {
                         run.push_worker(ws.session_id.clone());
                     }
-                    run.pause_intervals.push((manifest.paused_at, None));
+                    if !run
+                        .pause_intervals
+                        .last()
+                        .is_some_and(|(_, end)| end.is_none())
+                    {
+                        run.pause_intervals.push((manifest.paused_at, None));
+                    }
                     run.manifest = Some(manifest);
                 }
             }
@@ -2165,8 +2181,9 @@ impl SessionService {
             runs.values_mut()
                 .filter(|r| target_statuses.contains(&r.status))
                 .map(|r| {
+                    let snapshot = r.clone();
                     r.status = RunStatus::Pausing;
-                    r.clone()
+                    snapshot
                 })
                 .collect()
         };
@@ -2184,6 +2201,15 @@ impl SessionService {
         let mut paused_count = 0usize;
 
         for run in target_runs {
+            if run.status == RunStatus::Resuming
+                && let Some(mut old) = run.manifest.clone()
+            {
+                old.reason = reason;
+                old.clean = false;
+                self.restore_uncommitted_resume(old).await?;
+                paused_count += 1;
+                continue;
+            }
             let captured = self.capture_sessions_for_pause(&run, None).await?;
             let mut pending_inbox = BTreeMap::new();
             let mut lead_manifest: Option<ManifestSession> = None;
@@ -2289,6 +2315,30 @@ impl SessionService {
             paused_count += 1;
         }
         Ok(paused_count)
+    }
+
+    // Sem o evento resumed, os consumidores originais ainda possuem todas as pendências.
+    async fn restore_uncommitted_resume(
+        &self,
+        manifest: CheckpointManifest,
+    ) -> Result<(), SessionError> {
+        write_manifest_file(&self.inner.data_dir, &manifest)?;
+        publish_run_event(
+            &*self.inner.bus,
+            &manifest.run_id,
+            "paused",
+            self.inner.clock.now(),
+            &manifest,
+        )
+        .await?;
+        let mut runs = self.inner.runs.write().expect("runs rwlock poisoned");
+        if let Some(run) = runs.get_mut(&manifest.run_id) {
+            run.status = RunStatus::Paused;
+            run.lead_session_id = manifest.lead.session_id.clone();
+            run.lead_profile = manifest.lead.profile.clone();
+            run.manifest = Some(manifest);
+        }
+        Ok(())
     }
 
     /// `run.resume`: retoma uma run pausada (K4, K5, K6).
@@ -2454,7 +2504,7 @@ impl SessionService {
             .get(manifest.lead.session_id.as_str())
             .copied()
             .unwrap_or(0);
-        let lead_briefing = build_lead_briefing(
+        let mut lead_briefing = build_lead_briefing(
             &params.run_id,
             &manifest,
             &run_tasks,
@@ -2462,6 +2512,7 @@ impl SessionService {
             lead_pending_count,
             lead_is_native,
         );
+        lead_briefing.push_str("\nConfira status(summary=true) e as mensagens pendentes antes de agir. Não repita entregas já confirmadas. Aprovações anteriores não autorizam novas ações.\n");
         write_resume_briefing_file(&manifest.lead.workdir, &lead_briefing)?;
         if lead_is_native && let Some(ref native_id) = lead_native_override {
             wait_for_native_resume(&*lead_adapter, &params.env, native_id).await;
@@ -2596,7 +2647,29 @@ impl SessionService {
             new_worker_sids.push(new_worker_sid);
         }
 
-        // Registra redirecionamentos de sessão e workers do novo lead antes de reentregar inbox.
+        // Reentrega mensagens pendentes dos inboxes anteriores para as novas sessões.
+        let resumed_ts = self.inner.clock.now();
+        let resumed_payload = RunResumedPayload {
+            run_id: params.run_id.clone(),
+            lead_session_id: new_lead_sid.clone(),
+            lead_profile: lead_profile.clone(),
+            sessions: resumed_sessions.clone(),
+            divergences: divergences.clone(),
+            replaces: replaces.clone(),
+        };
+        let resumed = run_event(&params.run_id, "resumed", resumed_ts, &resumed_payload)?;
+        if let Err(err) = self
+            .redeliver_pending_inbox(&params.run_id, &replaces, resumed_ts, resumed)
+            .await
+        {
+            for id in resumed_sessions.iter().rev() {
+                let _ = self.kill(id, Some(0)).await;
+            }
+            self.restore_uncommitted_resume(manifest).await?;
+            return Err(err);
+        }
+
+        // Registra redirecionamentos de sessão e workers do novo lead após confirmar a transferência.
         {
             let mut map = self
                 .inner
@@ -2616,12 +2689,7 @@ impl SessionService {
             workers.insert(new_lead_sid.clone(), new_worker_sids.clone());
         }
 
-        // Reentrega mensagens pendentes dos inboxes anteriores para as novas sessões.
-        let resumed_ts = self.inner.clock.now();
-        self.redeliver_pending_inbox(&params.run_id, &replaces, resumed_ts)
-            .await?;
-
-        // Atualiza estado em memória e publica `runs.<run>.resumed` antes de reativar ciclos/watchdogs.
+        // Só exponha o estado ativo após persistir o evento e as novas mensagens.
         {
             let mut runs = self.inner.runs.write().expect("runs rwlock poisoned");
             if let Some(run) = runs.get_mut(&params.run_id) {
@@ -2641,23 +2709,6 @@ impl SessionService {
             }
         }
         self.notify_run_close_approved_reevaluate(&params.run_id);
-
-        let resumed_payload = RunResumedPayload {
-            run_id: params.run_id.clone(),
-            lead_session_id: new_lead_sid.clone(),
-            lead_profile,
-            sessions: resumed_sessions.clone(),
-            divergences: divergences.clone(),
-            replaces: replaces.clone(),
-        };
-        publish_run_event(
-            &*self.inner.bus,
-            &params.run_id,
-            "resumed",
-            resumed_ts,
-            &resumed_payload,
-        )
-        .await?;
 
         // Retoma watchdogs e reexecuta checks/revisões cancelados durante a pausa.
         self.resume_pending_cycles_and_watchdogs(
@@ -2683,15 +2734,18 @@ impl SessionService {
         run_id: &RunId,
         replaces: &BTreeMap<SessionId, SessionId>,
         now: DateTime<Utc>,
+        resumed: Event,
     ) -> Result<(), SessionError> {
+        let mut events = vec![resumed];
+        let mut moved = BTreeMap::new();
         for (old_sid, new_sid) in replaces {
             let old_consumer = inbox_consumer_name(old_sid);
             let pending = self.inner.bus.pending_inbox_events(&old_consumer).await?;
+            moved.insert(old_consumer, pending.iter().map(|item| item.seq).collect());
             for seq_ev in pending {
                 let ev = seq_ev.event;
-                let Ok(mut msg) = serde_json::from_value::<Message>(ev.payload) else {
-                    continue;
-                };
+                let mut msg = serde_json::from_value::<Message>(ev.payload)
+                    .map_err(BusError::Serialization)?;
                 msg.to = Participant::Agent(new_sid.as_str().to_string());
                 let new_source = match ev.source {
                     Participant::Agent(ref sender_id) => SessionId::new(sender_id.clone())
@@ -2723,14 +2777,10 @@ impl SessionService {
                     builder = builder.round(round);
                 }
                 let redelivered = builder.build_with_source(new_source, EventId::new(), now);
-                self.inner.bus.publish(redelivered).await?;
-                let _ = self
-                    .inner
-                    .bus
-                    .dismiss_inbox_event(&old_consumer, seq_ev.seq)
-                    .await;
+                events.push(redelivered);
             }
         }
+        self.inner.bus.commit_resume(events, moved).await?;
         Ok(())
     }
 

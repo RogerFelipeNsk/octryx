@@ -611,7 +611,17 @@ pub(crate) fn handle_dismiss_inbox_event(
     seq: u64,
 ) -> Result<(), BusError> {
     let tx = conn.transaction()?;
-    let cfg = match load_consumer(&tx, consumer) {
+    dismiss_in_tx(&tx, consumer, seq)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn dismiss_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    consumer: &str,
+    seq: u64,
+) -> Result<(), BusError> {
+    let cfg = match load_consumer(tx, consumer) {
         Ok(cfg) => cfg,
         Err(BusError::ConsumerNotFound(_)) => return Ok(()),
         Err(err) => return Err(err),
@@ -659,7 +669,6 @@ pub(crate) fn handle_dismiss_inbox_event(
         )?;
     }
 
-    tx.commit()?;
     Ok(())
 }
 
