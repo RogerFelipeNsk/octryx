@@ -125,7 +125,7 @@ octryx --version
 octryxd --version
 ```
 
-The example assumes `command -v octryx` points to the executable in a writable directory. Keep the binaries together. To pin a release, add `OCTRYX_VERSION=0.4.0` alongside `OCTRYX_INSTALL_DIR`. The next lead launch starts the daemon. Check its version with `octryx status`.
+The example assumes `command -v octryx` points to the executable in a writable directory. Keep the binaries together. To pin a release, add `OCTRYX_VERSION=0.5.0` alongside `OCTRYX_INSTALL_DIR`. The next lead launch starts the daemon. Check its version with `octryx status`.
 
 The installer checks the downloaded checksum. For GitHub build attestations and manual package verification, see the [release guide](docs/releasing.md). macOS packages are not notarized.
 
