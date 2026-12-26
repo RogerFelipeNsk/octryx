@@ -1110,9 +1110,13 @@ impl SessionService {
             requested_function.as_deref(),
             params.managed_worktree,
         )?;
+        let mut effective_permissions = crate::workflow::describe(&config, function.as_deref());
+        if let Some(label) = effective_permissions.first_mut() {
+            *label = format!("profile: {}", params.profile);
+        }
         let initial_prompt = initial_prompt.map(|prompt| {
             if let Some(name) = function.as_deref() {
-                let permissions = crate::workflow::describe(&config, Some(name)).join(" | ");
+                let permissions = effective_permissions.join(" | ");
                 format!("Octryx function {name} ({permissions}). Use only granted actions. Delegate with spawn_agent(function, task_id, prompt) only when granted.\n{prompt}")
             } else {
                 prompt
@@ -1620,7 +1624,7 @@ impl SessionService {
         let started_at = self.inner.clock.now();
         let initial_info = SessionInfo {
             function: function.clone(),
-            permissions: crate::workflow::describe(&config, function.as_deref()),
+            permissions: effective_permissions,
             session_id: session_id.clone(),
             profile: params.profile.clone(),
             adapter: adapter.id().to_string(),
@@ -3380,7 +3384,7 @@ impl SessionService {
         } else {
             crate::runs::aplicar_config_protegida(atual, &lead_entry.config_protegida)
         };
-        let (profile, delegated) = crate::workflow::delegate(
+        let (mut profile, delegated) = crate::workflow::delegate(
             &config,
             lead_entry.function.as_deref(),
             params.profile,
@@ -3394,7 +3398,11 @@ impl SessionService {
 
         // Serializa os spawns vinculados a tasks para impedir workers duplicados.
         let _task_spawn_guard = self.inner.task_spawn_lock.lock().await;
-        self.check_capacity(&lead_entry, &config, &profile).await?;
+        let route = delegated
+            .as_ref()
+            .and_then(|name| config.run.routes.get(name))
+            .filter(|r| !r.disabled);
+        let mut complex = false;
 
         let mut default_prompt: Option<String> = None;
         let mut reassign_from: Option<Participant> = None;
@@ -3410,6 +3418,9 @@ impl SessionService {
                 return Err(SessionError::Core(CoreServiceError::NotFound(tid.clone())));
             };
             lead_entry.verify_project(&task_state)?;
+            complex = task_state.contract.as_ref().is_some_and(|t| {
+                t.acceptance.len() >= 3 || t.checks.len() >= 3 || t.allowed_paths.len() >= 4
+            });
             // Runs legadas sem fluxo podem compartilhar uma tarefa. Uma tarefa
             // de workspace continua vinculada mesmo se o outro lead for avulso.
             if task_state.run_id != lead_entry.run_id
@@ -3484,6 +3495,22 @@ impl SessionService {
                         .await;
                         return Err(SessionError::InvalidParams(reason));
                     }
+                    if delegated.is_some()
+                        && old_entry.as_ref().is_none_or(|entry| {
+                            entry.function != delegated
+                                || entry.run_id != lead_entry.run_id
+                                || !entry.spec.managed_worktree
+                                || !crate::routing::same_worktree(
+                                    &self.inner.data_dir,
+                                    &lead_workdir,
+                                    &entry.spec.workdir,
+                                )
+                        })
+                    {
+                        return Err(SessionError::Forbidden(
+                            "transferência exige a mesma função, execução e worktree".into(),
+                        ));
+                    }
                     if let Some(entry) = old_entry
                         && entry.spec.managed_worktree
                         && entry.spec.workdir.is_dir()
@@ -3491,7 +3518,9 @@ impl SessionService {
                     {
                         previous_worktree = Some((
                             entry.spec.workdir.clone(),
-                            format!("octryx/{old_worker_id}"),
+                            resolve_managed_allowed_ref(&entry.spec.workdir, &old_worker_id)
+                                .trim_start_matches("refs/heads/")
+                                .to_string(),
                         ));
                     }
                     reassign_from = Some(Participant::Agent(old_worker));
@@ -3506,12 +3535,29 @@ impl SessionService {
                 }
             }
         }
+        if let Some(route) = route {
+            profile = self
+                .select_worker(
+                    &lead_entry,
+                    &config,
+                    route,
+                    complex,
+                    params.task_id.as_ref(),
+                )
+                .await?;
+        } else {
+            self.check_capacity(&lead_entry, &config, &profile).await?;
+        }
         // Worker com task e sem instrução explícita recebe o briefing padrão da task;
         // sem isso o harness sobe parado no prompt vazio.
-        let initial_prompt = params
-            .prompt
-            .filter(|p| !p.trim().is_empty())
-            .or(default_prompt);
+        let initial_prompt = if route.is_some() && reassign_from.is_some() {
+            default_prompt
+        } else {
+            params
+                .prompt
+                .filter(|p| !p.trim().is_empty())
+                .or(default_prompt)
+        };
 
         let worker_session_id = SessionId::new(format!("sess-{}", Uuid::new_v4().simple()))
             .map_err(|err| SessionError::SpawnFailed(err.to_string()))?;
@@ -3553,7 +3599,21 @@ impl SessionService {
             session_id: Some(worker_session_id.clone()),
             task_id: params.task_id.clone(),
             extra_args: Vec::new(),
-            env: lead_entry.inherited_env.clone(),
+            env: if route.is_some() {
+                lead_entry
+                    .inherited_env
+                    .iter()
+                    .filter(|(k, _)| {
+                        matches!(
+                            k.as_str(),
+                            "PATH" | "HOME" | "USER" | "TERM" | "LANG" | "TMPDIR"
+                        )
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            } else {
+                lead_entry.inherited_env.clone()
+            },
             cols,
             rows,
             managed_worktree: true,

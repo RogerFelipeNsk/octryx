@@ -1,0 +1,31 @@
+# Append to workflows.example.toml in the human-owned global config.
+# "entrega" uses Claude for architecture review. "seguranca" uses Codex.
+[workflows.seguranca]
+lead = "coordenador"
+roles = ["implementacao", "testes", "revisao_seguranca", "gitflow", "publicacao"]
+default = "deny"
+
+[functions.revisao_seguranca]
+role = "reviewer"
+profile = "codex"
+allow = ["snapshot.read", "diff.read", "review.submit"]
+read = ["src", "tests", "docs", "Cargo.toml", "Cargo.lock"]
+
+[agents.codex_complex]
+command = "codex"
+adapter = "codex"
+effort = "high"
+env_allow = ["HOME", "PATH", "USER", "TERM", "LANG", "TMPDIR"]
+
+# Implementation includes documentation under the configured write roots.
+[run.routes.implementacao]
+standard = ["kiro", "codex", "claude"]
+complex = ["kiro", "codex_complex", "claude"]
+# pinned = "kiro"
+# disabled = true
+
+[run.routes.testes]
+standard = ["kiro"]
+
+[run.routes.gitflow]
+standard = ["kiro"]

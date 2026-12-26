@@ -242,7 +242,7 @@ fn run_status_pt(status: RunStatus) -> &'static str {
 }
 
 /// Pasta git comum do repositório que contém `workdir`, lida sem executar o git.
-fn common_git_dir(workdir: &Path) -> Option<PathBuf> {
+pub(crate) fn common_git_dir(workdir: &Path) -> Option<PathBuf> {
     let marker = workdir
         .ancestors()
         .map(|dir| dir.join(".git"))

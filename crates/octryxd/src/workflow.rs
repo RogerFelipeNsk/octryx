@@ -52,7 +52,13 @@ pub(crate) fn bind_function(
                 .function(name)
                 .filter(|f| lead.delegate.iter().any(|d| d == name) && f.kind() != "lead")
                 .ok_or_else(|| forbidden("função não delegável pelo lead"))?;
-            if f.profile != profile {
+            if f.profile != profile
+                && !config
+                    .run
+                    .routes
+                    .get(name)
+                    .is_some_and(|r| !r.disabled && r.profiles().any(|p| p == profile))
+            {
                 return Err(forbidden("perfil incompatível com a função"));
             }
             Ok(Some(name.to_string()))

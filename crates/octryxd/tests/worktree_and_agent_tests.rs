@@ -1417,6 +1417,25 @@ env_allow=["PATH","FAKE_CREDENTIAL"]
 command="{}"
 adapter="pty-generic"
 env_allow=["PATH"]
+[agents.absent]
+command="/nonexistent/octryx-test"
+adapter="pty-generic"
+[agents.exhausted]
+command="{1}"
+adapter="pty-generic"
+env_allow=["PATH"]
+[run.agent_budgets]
+exhausted=0
+[agents.alternate]
+command="{1}"
+adapter="pty-generic"
+env_allow=["PATH"]
+[agents.independent]
+command="/bin/false"
+adapter="pty-generic"
+[run.routes.worker]
+standard=["absent","independent","exhausted","worker","alternate"]
+complex=["alternate"]
 [workflows.test]
 lead="lead"
 roles=["worker","reviewer"]
@@ -1428,7 +1447,7 @@ delegate=["worker"]
 profile="worker"
 allow=["status"]
 [functions.reviewer]
-profile="worker"
+profile="independent"
 allow=["review.submit"]
 "#,std::env::current_exe().unwrap().display(),worker.display())).unwrap();
             fs::write(repo.join("octryx.toml"),"workflow='test'").unwrap();
@@ -1534,6 +1553,7 @@ allow=["review.submit"]
             let mut task = serde_json::json!({
                 "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
             });
+            if multi && id=="TASK-FEATURE" {task["acceptance"]=serde_json::json!(["a","b","c"]);}
             if let Some(base_ref) = base_ref {
                 task["base_ref"] = base_ref.into();
             }
@@ -1561,6 +1581,15 @@ allow=["review.submit"]
             assert!(spawned.get("error").is_none(), "{id}: {spawned:?}");
             let spawned: AgentSpawnResult =
                 serde_json::from_value(spawned["result"].clone()).unwrap();
+            if multi {
+                let info=daemon.sessions().get(&spawned.session_id).await.unwrap();
+                assert_eq!(info.profile,if id=="TASK-FEATURE" {"alternate"}else{"worker"});
+                assert_eq!(info.function.as_deref(),Some("worker"));
+                if id=="TASK-OMITTED" {
+                    let response=rpc.call(METHOD_AGENT_SPAWN,serde_json::json!({"token":token,"profile":"worker"})).await;
+                    assert!(response["error"]["message"].as_str().is_some_and(|s|s.contains("limite de 1")),"{response}");
+                }
+            }
             assert_eq!(
                 &git_in(&spawned.worktree, &["rev-parse", "HEAD"]),
                 expected,
@@ -1573,6 +1602,27 @@ allow=["review.submit"]
                 .unwrap();
         }
 
+        if multi {
+            // Após duas tentativas encerradas, a mesma tarefa passa ao próximo perfil.
+            let mut original:Option<(PathBuf,String)>=None;
+            for expected in ["worker","alternate"] {
+                let response=rpc.call(METHOD_AGENT_SPAWN,serde_json::json!({"token":token,"task_id":"TASK-MAIN"})).await;
+                assert!(response.get("error").is_none(),"{response}");
+                let next:AgentSpawnResult=serde_json::from_value(response["result"].clone()).unwrap();
+                let info=daemon.sessions().get(&next.session_id).await.unwrap();
+                assert_eq!(info.profile,expected);
+                if let Some((ref path,ref branch))=original{
+                    assert_eq!(path,&next.worktree);
+                    assert_eq!(branch,&next.branch);
+                    assert_eq!(fs::read_to_string(path.join("pending")).unwrap(),"preserve");
+                }else{
+                    fs::write(next.worktree.join("pending"),"preserve").unwrap();
+                    original=Some((next.worktree.clone(),next.branch.clone()));
+                }
+                assert_eq!(git_in(&next.worktree,&["rev-parse","HEAD"]),main_commit);
+                daemon.sessions().kill(&next.session_id,Some(100)).await.unwrap();
+            }
+        }
         let refs = |repo: &Path| git_in(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]);
         let worktrees = |repo: &Path| git_in(repo, &["worktree", "list", "--porcelain"]);
         let (refs_before, worktrees_before) = (refs(repo), worktrees(repo));

@@ -150,6 +150,7 @@ impl SessionService {
         let mut total = 0u64;
         let mut agent = 0u64;
         let mut left = 100;
+        let mut measured = false;
         let mut managed =
             cfg.run.token_budget.is_some() || cfg.run.agent_budgets.contains_key(profile);
         let client = &cfg.agents[profile].adapter;
@@ -164,11 +165,15 @@ impl SessionService {
                 if m.profile == profile {
                     agent = agent.saturating_add(u.volume());
                 }
+                if m.client == *client && u.tokens.is_some() {
+                    measured = true;
+                }
                 if m.client == *client
                     && let Some(a) = u.account
                     && a.resets_at > now
                 {
                     managed = true;
+                    measured = true;
                     left = left.min(a.remaining_percent);
                 }
             }
@@ -179,7 +184,12 @@ impl SessionService {
         if let Some(limit) = cfg.run.agent_budgets.get(profile) {
             left = left.min(remaining(*limit, agent));
         }
-        if !managed {
+        let routed = cfg
+            .run
+            .routes
+            .values()
+            .any(|r| !r.disabled && r.profiles().any(|p| p == profile));
+        if !managed && !routed {
             return Ok(());
         }
         let busy = self
@@ -192,6 +202,9 @@ impl SessionService {
                 e.run_id.as_ref() == Some(run) && e.role == SessionRole::Worker && !e.is_exited()
             })
             .count();
+        if !measured && routed {
+            left = left.min(30);
+        }
         let cap = match band(left) {
             Some(10) => {
                 return Err(SessionError::Guardrail(
