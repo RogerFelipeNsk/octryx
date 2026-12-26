@@ -115,19 +115,29 @@ fn format_entry(entry: &CleanWorktreeEntry) -> String {
         (Some(rid), st) => format!("{rid} ({})", run_status_label(st)),
         (None, _) => "-".to_string(),
     };
+    let task = entry.task_id.as_ref().map_or_else(
+        || "-".to_string(),
+        |id| {
+            format!(
+                "{id} ({})",
+                entry.task_status.as_deref().unwrap_or("desconhecida")
+            )
+        },
+    );
     let status = if entry.removable {
         "liberado".to_string()
     } else {
         format!("manter: {}", entry.reasons.join("; "))
     };
     format!(
-        "- {} | {} | repo: {} | branch: {} | sessão: {} | run: {} | {}\n",
+        "- {} | {} | repo: {} | branch: {} | sessão: {} | run: {} | tarefa: {} | {}\n",
         entry.name,
         format_bytes(entry.size_bytes),
         repo,
         branch,
         session,
         run,
+        task,
         status
     )
 }

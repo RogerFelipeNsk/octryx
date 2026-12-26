@@ -68,7 +68,6 @@ struct StateSnapshot {
 struct InspectedWorktree {
     entry: CleanWorktreeEntry,
     canon_path: Option<PathBuf>,
-    known_ignored_paths: Vec<PathBuf>,
 }
 
 fn git_cmd(cwd: &Path) -> Command {
@@ -231,102 +230,6 @@ fn allocated_bytes(meta: &fs::Metadata) -> u64 {
     meta.len()
 }
 
-/// Remove um arquivo ou diretório conhecido dentro de `worktree_canon` sem seguir links simbólicos.
-fn remove_known_path_no_follow(path: &Path, worktree_canon: &Path) -> Result<(), String> {
-    let rel = path
-        .strip_prefix(worktree_canon)
-        .map_err(|_| format!("caminho '{}' fora do worktree", path.display()))?;
-    check_no_symlink_components(worktree_canon, rel)?;
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| format!("erro ao ler '{}': {err}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "recusando remover link simbólico '{}'",
-            path.display()
-        ));
-    }
-
-    // Garante que o pai resolvido esteja dentro do worktree.
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("caminho sem diretório pai: {}", path.display()))?;
-    let parent_canon = fs::canonicalize(parent)
-        .map_err(|err| format!("erro ao resolver pai de '{}': {err}", path.display()))?;
-    if !parent_canon.starts_with(worktree_canon) {
-        return Err(format!(
-            "caminho '{}' está fora do worktree '{}'",
-            path.display(),
-            worktree_canon.display()
-        ));
-    }
-
-    if meta.is_dir() {
-        let dir_canon = fs::canonicalize(path)
-            .map_err(|err| format!("erro ao resolver '{}': {err}", path.display()))?;
-        if !dir_canon.starts_with(worktree_canon) || dir_canon == worktree_canon {
-            return Err(format!(
-                "diretório '{}' inválido para remoção",
-                path.display()
-            ));
-        }
-        remove_dir_recursive_no_follow(&dir_canon, worktree_canon)
-    } else {
-        fs::remove_file(path)
-            .map_err(|err| format!("erro ao remover arquivo '{}': {err}", path.display()))
-    }
-}
-
-fn remove_dir_recursive_no_follow(dir: &Path, worktree_canon: &Path) -> Result<(), String> {
-    if !dir.starts_with(worktree_canon) || dir == worktree_canon {
-        return Err(format!(
-            "diretório '{}' fora do worktree '{}'",
-            dir.display(),
-            worktree_canon.display()
-        ));
-    }
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|err| format!("erro ao ler '{}': {err}", dir.display()))?;
-    if meta.file_type().is_symlink() {
-        return fs::remove_file(dir)
-            .map_err(|err| format!("erro ao remover link '{}': {err}", dir.display()));
-    }
-    if !meta.is_dir() {
-        return fs::remove_file(dir)
-            .map_err(|err| format!("erro ao remover '{}': {err}", dir.display()));
-    }
-
-    let entries =
-        fs::read_dir(dir).map_err(|err| format!("erro ao listar '{}': {err}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("erro em '{}': {err}", dir.display()))?;
-        let child = entry.path();
-        let child_meta = fs::symlink_metadata(&child)
-            .map_err(|err| format!("erro ao ler '{}': {err}", child.display()))?;
-        let ft = child_meta.file_type();
-        if ft.is_symlink() {
-            // Remove apenas o link simbólico, sem entrar ou tocar no alvo.
-            fs::remove_file(&child)
-                .map_err(|err| format!("erro ao remover link '{}': {err}", child.display()))?;
-        } else if ft.is_dir() {
-            let child_canon = fs::canonicalize(&child)
-                .map_err(|err| format!("erro ao resolver '{}': {err}", child.display()))?;
-            if !child_canon.starts_with(worktree_canon) || child_canon == worktree_canon {
-                return Err(format!(
-                    "subdiretório '{}' escapou do worktree",
-                    child.display()
-                ));
-            }
-            remove_dir_recursive_no_follow(&child_canon, worktree_canon)?;
-        } else {
-            fs::remove_file(&child)
-                .map_err(|err| format!("erro ao remover '{}': {err}", child.display()))?;
-        }
-    }
-
-    fs::remove_dir(dir)
-        .map_err(|err| format!("erro ao remover diretório '{}': {err}", dir.display()))
-}
-
 fn run_status_pt(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Active => "ativa",
@@ -370,7 +273,6 @@ struct GitInspection {
     repo: Option<PathBuf>,
     registered: bool,
     branch: Option<String>,
-    known_ignored_paths: Vec<PathBuf>,
     reasons: Vec<String>,
 }
 
@@ -383,11 +285,21 @@ fn inspect_git(path: &Path, canon: &Path, trusted: &BTreeSet<PathBuf>) -> GitIns
     out.reasons.extend(err);
     if registered && let Some(ref repo_root) = out.repo {
         match read_branch(path) {
-            Ok(b) => out.branch = b,
+            Ok(b) => {
+                if !path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|id| b.as_deref() == Some(&format!("octryx/{id}")))
+                {
+                    out.reasons
+                        .push("branch fora do padrão de worktree gerenciado".into());
+                }
+                out.branch = b;
+            }
             Err(err) => out.reasons.push(err),
         }
         check_git_status(path, &mut out.reasons);
-        out.known_ignored_paths = check_git_ignored(path, &mut out.reasons);
+        check_git_ignored(path, &mut out.reasons);
         check_git_stash(repo_root, out.branch.as_deref(), &mut out.reasons);
         check_head_is_ancestor_of_main(path, repo_root, &mut out.reasons);
     }
@@ -410,28 +322,53 @@ fn git_worktree_remove(repo_root: &Path, path: &Path) -> Result<(), String> {
     Err(format!("git worktree remove falhou: {}", stderr.trim()))
 }
 
-/// Remove o worktree sem `--force`. Só se o git recusar, apaga antes as pastas de build conhecidas.
+// O Git pode recusar a remoção por lock, submódulo ou mudança concorrente.
+// Não apagar arquivos por conta própria depois de uma recusa.
 fn remove_worktree(
-    repo_root: &Path,
+    repo: &Path,
     path: &Path,
-    wt_canon: &Path,
-    root_canon: &Path,
-    known_ignored: &[PathBuf],
+    canon: &Path,
+    root: &Path,
+    approved_sha: Option<&str>,
 ) -> Result<(), String> {
-    let first = git_worktree_remove(repo_root, path);
-    if first.is_ok() || known_ignored.is_empty() {
-        return first;
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        || !fs::canonicalize(path).is_ok_and(|c| c == canon && c.parent() == Some(root))
+    {
+        return Err("caminho do worktree mudou durante a remoção".into());
     }
-    // Confirma que a raiz do worktree ainda é diretório real dentro de worktrees.
-    let still_safe = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-        && fs::canonicalize(path).is_ok_and(|c| c == wt_canon && c.parent() == Some(root_canon));
-    if !still_safe {
-        return Err("caminho do worktree mudou durante a remoção".to_string());
+    let common = common_git_dir(repo).ok_or("repositório indisponível")?;
+    let git = inspect_git(path, canon, &BTreeSet::from([common]));
+    if !git.registered || git.repo.as_deref() != Some(repo) || !git.reasons.is_empty() {
+        return Err(format!(
+            "worktree mudou durante a remoção: {}",
+            git.reasons.join(", ")
+        ));
     }
-    for known in known_ignored {
-        remove_known_path_no_follow(known, wt_canon)?;
+    if let Some(sha) = approved_sha {
+        // Mesmo arquivos ignorados de build ficam para decisão manual.
+        let files = git_cmd(path)
+            .args([
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !files.status.success()
+            || files
+                .stdout
+                .split(|b| *b == 0)
+                .any(|f| !matches!(f, b"" | b".octryx/task.json" | b".octryx/feedback.md"))
+        {
+            return Err("arquivos ignorados exigem limpeza manual".into());
+        }
+        if crate::cycle::resolve_commit_sha(path, "HEAD").map_err(|err| err.to_string())? != sha {
+            return Err("HEAD não corresponde à entrega aprovada".into());
+        }
     }
-    git_worktree_remove(repo_root, path)
+    git_worktree_remove(repo, path)
 }
 
 /// Resolve o repositório git dono do linked worktree e confirma registro em `git worktree list`.
@@ -530,6 +467,18 @@ fn resolve_registered_worktree(
         );
     }
 
+    if !fs::read_to_string(git_dir_canon.join("gitdir"))
+        .is_ok_and(|back| fs::canonicalize(back.trim()).is_ok_and(|p| p == wt_canon.join(".git")))
+    {
+        return (
+            None,
+            false,
+            Some("registro git aponta para outro worktree".into()),
+        );
+    }
+    if !matches!(git_dir_canon.join("locked").try_exists(), Ok(false)) {
+        return (None, false, Some("worktree bloqueado pelo git".into()));
+    }
     let common_dir = match fs::read_to_string(git_dir_canon.join("commondir")) {
         Ok(rel) => {
             let trimmed = rel.trim();
@@ -646,7 +595,7 @@ fn check_git_status(wt_path: &Path, reasons: &mut Vec<String>) {
     }
 }
 
-fn check_git_ignored(wt_path: &Path, reasons: &mut Vec<String>) -> Vec<PathBuf> {
+fn check_git_ignored(wt_path: &Path, reasons: &mut Vec<String>) {
     let out = match git_cmd(wt_path)
         .args([
             "ls-files",
@@ -661,17 +610,15 @@ fn check_git_ignored(wt_path: &Path, reasons: &mut Vec<String>) -> Vec<PathBuf> 
         Ok(o) => o,
         Err(err) => {
             reasons.push(format!("erro ao verificar arquivos ignorados: {err}"));
-            return Vec::new();
+            return;
         }
     };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         reasons.push(format!("erro ao verificar arquivos ignorados: {stderr}"));
-        return Vec::new();
+        return;
     }
 
-    let mut known_paths = Vec::new();
-    let mut seen_known = BTreeSet::new();
     let mut unknown = Vec::new();
 
     for field in out.stdout.split(|b| *b == 0) {
@@ -688,9 +635,6 @@ fn check_git_ignored(wt_path: &Path, reasons: &mut Vec<String>) -> Vec<PathBuf> 
             if let Err(err) = check_no_symlink_components(wt_path, rel) {
                 reasons.push(err);
                 continue;
-            }
-            if seen_known.insert(trimmed.to_string()) {
-                known_paths.push(wt_path.join(rel));
             }
         } else {
             unknown.push(raw.to_string());
@@ -711,8 +655,6 @@ fn check_git_ignored(wt_path: &Path, reasons: &mut Vec<String>) -> Vec<PathBuf> 
         };
         reasons.push(format!("arquivo ignorado desconhecido: {preview}{suffix}"));
     }
-
-    known_paths
 }
 
 fn check_git_stash(repo_root: &Path, branch: Option<&str>, reasons: &mut Vec<String>) {
@@ -1036,7 +978,6 @@ impl SessionService {
         let mut branch: Option<String> = None;
         let mut git_registered = false;
         let mut canon_path: Option<PathBuf> = None;
-        let mut known_ignored_paths = Vec::new();
 
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
@@ -1060,7 +1001,6 @@ impl SessionService {
                         reasons,
                     },
                     canon_path: None,
-                    known_ignored_paths,
                 };
             }
         };
@@ -1086,7 +1026,6 @@ impl SessionService {
                     reasons,
                 },
                 canon_path: None,
-                known_ignored_paths,
             };
         }
 
@@ -1115,7 +1054,6 @@ impl SessionService {
                     reasons,
                 },
                 canon_path: None,
-                known_ignored_paths,
             };
         }
 
@@ -1157,9 +1095,9 @@ impl SessionService {
 
         for info in &snapshot.projected_sessions {
             let matches_name = info.session_id.as_str() == name;
-            let matches_path = canon_path
-                .as_ref()
-                .is_some_and(|canon| fs::canonicalize(&info.workdir).is_ok_and(|wd| wd == *canon));
+            let matches_path = canon_path.as_ref().is_some_and(|canon| {
+                fs::canonicalize(&info.workdir).is_ok_and(|wd| wd.starts_with(canon))
+            });
             if !(matches_name || matches_path) {
                 continue;
             }
@@ -1186,9 +1124,9 @@ impl SessionService {
 
         for live in &snapshot.live_sessions {
             let matches_name = live.session_id.as_str() == name;
-            let matches_path = canon_path
-                .as_ref()
-                .is_some_and(|canon| fs::canonicalize(&live.workdir).is_ok_and(|wd| wd == *canon));
+            let matches_path = canon_path.as_ref().is_some_and(|canon| {
+                fs::canonicalize(&live.workdir).is_ok_and(|wd| wd.starts_with(canon))
+            });
             if !(matches_name || matches_path) {
                 continue;
             }
@@ -1293,7 +1231,6 @@ impl SessionService {
                     repo = git.repo;
                     git_registered = git.registered;
                     branch = git.branch;
-                    known_ignored_paths = git.known_ignored_paths;
                     reasons.extend(git.reasons);
                 }
                 Err(err) => reasons.push(format!("erro ao inspecionar o git: {err}")),
@@ -1327,7 +1264,6 @@ impl SessionService {
                 reasons,
             },
             canon_path,
-            known_ignored_paths,
         }
     }
 
@@ -1496,6 +1432,75 @@ impl SessionService {
         &self,
         params: CleanApplyParams,
     ) -> Result<CleanApplyResult, SessionError> {
+        self.clean_selected(params, None).await
+    }
+
+    async fn approved_delivery(
+        &self,
+        run: &RunId,
+        entry: &CleanWorktreeEntry,
+        canon: &Path,
+        snapshot: &StateSnapshot,
+    ) -> Result<String, String> {
+        let owner = snapshot.projected_sessions.iter().find(|s| {
+            s.session_id.as_str() == entry.name
+                && s.role == SessionRole::Worker
+                && s.state.is_exited()
+                && fs::canonicalize(&s.workdir).is_ok_and(|p| p == canon)
+        });
+        let id = owner
+            .and_then(|s| s.task_id.as_ref())
+            .ok_or("worktree sem tarefa do worker original")?;
+        if entry.run_id.as_ref() != Some(run)
+            || entry.run_status != Some(RunStatus::Ended)
+            || entry.task_id.as_ref() != Some(id)
+            || !self
+                .inner
+                .bus
+                .get_task_state(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some_and(|t| {
+                    t.run_id.as_ref() == Some(run)
+                        && t.status == octryx_core::TaskStatus::Approved
+                        && t.base_commit.is_some()
+                        && t.assignee == Some(Participant::Agent(entry.name.clone()))
+                })
+        {
+            return Err("entrega da execução não confirmada".into());
+        }
+        let core = crate::CoreService::with_clock(self.inner.bus.clone(), self.inner.clock.clone());
+        let events = core.list_task_events(id).await.map_err(|e| e.to_string())?;
+        events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "submitted" && e.source == Participant::Core)
+            .and_then(|e| e.payload["commit"].as_str())
+            .filter(|sha| crate::github::verified_submission(&events, run, id, sha, true))
+            .map(str::to_owned)
+            .ok_or_else(|| "entrega sem checks e aprovação para o mesmo commit".into())
+    }
+
+    pub(crate) async fn clean_delivered(
+        &self,
+        run: &RunId,
+        workers: &[SessionId],
+    ) -> Result<CleanApplyResult, SessionError> {
+        let candidates = workers.iter().map(ToString::to_string).collect();
+        self.clean_selected(
+            CleanApplyParams {
+                candidates: Some(candidates),
+            },
+            Some(run),
+        )
+        .await
+    }
+
+    async fn clean_selected(
+        &self,
+        params: CleanApplyParams,
+        ended: Option<&RunId>,
+    ) -> Result<CleanApplyResult, SessionError> {
         let filter_names: Option<BTreeSet<String>> =
             params.candidates.map(|list| list.into_iter().collect());
 
@@ -1515,6 +1520,10 @@ impl SessionService {
         let mut freed_bytes = 0u64;
 
         for (name, path) in items {
+            let guard = Arc::clone(&self.inner.worktree_gate).write_owned().await;
+            if !path.try_exists().unwrap_or(true) {
+                continue;
+            }
             // Revalida tudo imediatamente antes de remover este worktree.
             let snapshot = self.capture_clean_snapshot().await?;
             let mut inspected = self
@@ -1544,10 +1553,33 @@ impl SessionService {
                 continue;
             };
 
-            let known = std::mem::take(&mut inspected.known_ignored_paths);
+            let approved_sha = if let Some(run) = ended {
+                match self
+                    .approved_delivery(run, &inspected.entry, &wt_canon, &snapshot)
+                    .await
+                {
+                    Ok(sha) => Some(sha),
+                    Err(reason) => {
+                        inspected.entry.removable = false;
+                        inspected.entry.reasons.push(reason);
+                        kept.push(inspected.entry);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let (repo_arg, root_arg) = (repo_root.clone(), root_canon.clone());
             let remove_ok = tokio::task::spawn_blocking(move || {
-                remove_worktree(&repo_arg, &path, &wt_canon, &root_arg, &known)
+                // Mesmo se o cliente desconectar, manter a exclusão até o Git terminar.
+                let _guard = guard;
+                remove_worktree(
+                    &repo_arg,
+                    &path,
+                    &wt_canon,
+                    &root_arg,
+                    approved_sha.as_deref(),
+                )
             })
             .await
             .unwrap_or_else(|err| Err(format!("erro ao remover o worktree: {err}")));
