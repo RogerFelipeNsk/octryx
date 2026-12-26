@@ -1093,3 +1093,72 @@ fn codex_lead_sandbox_matrix_and_os_adaptation() {
     assert!(sandbox_values(&yolo_plan.args).is_empty());
     assert!(!yolo_plan.args.iter().any(|a| a == "--ask-for-approval"));
 }
+
+#[test]
+fn lead_in_nonrepo_parent_with_nested_repos_leaves_git_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("parent");
+    let children = [parent.join("a"), parent.join("b")];
+    for child in &children {
+        fs::create_dir_all(child).unwrap();
+        git(child, &["init", "--quiet", "-b", "main"]);
+    }
+    let before: Vec<Option<String>> = children
+        .iter()
+        .map(|c| fs::read_to_string(c.join(".git/info/exclude")).ok())
+        .collect();
+    let session_dir = tmp.path().join("session");
+    let mut spec = spec(&parent, &session_dir);
+    spec.role = SessionRole::Lead;
+    let plan = CodexAdapter::new().prepare(&spec).unwrap();
+
+    materialize(&plan, &spec).unwrap();
+    assert!(
+        parent
+            .join(".agents/skills/octryx-start/SKILL.md")
+            .is_file()
+    );
+    assert!(!parent.join(".git").exists());
+    cleanup(&plan, &spec).unwrap();
+    assert!(!parent.join(".agents/skills/octryx-start/SKILL.md").exists());
+    assert!(!parent.join(".git").exists());
+    for (child, old) in children.iter().zip(before) {
+        assert_eq!(
+            fs::read_to_string(child.join(".git/info/exclude")).ok(),
+            old
+        );
+    }
+}
+
+#[test]
+fn malformed_local_git_still_fails_materialize() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workdir = tmp.path().join("repo");
+    fs::create_dir_all(&workdir).unwrap();
+    fs::write(workdir.join(".git"), "not a gitdir pointer\n").unwrap();
+    let mut spec = spec(&workdir, &tmp.path().join("session"));
+    spec.role = SessionRole::Lead;
+    let plan = CodexAdapter::new().prepare(&spec).unwrap();
+    assert!(materialize(&plan, &spec).is_err());
+}
+
+#[test]
+fn missing_git_does_not_relax_workers_or_nested_project_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    let mut s = spec(&dir, &tmp.path().join("session"));
+    let plan = CodexAdapter::new().prepare(&s).unwrap();
+    assert!(matches!(
+        materialize(&plan, &s),
+        Err(octryx_adapters::AdapterError::GitDirNotFound { .. })
+    ));
+    cleanup(&plan, &s).unwrap();
+    fs::create_dir(tmp.path().join(".git")).unwrap();
+    s.role = SessionRole::Lead;
+    let plan = CodexAdapter::new().prepare(&s).unwrap();
+    assert!(matches!(
+        materialize(&plan, &s),
+        Err(octryx_adapters::AdapterError::GitDirNotFound { .. })
+    ));
+}

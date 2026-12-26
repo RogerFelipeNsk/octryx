@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Delegate by function and inspect effective permissions. Scope project paths and registered checks to the assigned function.
 - Request human approval for GitHub writes and registered deployment commands. Audit workflow actions without recording command output.
 
+### Fixed
+
+- Allow lead sessions to start in a parent directory containing multiple repositories without creating Git metadata or selecting a child repository.
+
 ## [0.2.2] - 2026-12-26
 
 ### Added

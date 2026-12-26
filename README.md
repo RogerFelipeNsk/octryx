@@ -113,6 +113,8 @@ Build and test the tree with `scripts/check.sh` (format, clippy, tests). From ma
 
 ## Quick start
 
+You can launch a lead with `octryx codex` in a directory containing multiple repositories. Octryx keeps that directory as the workspace and leaves the child repositories’ Git settings alone. Start from the intended repository root for managed worktrees and Git operations.
+
 From a git repository:
 
 ```bash
