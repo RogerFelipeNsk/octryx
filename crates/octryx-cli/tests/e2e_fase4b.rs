@@ -6,9 +6,6 @@
 //!   2. `kill -9` no `octryxd` real durante a run → remoção do `manifest.json` → reinício →
 //!      `octryx runs` mostra `PAUSED` (`reason: daemon_crash`, `clean: false`) → `run.resume` →
 //!      inbox e worktree preservados → `APPROVED` → `octryx end` sem processos órfãos.
-//! - Real (X2): executado pelo lead com harnesses reais e registrado em
-//!   `docs/reports/fase-4b-pausa.md` (Claude lead + worker Codex, pausa no meio da rodada,
-//!   retomada com o lead no `agy`, `APPROVED`, `octryx end`).
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};

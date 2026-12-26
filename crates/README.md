@@ -1,6 +1,6 @@
 # Workspace Rust do Octryx
 
-Workspace Cargo (`resolver = "3"`, `edition = "2024"`, `unsafe_code = "forbid"`). Os spikes em `spikes/` ficam fora do workspace.
+Workspace Cargo (`resolver = "3"`, `edition = "2024"`, `unsafe_code = "forbid"`).
 
 ## Toolchain
 

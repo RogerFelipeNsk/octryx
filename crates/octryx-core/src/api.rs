@@ -409,6 +409,10 @@ pub const METHOD_AGENT_TASK_CREATE: &str = "agent.task_create";
 pub const METHOD_AGENT_TASK_UPDATE_BASE: &str = "agent.task_update_base";
 /// `agent.spawn`: o lead pede ao Core um worker num worktree gerenciado.
 pub const METHOD_AGENT_SPAWN: &str = "agent.spawn";
+/// Operação GitHub vinculada à sessão do lead.
+pub const METHOD_AGENT_GITHUB: &str = "agent.github";
+/// Habilita o GitHub para uma sessão e um repositório por ação humana.
+pub const METHOD_GITHUB_ENABLE: &str = "github.enable";
 /// Consulta paginada de um parecer da run do lead.
 pub const METHOD_AGENT_REVIEW: &str = "agent.review";
 /// `agent.status`: sessões visíveis para a sessão.
@@ -441,6 +445,8 @@ pub mod tools {
     pub const UPDATE_TASK_BASE: &str = "update_task_base";
     /// Sobe worker (lead).
     pub const SPAWN_AGENT: &str = "spawn_agent";
+    /// Operações GitHub mediadas pelo daemon (lead).
+    pub const GITHUB: &str = "github";
     /// Consulta parecer de revisão (lead).
     pub const READ_REVIEW: &str = "read_review";
     /// Situação de sessões.
@@ -474,6 +480,7 @@ pub fn tools_for_role(role: SessionRole) -> &'static [&'static str] {
             WAIT_FOR_EVENTS,
             CREATE_TASK,
             READ_REVIEW,
+            GITHUB,
             UPDATE_TASK_BASE,
             SPAWN_AGENT,
             STATUS,
@@ -667,6 +674,36 @@ pub struct EventsWaitParams {
     pub correlation_id: Option<EventId>,
     /// Tempo máximo de espera em ms (o daemon limita a `[mcp] wait_for_events_timeout_seconds`).
     pub timeout_ms: u64,
+}
+
+/// Autorização humana para vincular uma sessão a um repositório.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubEnableParams {
+    /// Sessão ativa de lead.
+    pub session_id: SessionId,
+    /// Repositório GitHub no formato proprietário/nome.
+    pub repo: String,
+}
+
+/// Pedido do lead. Repositório e credenciais são responsabilidade do daemon.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentGithubParams {
+    /// Token da sessão Octryx.
+    pub token: String,
+    /// Operação solicitada.
+    pub action: String,
+    /// ID de job ou execução de CI, ou número da PR.
+    pub number: Option<u64>,
+    /// Título da PR ou do release.
+    pub title: Option<String>,
+    /// Descrição da PR ou do release.
+    pub body: Option<String>,
+    /// Nome da tag.
+    pub tag: Option<String>,
+    /// SHA completo para tag ou release.
+    pub target: Option<String>,
 }
 
 /// Seleção do parecer mais recente que satisfaça os filtros.
@@ -1338,6 +1375,7 @@ mod tests {
         let worker = tools_for_role(SessionRole::Worker);
         assert!(lead.contains(&tools::SPAWN_AGENT) && lead.contains(&tools::CREATE_TASK));
         assert!(lead.contains(&tools::UPDATE_TASK_BASE));
+        assert!(lead.contains(&tools::GITHUB) && !worker.contains(&tools::GITHUB));
         assert!(!worker.contains(&tools::SPAWN_AGENT) && !worker.contains(&tools::CREATE_TASK));
         assert!(!worker.contains(&tools::UPDATE_TASK_BASE));
         assert!(worker.contains(&tools::ASK) && worker.contains(&tools::WAIT_FOR_EVENTS));

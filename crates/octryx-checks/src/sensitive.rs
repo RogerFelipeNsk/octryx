@@ -1,6 +1,6 @@
 //! Varredura determinística de segredos e dados pessoais (D19, J3).
 //!
-//! Os padrões e exceções são equivalentes aos de `scripts/check-sensitive.sh`.
+//! O scanner do índice também verifica caminhos, formatos e artefatos privados.
 
 use std::fs;
 use std::path::Path;
@@ -24,9 +24,9 @@ fn patterns() -> &'static SensitivePatterns {
             ("home_linux", r"/home/[A-Za-z0-9._-]+"),
             ("openai_key", r"sk-[A-Za-z0-9_-]{20,}"),
             ("anthropic_key", r"sk-ant-[A-Za-z0-9_-]{20,}"),
-            ("github_token", r"gh[pousr]_[A-Za-z0-9]{30,}"),
+            ("github_token", r"(?:gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{20,})"),
             ("google_api_key", r"AIza[0-9A-Za-z_-]{30,}"),
-            ("aws_access_key", r"AKIA[0-9A-Z]{16}"),
+            ("aws_access_key", r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
             ("slack_token", r"xox[abprs]-[A-Za-z0-9-]{10,}"),
             ("private_key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
             ("bearer_token", r"[Bb]earer [A-Za-z0-9._-]{20,}"),
@@ -36,7 +36,7 @@ fn patterns() -> &'static SensitivePatterns {
             .map(|(name, pat)| (*name, Regex::new(pat).expect("regex sensível válida")))
             .collect();
         let allow = Regex::new(
-            r"(@example\.(com|org|net)|@users\.noreply\.github\.com|^/(Users|home)/(<|\.+$|example(/|$))|@anthropic\.com$)",
+            r"(^git@github\.com$|@example\.(com|org|net)|@users\.noreply\.github\.com|^/(Users|home)/(<|\.+$|example(/|$))|@anthropic\.com$)",
         )
         .expect("regex allowlist válida");
         SensitivePatterns { rules, allow }

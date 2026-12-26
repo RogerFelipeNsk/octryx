@@ -7,10 +7,11 @@ use std::time::Duration;
 use nix::unistd::{Pid, getsid};
 use octryx_core::SessionId;
 use octryx_core::api::{
-    METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK, METHOD_AGENT_REVIEW, METHOD_AGENT_SPAWN,
-    METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_TASK_UPDATE_BASE,
-    METHOD_AGENT_WHOAMI, METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_CLEAN_APPLY,
-    METHOD_CLEAN_LIST, METHOD_EVENTS_WAIT, METHOD_HOOK_REPORT, METHOD_INBOX_ACK, METHOD_INBOX_READ,
+    METHOD_AGENT_GITHUB, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK, METHOD_AGENT_REVIEW,
+    METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
+    METHOD_AGENT_TASK_UPDATE_BASE, METHOD_AGENT_WHOAMI, METHOD_APPROVAL_DECIDE,
+    METHOD_APPROVAL_LIST, METHOD_CLEAN_APPLY, METHOD_CLEAN_LIST, METHOD_EVENTS_WAIT,
+    METHOD_GITHUB_ENABLE, METHOD_HOOK_REPORT, METHOD_INBOX_ACK, METHOD_INBOX_READ,
     METHOD_MSG_REPLY, METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_GET, METHOD_RUN_LIST,
     METHOD_RUN_PAUSE, METHOD_RUN_RESUME, METHOD_SESSION_ATTACH, METHOD_SESSION_GET,
     METHOD_SESSION_KILL, METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL,
@@ -233,6 +234,7 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_AGENT_TASK_CREATE
         | METHOD_AGENT_TASK_UPDATE_BASE
         | METHOD_AGENT_SPAWN
+        | METHOD_AGENT_GITHUB
         | METHOD_AGENT_REVIEW
         | METHOD_AGENT_STATUS
         | METHOD_AGENT_PLAYBOOK
@@ -268,6 +270,7 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_RUN_END
         | METHOD_RUN_RESUME
         | METHOD_SYSTEM_STOP_ALL
+        | METHOD_GITHUB_ENABLE
         | METHOD_APPROVAL_DECIDE
         | METHOD_CLEAN_APPLY
         | "policy.apply" => Some(MethodClass::HumanAction),
@@ -317,6 +320,35 @@ mod policy_tests {
         assert!(check_caller_access(Some(&sessao), "policy.apply", &params).is_err());
         assert!(check_caller_access(None, "policy.apply", &params).is_ok());
         assert!(check_caller_access(Some(&sessao), "policy.show", &params).is_ok());
+    }
+
+    #[test]
+    fn github_enable_exige_humano_mesmo_com_token() {
+        let params =
+            serde_json::json!({"token":"token", "session_id":"lead", "repo":"example/repo"});
+        assert_eq!(
+            effective_method_class(METHOD_GITHUB_ENABLE, &params),
+            Some(MethodClass::HumanAction)
+        );
+        for role in ["lead", "worker", "reviewer"] {
+            let session = SessionId::new(role).unwrap();
+            assert_eq!(
+                check_caller_access(Some(&session), METHOD_GITHUB_ENABLE, &params),
+                Err(MethodClass::HumanAction)
+            );
+        }
+        assert!(check_caller_access(None, METHOD_GITHUB_ENABLE, &params).is_ok());
+        assert!(confinement_denies(
+            method_class(METHOD_GITHUB_ENABLE),
+            None,
+            &Sonda {
+                confinado: true,
+                vivo: true
+            },
+            false,
+            12,
+            false
+        ));
     }
 
     #[test]

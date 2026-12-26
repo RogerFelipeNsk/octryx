@@ -1401,7 +1401,7 @@ async fn detached_process_of_the_agent_in_os_sandbox_cannot_decide_either() {
     detached_cannot_decide(w).await;
 }
 
-/// Limite documentado em `docs/architecture.md` (D52): sem sandbox do SO (`--no-sandbox`,
+/// Sem sandbox do SO (`--no-sandbox`,
 /// `worker_sandbox = "none"`, SO sem suporte) não há marca para herdar e um processo desligado
 /// da árvore (`setsid` + duplo fork) continua passando por humano.
 #[tokio::test]

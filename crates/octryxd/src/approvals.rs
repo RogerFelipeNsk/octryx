@@ -379,7 +379,11 @@ impl SessionService {
         // Hook que morreu antes da resposta também não recebe a decisão: vale como tardia.
         let late_decision = taken.tx.as_ref().is_none_or(oneshot::Sender::is_closed);
 
-        if params.approve && late_decision && !taken.denial_stop {
+        if params.approve
+            && late_decision
+            && !taken.denial_stop
+            && taken.request.tool != "octryx:github"
+        {
             self.inner.approvals.insert_grant(
                 ApprovalGrant {
                     approval_id: taken.request.approval_id.clone(),
@@ -621,12 +625,20 @@ impl SessionService {
     }
 
     pub(crate) async fn cancel_domain(&self, id: &str) {
+        self.cancel_external(id, "conexão de proxy encerrada").await;
+    }
+
+    pub(crate) async fn cancel_github(&self, id: &str) {
+        self.cancel_external(id, "autorização GitHub encerrada")
+            .await;
+    }
+
+    async fn cancel_external(&self, id: &str, reason: &str) {
         let taken = self
             .inner
             .approvals
             .take_matching_and_drop_grants(|p| p.request.approval_id == id, |_| false);
-        self.cancel_taken_approvals(taken, "conexão de proxy encerrada", "core")
-            .await;
+        self.cancel_taken_approvals(taken, reason, "core").await;
     }
 
     pub(crate) async fn request_domain(
@@ -655,9 +667,50 @@ impl SessionService {
             expires_at: requested_at + APPROVAL_WAIT_MAX_DURATION,
             waiting_decision: true,
         };
-        // A capacidade só pode nascer da resposta ao pedido original do proxy.
+        self.request_external(req, owner.run.as_ref(), notify).await
+    }
+
+    pub(crate) async fn request_github(
+        &self,
+        entry: &crate::sessions::SessionEntry,
+        repo: &str,
+        action: &str,
+        command: String,
+    ) -> Result<Option<(String, oneshot::Receiver<ApprovalOutcome>)>, SessionError> {
+        let requested_at = self.inner.clock.now();
+        let req = ApprovalRequest {
+            approval_id: format!("apr-{}", Uuid::new_v4().simple()),
+            session_id: entry.id.clone(),
+            role: entry.role,
+            task_id: None,
+            tool: "octryx:github".into(),
+            summary: format!(
+                "GitHub {action} em {repo}. Confira os dados completos em octryx approvals."
+            ),
+            command,
+            command_truncated: false,
+            workdir: entry.spec.workdir.display().to_string(),
+            rule: Some("github".into()),
+            targets: vec![repo.into()],
+            requested_at,
+            expires_at: requested_at + ChronoDuration::minutes(10),
+            waiting_decision: true,
+        };
+        self.request_external(req, entry.run_id.as_ref(), &entry.notify)
+            .await
+    }
+
+    async fn request_external(
+        &self,
+        req: ApprovalRequest,
+        run: Option<&RunId>,
+        notify: &octryx_core::config::NotifyConfig,
+    ) -> Result<Option<(String, oneshot::Receiver<ApprovalOutcome>)>, SessionError> {
+        let approval_id = req.approval_id.clone();
+        let requested_at = req.requested_at;
+        // A capacidade só pode nascer da resposta ao pedido original do solicitante.
         let key = ApprovalKey::new(
-            owner.session.clone(),
+            req.session_id.clone(),
             req.tool.clone(),
             &approval_id,
             req.workdir.clone(),
@@ -665,21 +718,15 @@ impl SessionService {
         let BeginApproval::Enqueued(rx) = self.inner.approvals.begin_or_enqueue(
             key,
             req.clone(),
-            owner.run.clone(),
+            run.cloned(),
             requested_at,
             true,
-            || owner.task.as_ref().map(|id| self.approval_wait(id)),
+            || req.task_id.as_ref().map(|id| self.approval_wait(id)),
         ) else {
             return Ok(None);
         };
         if let Err(err) = self
-            .publish_approval_event(
-                &approval_id,
-                "requested",
-                owner.task.as_ref(),
-                owner.run.as_ref(),
-                &req,
-            )
+            .publish_approval_event(&approval_id, "requested", req.task_id.as_ref(), run, &req)
             .await
         {
             drop(self.inner.approvals.take_matching_and_drop_grants(
@@ -691,7 +738,7 @@ impl SessionService {
         dispatch_notification(
             notify,
             "approval.requested",
-            format!("Octryx: aprovação pedida ({})", owner.session),
+            format!("Octryx: aprovação pedida ({})", req.session_id),
             req.summary,
         );
         Ok(Some((approval_id, rx)))
