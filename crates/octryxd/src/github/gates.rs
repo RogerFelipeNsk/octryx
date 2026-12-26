@@ -6,7 +6,7 @@ use super::{
 use octryx_core::{Event, Participant, RunId, TaskId, TaskStatus};
 use serde_json::Value;
 
-fn verified_submission(
+pub(crate) fn verified_submission(
     events: &[Event],
     run: &RunId,
     task: &TaskId,
@@ -53,9 +53,13 @@ impl SessionService {
         &self,
         entry: &SessionEntry,
         op: &Operation,
-    ) -> Result<()> {
+    ) -> Result<Option<octryx_core::workspace::Workspace>> {
+        let workspace = entry.live_workspace()?;
+        if let Some(ws) = &workspace {
+            coordinate(ws, op)?;
+        }
         let Some(config) = entry.function_config() else {
-            return Ok(());
+            return Ok(workspace);
         };
         let sha = match op {
             Operation::Push { branch, sha } | Operation::CreatePr { branch, sha, .. } => {
@@ -74,7 +78,8 @@ impl SessionService {
             }
             Operation::Tag { sha, .. } | Operation::Release { sha, .. } => sha,
         };
-        self.verify_flow_target(entry, sha).await
+        self.verify_flow_target(entry, sha).await?;
+        Ok(workspace)
     }
 
     pub(crate) async fn verify_flow_target(&self, entry: &SessionEntry, sha: &str) -> Result<()> {
@@ -136,6 +141,56 @@ impl SessionService {
         }
         Ok(())
     }
+}
+
+/// A coordenação usa apenas referências locais. Cada origin continua exigindo
+/// autorização própria e nenhuma credencial de um projeto consulta outro.
+pub(super) fn coordinate(ws: &octryx_core::workspace::Workspace, op: &Operation) -> Result<()> {
+    let p = ws.current().map_err(|_| denied())?;
+    let matches_head = |sha: &String| p.head.as_ref() == Some(sha);
+    let blocked = || {
+        invalid(
+            "entrega coordenada incompleta ou divergente. Confira octryx workspace status, atualize as referências locais e solicite nova aprovação",
+        )
+    };
+    match op {
+        Operation::Push { .. } => {}
+        Operation::CreatePr { sha, base, .. } => {
+            if p.base != *base || p.pr.is_some() || p.head.is_some() && !matches_head(sha) {
+                return Err(blocked());
+            }
+        }
+        Operation::Merge { sha, base, number } => {
+            if p.base != *base || p.pr != Some(*number) || !matches_head(sha) {
+                return Err(blocked());
+            }
+            let mut required = p.depends_on.clone();
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(id) = required.pop() {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let dep = ws.project(&id).map_err(|_| blocked())?;
+                if !ws.ready(dep, false) {
+                    return Err(blocked());
+                }
+                required.extend(dep.depends_on.iter().cloned());
+            }
+        }
+        Operation::Tag { tag, sha } | Operation::Release { tag, sha, .. } => {
+            if ws.manifest.release.as_ref() != Some(tag)
+                || p.target.as_ref() != Some(sha)
+                || !ws
+                    .manifest
+                    .projects
+                    .iter()
+                    .all(|project| ws.ready(project, matches!(op, Operation::Release { .. })))
+            {
+                return Err(blocked());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -327,5 +382,80 @@ mod tests {
                 "a"
             ));
         }
+    }
+    #[test]
+    fn workspace_requires_dependencies_and_all_tags() {
+        use octryx_core::workspace::Workspace;
+        let root = tempfile::tempdir().unwrap();
+        let git = |id: &str, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(root.path().join(id))
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        for id in ["api", "web"] {
+            std::fs::create_dir(root.path().join(id)).unwrap();
+            git(id, &["init", "-b", "main"]);
+            git(id, &["commit", "--allow-empty", "-m", id]);
+        }
+        let mut ws = Workspace::discover(root.path()).unwrap();
+        ws.selected = Some("web".into());
+        ws.manifest.release = Some("v1".into());
+        let sha = git("web", &["rev-parse", "HEAD"]);
+        let web = &mut ws.manifest.projects[1];
+        web.depends_on.push("api".into());
+        web.head = Some(sha.clone());
+        web.target = Some(sha.clone());
+        web.pr = Some(2);
+        let merge = Operation::Merge {
+            sha: sha.clone(),
+            base: "main".into(),
+            number: 2,
+        };
+        let tag = Operation::Tag {
+            tag: "v1".into(),
+            sha: sha.clone(),
+        };
+        let release = Operation::Release {
+            tag: "v1".into(),
+            sha,
+            title: "r".into(),
+            body: "b".into(),
+        };
+        let sub = root.path().join("web/src");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(
+            root.path().join(octryx_core::workspace::FILE),
+            ws.manifest.encode().unwrap(),
+        )
+        .unwrap();
+        let mut ws = Workspace::configured(&sub).unwrap().unwrap();
+        assert_eq!(ws.selected.as_deref(), Some("web"));
+        assert!(coordinate(&ws, &merge).is_err());
+        assert!(coordinate(&ws, &tag).is_err());
+        let api = &mut ws.manifest.projects[0];
+        api.head = Some(git("api", &["rev-parse", "HEAD"]));
+        api.target = api.head.clone();
+        api.pr = Some(1);
+        coordinate(&ws, &merge).unwrap();
+        coordinate(&ws, &tag).unwrap();
+        git("web", &["tag", "v1"]);
+        assert!(coordinate(&ws, &release).is_err());
+        git("api", &["tag", "v1"]);
+        coordinate(&ws, &release).unwrap();
+        git("api", &["commit", "--allow-empty", "-m", "changed"]);
+        assert!(coordinate(&ws, &release).is_err());
+        assert!(coordinate(&ws, &merge).is_err());
     }
 }

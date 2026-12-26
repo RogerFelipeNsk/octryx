@@ -1,5 +1,6 @@
 //! Tipos de domínio, subjects, validação de contratos, máquina de estados e schemas do Octryx.
 
+pub mod access;
 pub mod api;
 pub mod config;
 pub mod domain;
@@ -31,3 +32,4 @@ pub use session::{
 };
 pub use state::{ApplyError, TaskState, TransitionError, transition};
 pub use subject::{Subject, SubjectFilter};
+pub mod workspace;

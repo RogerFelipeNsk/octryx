@@ -104,3 +104,26 @@ typo_field = true
 "#;
     assert!(OctryxConfig::from_toml_str(bad).is_err());
 }
+
+#[test]
+fn routes_require_human_owned_profiles_and_preserve_review_roles() {
+    let global = format!(
+        "{}\n{}\n[run.agent_budgets]\nkiro=5000",
+        include_str!("../../../docs/workflows.example.toml"),
+        include_str!("../../../docs/routing.example.toml")
+    );
+    let root = std::path::Path::new(".");
+    let preview = |project: &str| OctryxConfig::preview(root, root, Some(&global), Some(project));
+    for (name, profile) in [("entrega", "claude"), ("seguranca", "codex")] {
+        let cfg = preview(&format!("workflow='{name}'")).unwrap().0;
+        assert_eq!(cfg.roles.reviewer.profile, profile);
+        assert_eq!(cfg.run.routes["implementacao"].standard[0], "kiro");
+    }
+    for override_text in [
+        "[run.routes.implementacao]\npinned='codex'",
+        "[agents.codex_complex]\ncommand='other'",
+        "[run.agent_budgets]\nkiro=5001",
+    ] {
+        assert!(preview(&format!("workflow='entrega'\n{override_text}")).is_err());
+    }
+}

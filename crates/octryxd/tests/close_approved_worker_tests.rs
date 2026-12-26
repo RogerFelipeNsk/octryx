@@ -664,3 +664,86 @@ async fn busy_e_needs_attention_nao_encerram_apos_aprovacao() {
 
     h.daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn end_only_cleans_approved_delivery_after_integration() {
+    for case in ["unique", "integrated", "changed", "ignored"] {
+        let mut h = setup_harness(None, false, Duration::from_millis(150)).await;
+        approve_task(
+            &h.daemon,
+            &h.worktree,
+            h.tmp.path(),
+            &h.worker_token,
+            &mut h.rpc,
+        )
+        .await;
+        hook(&mut h.rpc, &h.worker_token, "Stop", json!({})).await;
+        wait_for_exit(&mut h.rpc, &h.worker_id, Duration::from_secs(4)).await;
+        if case == "changed" {
+            assert!(
+                Command::new("git")
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-qm",
+                        "after approval"
+                    ])
+                    .current_dir(&h.worktree)
+                    .env("HOME", h.tmp.path())
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("XDG_CONFIG_HOME", h.tmp.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        if case == "ignored" {
+            fs::write(h.worktree.join(".octryx/notes.txt"), "keep").unwrap();
+        }
+        if case != "unique" {
+            assert!(
+                Command::new("git")
+                    .args(["merge", "--ff-only", &h.branch])
+                    .current_dir(&h.repo)
+                    .env("HOME", h.tmp.path())
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("XDG_CONFIG_HOME", h.tmp.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let preview = h.rpc.call("clean.list", json!({})).await;
+        assert_eq!(preview["entries"][0]["task_id"], "TASK-A", "{preview}");
+        assert_eq!(preview["entries"][0]["removable"], false);
+        assert!(h.worktree.is_dir());
+        let result = h.rpc.call("run.end", json!({"token":h.lead_token})).await;
+        assert_eq!(
+            result["cleanup"]["removed"].as_array().unwrap().len(),
+            usize::from(case == "integrated"),
+            "{result}"
+        );
+        assert_eq!(h.worktree.exists(), case != "integrated");
+        if case == "changed" {
+            assert!(
+                result["cleanup"]["kept"][0]["reasons"]
+                    .to_string()
+                    .contains("HEAD"),
+                "{result}"
+            );
+        }
+        if case == "ignored" {
+            assert_eq!(
+                fs::read_to_string(h.worktree.join(".octryx/notes.txt")).unwrap(),
+                "keep"
+            );
+        }
+        assert!(branch_exists(&h.repo, &h.branch, h.tmp.path()));
+        assert!(h.repo.join("base").is_file());
+        h.daemon.shutdown().await.unwrap();
+    }
+}

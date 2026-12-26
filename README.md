@@ -99,6 +99,14 @@ The script picks your platform, downloads the latest release, checks its SHA-256
 
 ## Upgrade an existing installation
 
+For releases with the built-in updater, run `octryx update --check` to see the current version, latest stable version, platform, installation source and directory permissions. Set `OCTRYX_UPDATE_NOTIFY=1` to check for updates during `octryx status`. Version mismatches with a running daemon always produce a warning.
+
+Run `octryx update` after the daemon has stopped. Use the same `--data-dir` as the daemon. The updater defers changes while that directory is locked. It requires a writable release installation, hard links, curl, tar and an authenticated GitHub CLI with `gh attestation verify`. It checks the checksum, release workflow and tag, then tests the installed binaries with a temporary daemon. If the test fails, it restores the previous set. The next launch starts the daemon with your usual data.
+
+Use `octryx rollback` offline to restore the previous set or recover an interrupted swap. Keep the hidden release marker and backup beside the binaries. Rollback covers binaries only. It does not migrate databases or reset credentials.
+
+### Older releases
+
 Octryx 0.3.0 has no built-in `update` or `rollback` command. For a release installation, rerun the installer in the directory containing the current binaries. Check the path first. If you build from source, follow the [source instructions](#install-from-source) instead.
 
 ```sh
@@ -139,7 +147,7 @@ Build and test the tree with `scripts/check.sh` (format, clippy, tests). From ma
 
 ## Quick start
 
-You can launch a lead with `octryx codex` in a directory containing multiple repositories. Octryx keeps that directory as the workspace and leaves the child repositories’ Git settings alone. Start from the intended repository root for managed worktrees and Git operations.
+For multiple repositories, run `octryx workspace list` in the parent folder, then `octryx workspace init` and `octryx workspace run <project> codex`. Review the generated bases first. See [workspaces and coordinated releases](docs/workspaces.md). An unconfigured parent still supports a plain-folder lead.
 
 From a git repository:
 
@@ -485,6 +493,27 @@ octryx consumo onda --sessao lead.jsonl --sem-telemetria worker claude
 
 Pass one file per session, including failed attempts. Use `--agregado` if the lead already accounts for its children. Mark participants without compatible telemetry with `--sem-telemetria ROLE CLIENT`. The report shows coverage and cached input separately. Account quotas can include other sessions. Local token counts and message sizes cannot establish billed cost.
 
+For a managed session, import cumulative counters from a single client history. Run the import from a human terminal. Repeat it before delegating to refresh the scheduler. The daemon stores the counters in its event log. The command never sends the transcript.
+
+```sh
+octryx consumo onda --sessao lead.jsonl --exportar | octryx sessions usage "$LEAD_ID"
+octryx sessions metrics "$LEAD_ID" > lead-metrics.json
+octryx sessions metrics "$WORKER_ID" > worker-metrics.json
+octryx consumo metricas lead-metrics.json worker-metrics.json
+```
+
+Other clients can supply JSON on standard input, for example `{"tokens":{"input":120,"cached":80,"output":12},"credits_milli":25}`. Input includes cached tokens. Credits are client-declared thousandths of a credit. An optional `account` object takes `remaining_percent` and a Unix timestamp in seconds called `resets_at`. Missing counters stay unknown. Provide one cumulative stream per session, excluding child sessions and previous runs. Repeated snapshots replace prior counts. The summary rejects repeated session IDs and groups by adapter and function. Active time sums busy intervals, so overlapping agents contribute separately.
+
+```toml
+[run]
+max_concurrent = 2
+token_budget = 200000
+[run.agent_budgets]
+kiro = 50000
+```
+
+Run and profile budgets count observed uncached input plus output. They limit new workers and do not interrupt work in progress. An unexpired account reading applies to the same adapter within the run. At 30% remaining, the scheduler allows at most one worker. At 20% it blocks new workers to prepare a handoff. At 10% it requests consolidation. Account alerts fire once per descending band per session and reset window. Missing reports cannot enforce a billing limit. For comparisons, use `entrada_sem_cache` in both arms of each pair passed to `octryx consumo avaliar`. Legacy pairs using `volume` include output.
+
 ## Diagnosing the environment
 
 Use `octryx doctor --no-harness-exec` to locate clients without starting them. The report marks versions as unchecked. This also works with `--json`. The default version checks execute each client's version command, which may access OS services.
@@ -500,7 +529,7 @@ Run `octryx doctor` before a run to check harness versions and duplicate binarie
 
 ## Cleaning old worktrees
 
-Run `octryx clean` to inspect every entry under `<data_dir>/worktrees` with its size, repository, branch, session, run state and whether it can be removed safely (or why it is kept). Without `--apply`, nothing is changed. Add `--json` for structured output.
+Run `octryx clean` to inspect every entry under `<data_dir>/worktrees` with its size, repository, branch, owning session, task, task status, run state and whether it can be removed safely (or why it is kept). Without `--apply`, nothing is changed. Add `--json` for structured output.
 
 ```bash
 octryx clean [--json]
@@ -509,9 +538,11 @@ octryx clean --apply [--yes] [--json]
 
 `octryx clean --apply` shows the list, asks for confirmation in the terminal (`--yes` skips the prompt), and removes only eligible worktrees. There is no `--force` option, and `clean.apply` is refused by the server from inside any agent session (same `HumanAction` guard as `octryx policy apply`).
 
-A worktree is eligible only when all of the following hold (any verification error keeps it):
+Ending a run automatically checks its own workers for cleanup. The original worker must have exited and still own the approved task. The current commit must match the submission that passed checks and review and must already be reachable from the main branch. Even ignored build files prevent automatic removal. Only the runtime files `.octryx/task.json` and `.octryx/feedback.md` are exempt. The `run.end` response reports removed and retained entries under `cleanup`. If integration happens later or cleanup is interrupted, inspect with `octryx clean` and retry with `octryx clean --apply`.
 
-- it belongs to the repository of a project where a lead has run, and it is not a new worktree (under 1 hour) without a registered session;
+For manual cleanup, a worktree is eligible only when all of the following hold (any verification error keeps it):
+
+- its branch is `octryx/<directory-name>`, its Git registration points back to that directory, it is unlocked, it belongs to the repository of a project where a lead has run, and it is not a new worktree (under 1 hour) without a registered session;
 - its session has exited and its run is ended (not active, pausing, paused, resuming or ending);
 - its task is terminal or does not exist;
 - `git status --porcelain` is empty (including untracked files);
@@ -519,7 +550,7 @@ A worktree is eligible only when all of the following hold (any verification err
 - there is no stash created on its branch;
 - its `HEAD` is an ancestor of the repository's main branch (local or `origin/<main>`, without running `git fetch`). Squash merges cannot be detected safely, so those worktrees are kept with that reason.
 
-Everything is revalidated immediately before each removal. Worktrees are removed with `git worktree remove` without `--force`; if only known ignored directories get in the way, those directories are deleted first without following symlinks and only inside the worktree. Symlinks at the worktree root and folders not registered as git worktrees are only listed. Branches are never deleted. Each removal publishes `runs.<run>.worktree_removed` (or `worktrees.<name>.worktree_removed` when there is no run) and prints the freed disk space at the end.
+Everything is revalidated immediately before each removal. Octryx uses `git worktree remove` without `--force`. If Git refuses, Octryx reports the reason and continues with the next item. It never deletes files separately to retry a failed removal. Symlinks at the worktree root and folders not registered as git worktrees are only listed. Branches are never deleted. Each removal publishes `runs.<run>.worktree_removed` (or `worktrees.<name>.worktree_removed` when there is no run) and prints the freed disk space at the end.
 
 ## Security model
 

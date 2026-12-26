@@ -16,14 +16,17 @@ mod network;
 pub mod policy;
 mod resume;
 mod review;
+mod routing;
 pub mod rpc;
 pub mod runs;
 mod sandbox;
 pub mod security;
 pub mod service;
 pub mod sessions;
+pub mod usage;
 mod wave;
 mod workflow;
+mod workspace;
 
 pub use daemon::{
     DaemonConfig, DaemonHandle, MAX_UNIX_SOCKET_PATH_BYTES, default_data_dir, start_daemon,

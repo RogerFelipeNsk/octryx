@@ -14,6 +14,8 @@ mod shell_init;
 mod stop;
 mod term;
 mod undo;
+mod update;
+mod workspace;
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -72,6 +74,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Descobre repositórios e abre um projeto do workspace.
+    Workspace {
+        #[command(subcommand)]
+        action: workspace::Action,
+    },
+    /// Consulta ou instala a última versão estável verificada.
+    Update {
+        /// Consulta a versão sem instalar.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Restaura o conjunto de binários anterior.
+    Rollback,
     /// Autoriza a integração GitHub para um lead ativo ou revoga com off.
     Github {
         /// Identificador da sessão do lead.
@@ -278,6 +293,8 @@ enum SignalKind {
 enum SessionsAction {
     /// Métricas de atividade e tráfego em JSON.
     Metrics { id: String },
+    /// Registra contadores cumulativos do cliente em JSON pela entrada padrão.
+    Usage { id: String },
     /// Detalhes de uma sessão.
     Show {
         /// Id da sessão.
@@ -419,6 +436,13 @@ async fn main() -> Result<()> {
         );
     }
     match cli.command {
+        Commands::Workspace { action } => {
+            return workspace::run(action, cli.data_dir.as_deref(), cli.json);
+        }
+        Commands::Update { check } => {
+            return update::run(cli.data_dir, cli.json, check, false).await;
+        }
+        Commands::Rollback => return update::run(cli.data_dir, cli.json, false, true).await,
         Commands::Consumo { args } => {
             use std::os::unix::process::CommandExt;
             // Programa fixo incorporado. -I exclui módulos do projeto e PYTHONPATH.
@@ -484,7 +508,10 @@ async fn main() -> Result<()> {
     let mut client = ControlClient::connect(&data_dir).await?;
 
     match cli.command {
-        Commands::Consumo { .. }
+        Commands::Workspace { .. }
+        | Commands::Update { .. }
+        | Commands::Rollback
+        | Commands::Consumo { .. }
         | Commands::Setup(_)
         | Commands::Config { .. }
         | Commands::Sandbox(_)
@@ -569,9 +596,20 @@ async fn main() -> Result<()> {
         Commands::Status => {
             let res = client.call("system.ping", Value::Null).await?;
             let status: SystemPingResult = serde_json::from_value(res)?;
+            update::diagnose(&status.version);
+            let workspace =
+                octryx_core::workspace::Workspace::configured(&std::env::current_dir()?)
+                    .map_err(anyhow::Error::msg)?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
+                let mut value = serde_json::to_value(&status)?;
+                if let Some(ws) = workspace {
+                    value["project"] = serde_json::json!(ws.selected);
+                }
+                println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
+                if let Some(ws) = workspace {
+                    println!("projeto: {}", ws.selected.as_deref().unwrap_or("nenhum"));
+                }
                 println!(
                     "octryxd v{} ativo (pid: {}, uptime: {}ms, data_dir: {})",
                     status.version,
@@ -586,8 +624,39 @@ async fn main() -> Result<()> {
                 let raw = fs::read_to_string(&file).with_context(|| {
                     format!("falha ao ler arquivo de task '{}'", file.display())
                 })?;
-                let task: Value = serde_json::from_str(&raw)
+                let mut task: Value = serde_json::from_str(&raw)
                     .with_context(|| format!("JSON inválido em '{}'", file.display()))?;
+                let cwd = std::env::current_dir()?;
+                if let Some(ws) = octryx_core::workspace::Workspace::configured(&cwd)
+                    .map_err(anyhow::Error::msg)?
+                {
+                    let project = ws.current().map_err(anyhow::Error::msg)?;
+                    let runs = list_runs(&mut client).await?;
+                    let run = if let Some(id) = task["run_id"].as_str() {
+                        let id = RunId::new(id)?;
+                        if !runs.iter().any(|r| {
+                            r.run_id == id
+                                && r.status == RunStatus::Active
+                                && launcher::same_workdir(&r.workdir, &cwd)
+                        }) {
+                            bail!("execução fora do projeto selecionado");
+                        }
+                        id
+                    } else {
+                        launcher::pick_single_status(&runs, &cwd, RunStatus::Active)?
+                    };
+                    let obj = task.as_object_mut().context("contrato inválido")?;
+                    if obj
+                        .get("repo")
+                        .is_some_and(|v| v != "." && v != &project.id)
+                    {
+                        bail!("projeto divergente do workspace");
+                    }
+                    obj.insert("repo".into(), project.id.clone().into());
+                    obj.insert("run_id".into(), run.to_string().into());
+                    obj.entry("base_ref")
+                        .or_insert_with(|| project.base.clone().into());
+                }
                 // Só confere o contrato: o daemon recebe o JSON como está no arquivo, porque
                 // `base_ref` omitido e `"main"` explícito têm efeitos diferentes.
                 serde_json::from_value::<Task>(task.clone())
@@ -800,6 +869,17 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Sessions { all, action } => match action {
+            Some(SessionsAction::Usage { id }) => {
+                let usage: serde_json::Value =
+                    serde_json::from_reader(io::stdin().lock().take(16384))?;
+                let res = client
+                    .call(
+                        "session.usage",
+                        serde_json::json!({"session_id":SessionId::new(id)?,"usage":usage}),
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
             Some(SessionsAction::Metrics { id }) => {
                 let params = SessionRef {
                     session_id: SessionId::new(id)?,

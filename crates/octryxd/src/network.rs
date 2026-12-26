@@ -94,7 +94,14 @@ impl Runtime {
             std::fs::create_dir(cache.path().join("tmp")).map_err(|e| e.to_string())?;
             runtime.cache = Some(cache);
         }
-        let Some(domains) = domains.filter(|_| !offline) else {
+        let fixed = owner
+            .run
+            .as_ref()
+            .map(|r| crate::workspace::managed(&service.inner.data_dir, r))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+        let Some(domains) = domains.filter(|d| !offline && !(fixed && d.is_empty())) else {
             return Ok(runtime);
         };
         DomainRules::new(domains).map_err(|e| e.to_string())?;
@@ -137,6 +144,9 @@ impl Runtime {
             let notify = cfg.notify.clone();
             tokio::spawn(async move {
                 while let Some((id, target)) = rx.recv().await {
+                    if fixed {
+                        continue;
+                    }
                     let Some((owner, mut lifetime)) = weak.upgrade().and_then(|g| {
                         g.state
                             .lock()

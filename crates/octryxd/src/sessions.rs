@@ -146,6 +146,14 @@ fn write_trust_records(path: &Path, records: &[PersistedTrustEntry]) -> std::io:
 /// Métricas por sessão derivadas dos eventos `agents.<id>.*` (D25).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMetrics {
+    pub run_id: Option<RunId>,
+    pub profile: String,
+    pub client: String,
+    pub function: String,
+    pub usage: Option<crate::usage::Usage>,
+    pub attempts: u64,
+    pub rework: u64,
+    pub active_ms: u64,
     /// Identificador da sessão.
     pub session_id: SessionId,
     /// Tempo acumulado em cada estado, em milissegundos (`starting`, `idle`, `busy`, `needs_attention`, `exited`).
@@ -242,6 +250,7 @@ pub(crate) struct ActiveCycleJob {
 }
 
 pub(crate) struct SessionEntry {
+    pub(crate) workspace: Option<octryx_core::workspace::Workspace>,
     pub(crate) function: Option<String>,
     pub(crate) flow_patch: tokio::sync::Mutex<Option<crate::github::Patch>>,
     pub(crate) flow_busy: Arc<tokio::sync::Semaphore>,
@@ -544,6 +553,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) session_redirects: RwLock<HashMap<SessionId, SessionId>>,
     pub(crate) runs_loaded: AtomicBool,
     pub(crate) runs_load_lock: tokio::sync::Mutex<()>,
+    pub(crate) worktree_gate: Arc<tokio::sync::RwLock<()>>,
     pub(crate) task_spawn_lock: tokio::sync::Mutex<()>,
     pub(crate) trust_lock: Arc<Mutex<()>>,
     pub(crate) hook_lock: Arc<Mutex<()>>,
@@ -674,6 +684,7 @@ impl SessionService {
                 session_redirects: RwLock::new(HashMap::new()),
                 runs_loaded: AtomicBool::new(false),
                 runs_load_lock: tokio::sync::Mutex::new(()),
+                worktree_gate: Arc::new(tokio::sync::RwLock::new(())),
                 task_spawn_lock: tokio::sync::Mutex::new(()),
                 trust_lock: Arc::new(Mutex::new(())),
                 hook_lock: Arc::new(Mutex::new(())),
@@ -1012,6 +1023,8 @@ impl SessionService {
         new_base_commit: Option<&str>,
         requested_function: Option<String>,
     ) -> Result<SessionSpawnResult, SessionError> {
+        // A limpeza não pode validar uma pasta enquanto a sessão ainda está sendo registrada.
+        let _gate = self.inner.worktree_gate.read().await;
         if params.cols == 0 || params.rows == 0 {
             return Err(SessionError::SpawnFailed(format!(
                 "dimensões inválidas {}x{}",
@@ -1070,6 +1083,26 @@ impl SessionService {
         } else {
             config
         };
+        let workspace = match &run_id {
+            Some(rid) => crate::workspace::binding(
+                &self.inner.data_dir,
+                rid,
+                config_dir.unwrap_or(&params.workdir),
+                is_new_lead_run,
+            )?,
+            None => None,
+        };
+        if let Some(ws) = &workspace {
+            crate::workspace::validate_policy(ws, &config)?;
+        } else if run_id.is_none()
+            && octryx_core::workspace::Workspace::configured(&params.workdir)
+                .map_err(SessionError::InvalidParams)?
+                .is_some()
+        {
+            return Err(SessionError::Forbidden(
+                "worker do workspace exige delegação pela execução".into(),
+            ));
+        }
         let function = crate::workflow::bind_function(
             &config,
             &params.profile,
@@ -1077,9 +1110,13 @@ impl SessionService {
             requested_function.as_deref(),
             params.managed_worktree,
         )?;
+        let mut effective_permissions = crate::workflow::describe(&config, function.as_deref());
+        if let Some(label) = effective_permissions.first_mut() {
+            *label = format!("profile: {}", params.profile);
+        }
         let initial_prompt = initial_prompt.map(|prompt| {
             if let Some(name) = function.as_deref() {
-                let permissions = crate::workflow::describe(&config, Some(name)).join(" | ");
+                let permissions = effective_permissions.join(" | ");
                 format!("Octryx function {name} ({permissions}). Use only granted actions. Delegate with spawn_agent(function, task_id, prompt) only when granted.\n{prompt}")
             } else {
                 prompt
@@ -1587,7 +1624,7 @@ impl SessionService {
         let started_at = self.inner.clock.now();
         let initial_info = SessionInfo {
             function: function.clone(),
-            permissions: crate::workflow::describe(&config, function.as_deref()),
+            permissions: effective_permissions,
             session_id: session_id.clone(),
             profile: params.profile.clone(),
             adapter: adapter.id().to_string(),
@@ -1616,6 +1653,7 @@ impl SessionService {
             .then(|| Duration::from_secs(u64::from(config.run.close_approved_after_minutes) * 60));
         let accepts_input_while_busy = adapter.accepts_input_while_busy();
         let entry = Arc::new(SessionEntry {
+            workspace,
             function,
             flow_patch: Default::default(),
             flow_busy: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -2237,12 +2275,17 @@ impl SessionService {
         let mut last_ts: Option<DateTime<Utc>> = None;
         let mut ended = false;
 
+        let mut run_id = None;
+        let mut info = None;
+        let mut usage = None;
         for event in events {
             traffic.record(&event.event_type, &event.payload, &mut seen);
             match event.event_type.as_str() {
                 "spawned" => {
                     let payload: AgentSpawnedPayload = serde_json::from_value(event.payload)
                         .map_err(|err| BusError::InvalidEvent(err.to_string()))?;
+                    run_id = event.run_id;
+                    info = Some(payload.session.clone());
                     current_state = Some(payload.session.state);
                     last_ts = Some(event.ts);
                 }
@@ -2273,6 +2316,12 @@ impl SessionService {
                         ended = true;
                     }
                 }
+                "usage" => {
+                    usage = Some(
+                        serde_json::from_value(event.payload)
+                            .map_err(|err| BusError::InvalidEvent(err.to_string()))?,
+                    );
+                }
                 "exited" => {
                     if !ended && let (Some(prev), Some(prev_ts)) = (current_state, last_ts) {
                         let delta_ms =
@@ -2298,7 +2347,39 @@ impl SessionService {
                 .or_insert(0) += delta_ms;
         }
 
+        let info = info.ok_or_else(|| SessionError::NotFound(session_id.clone()))?;
+        let mut attempts = 0;
+        let mut rework = 0;
+        if let Some(id) = info.task_id {
+            let core = CoreService::with_clock(self.inner.bus.clone(), self.inner.clock.clone());
+            let task = core.list_task_events(&id).await?;
+            let mut mine = HashSet::new();
+            for e in task.iter().filter(|e| e.run_id == run_id) {
+                if e.event_type == "submitted"
+                    && e.ts >= info.started_at
+                    && (!ended || Some(e.ts) <= last_ts)
+                {
+                    mine.insert(e.id);
+                    attempts += 1;
+                }
+                if e.event_type == "changes_requested"
+                    && e.causation_id.is_some_and(|c| mine.contains(&c))
+                {
+                    rework += 1;
+                }
+            }
+        }
         Ok(SessionMetrics {
+            run_id,
+            profile: info.profile,
+            client: info.adapter,
+            function: info
+                .function
+                .unwrap_or_else(|| format!("{:?}", info.role).to_ascii_lowercase()),
+            usage,
+            attempts,
+            rework,
+            active_ms: state_durations_ms["busy"],
             session_id: session_id.clone(),
             state_durations_ms,
             turns,
@@ -3127,6 +3208,7 @@ impl SessionService {
         if task.run_id.is_none() {
             task.run_id = entry.run_id.clone();
         }
+        entry.bind_project(&mut task)?;
         if let Some(base_ref) = task.requested_base_ref()
             && crate::runs::is_git_repo(&entry.spec.workdir)
         {
@@ -3162,6 +3244,7 @@ impl SessionService {
         let core =
             CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
         let task_state = core.get_task(&params.task_id).await?;
+        lead_entry.verify_project(&task_state)?;
         if task_state.run_id != lead_entry.run_id || lead_entry.run_id.is_none() {
             return Err(SessionError::Forbidden(format!(
                 "task '{}' não pertence à run do lead",
@@ -3301,7 +3384,7 @@ impl SessionService {
         } else {
             crate::runs::aplicar_config_protegida(atual, &lead_entry.config_protegida)
         };
-        let (profile, delegated) = crate::workflow::delegate(
+        let (mut profile, delegated) = crate::workflow::delegate(
             &config,
             lead_entry.function.as_deref(),
             params.profile,
@@ -3314,21 +3397,41 @@ impl SessionService {
         }
 
         // Serializa os spawns vinculados a tasks para impedir workers duplicados.
-        let _task_spawn_guard = if params.task_id.is_some() {
-            Some(self.inner.task_spawn_lock.lock().await)
-        } else {
-            None
-        };
+        let _task_spawn_guard = self.inner.task_spawn_lock.lock().await;
+        let route = delegated
+            .as_ref()
+            .and_then(|name| config.run.routes.get(name))
+            .filter(|r| !r.disabled);
+        let mut complex = false;
 
         let mut default_prompt: Option<String> = None;
         let mut reassign_from: Option<Participant> = None;
         let mut previous_worktree: Option<(PathBuf, String)> = None;
-        let mut base_ref: Option<String> = None;
+        lead_entry.live_workspace()?;
+        let mut base_ref = lead_entry
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.current().ok())
+            .map(|p| p.base.clone());
         if let Some(ref tid) = params.task_id {
             let Some(task_state) = self.inner.bus.get_task_state(tid).await? else {
                 return Err(SessionError::Core(CoreServiceError::NotFound(tid.clone())));
             };
-            if delegated.is_some() && task_state.run_id != lead_entry.run_id {
+            lead_entry.verify_project(&task_state)?;
+            complex = task_state.contract.as_ref().is_some_and(|t| {
+                t.acceptance.len() >= 3 || t.checks.len() >= 3 || t.allowed_paths.len() >= 4
+            });
+            // Runs legadas sem fluxo podem compartilhar uma tarefa. Uma tarefa
+            // de workspace continua vinculada mesmo se o outro lead for avulso.
+            if task_state.run_id != lead_entry.run_id
+                && (delegated.is_some()
+                    || task_state
+                        .run_id
+                        .as_ref()
+                        .map(|id| crate::workspace::managed(&self.inner.data_dir, id))
+                        .transpose()?
+                        .unwrap_or(false))
+            {
                 return Err(SessionError::Forbidden("tarefa fora do fluxo".into()));
             }
             base_ref = task_state
@@ -3392,6 +3495,22 @@ impl SessionService {
                         .await;
                         return Err(SessionError::InvalidParams(reason));
                     }
+                    if delegated.is_some()
+                        && old_entry.as_ref().is_none_or(|entry| {
+                            entry.function != delegated
+                                || entry.run_id != lead_entry.run_id
+                                || !entry.spec.managed_worktree
+                                || !crate::routing::same_worktree(
+                                    &self.inner.data_dir,
+                                    &lead_workdir,
+                                    &entry.spec.workdir,
+                                )
+                        })
+                    {
+                        return Err(SessionError::Forbidden(
+                            "transferência exige a mesma função, execução e worktree".into(),
+                        ));
+                    }
                     if let Some(entry) = old_entry
                         && entry.spec.managed_worktree
                         && entry.spec.workdir.is_dir()
@@ -3399,7 +3518,9 @@ impl SessionService {
                     {
                         previous_worktree = Some((
                             entry.spec.workdir.clone(),
-                            format!("octryx/{old_worker_id}"),
+                            resolve_managed_allowed_ref(&entry.spec.workdir, &old_worker_id)
+                                .trim_start_matches("refs/heads/")
+                                .to_string(),
                         ));
                     }
                     reassign_from = Some(Participant::Agent(old_worker));
@@ -3414,12 +3535,29 @@ impl SessionService {
                 }
             }
         }
+        if let Some(route) = route {
+            profile = self
+                .select_worker(
+                    &lead_entry,
+                    &config,
+                    route,
+                    complex,
+                    params.task_id.as_ref(),
+                )
+                .await?;
+        } else {
+            self.check_capacity(&lead_entry, &config, &profile).await?;
+        }
         // Worker com task e sem instrução explícita recebe o briefing padrão da task;
         // sem isso o harness sobe parado no prompt vazio.
-        let initial_prompt = params
-            .prompt
-            .filter(|p| !p.trim().is_empty())
-            .or(default_prompt);
+        let initial_prompt = if route.is_some() && reassign_from.is_some() {
+            default_prompt
+        } else {
+            params
+                .prompt
+                .filter(|p| !p.trim().is_empty())
+                .or(default_prompt)
+        };
 
         let worker_session_id = SessionId::new(format!("sess-{}", Uuid::new_v4().simple()))
             .map_err(|err| SessionError::SpawnFailed(err.to_string()))?;
@@ -3461,7 +3599,21 @@ impl SessionService {
             session_id: Some(worker_session_id.clone()),
             task_id: params.task_id.clone(),
             extra_args: Vec::new(),
-            env: lead_entry.inherited_env.clone(),
+            env: if route.is_some() {
+                lead_entry
+                    .inherited_env
+                    .iter()
+                    .filter(|(k, _)| {
+                        matches!(
+                            k.as_str(),
+                            "PATH" | "HOME" | "USER" | "TERM" | "LANG" | "TMPDIR"
+                        )
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            } else {
+                lead_entry.inherited_env.clone()
+            },
             cols,
             rows,
             managed_worktree: true,
@@ -3610,6 +3762,7 @@ impl SessionService {
         }
 
         Ok(AgentStatusResult {
+            project: entry.workspace.as_ref().and_then(|ws| ws.selected.clone()),
             sessions,
             run_id: entry.run_id.as_ref().map(ToString::to_string),
         })
@@ -3643,6 +3796,7 @@ impl SessionService {
         let core =
             CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
         let task_state = core.get_task(&task_id).await?;
+        entry.verify_project(&task_state)?;
         let worker_participant = Participant::Agent(entry.id.as_str().to_string());
         let is_owner = match task_state.assignee.as_ref() {
             Some(Participant::Agent(owner)) => {
@@ -4357,6 +4511,18 @@ impl SessionService {
         entry.ensure_tool(required_tool)?;
 
         let dest = self.resolve_msg_target(&entry, &params.to).await?;
+        self.check_message_scope(&entry, &dest)?;
+        if let Some(id) = &params.refs.task_id
+            && entry.workspace.is_some()
+        {
+            let state = self
+                .inner
+                .bus
+                .get_task_state(id)
+                .await?
+                .ok_or_else(|| SessionError::Forbidden("tarefa fora do projeto".into()))?;
+            entry.verify_project(&state)?;
+        }
         let now = self.inner.clock.now();
         self.check_depth_guardrail(&entry, 0, now).await?;
         self.check_and_record_rate_guardrail(&entry, now).await?;
@@ -4472,6 +4638,7 @@ impl SessionService {
             }
             other => other,
         };
+        self.check_message_scope(&entry, &dest)?;
         let new_depth = orig.depth.saturating_add(1);
         let now = self.inner.clock.now();
         self.check_depth_guardrail(&entry, new_depth, now).await?;
@@ -6763,7 +6930,13 @@ pub(crate) fn load_session_config(
     workdir: &Path,
     config_dir: Option<&Path>,
 ) -> Result<OctryxConfig, SessionError> {
-    OctryxConfig::load_project(config_dir.unwrap_or(workdir)).map_err(SessionError::SpawnFailed)
+    let dir = config_dir.unwrap_or(workdir);
+    if let Some(ws) =
+        octryx_core::workspace::Workspace::configured(dir).map_err(SessionError::SpawnFailed)?
+    {
+        return crate::workspace::policy(&ws);
+    }
+    OctryxConfig::load_project(dir).map_err(SessionError::SpawnFailed)
 }
 
 fn build_inherited_env(requested_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {

@@ -55,6 +55,7 @@ fn init_git_repo_with_commit(dir: &Path) {
 }
 
 struct RpcClient {
+    relay: Option<PathBuf>,
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: tokio::net::unix::OwnedWriteHalf,
     next_id: u64,
@@ -68,10 +69,24 @@ impl RpcClient {
             reader: BufReader::new(r),
             writer: w,
             next_id: 1,
+            relay: None,
         }
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {
+        if let Some(dir) = &self.relay {
+            let mut args = params;
+            if method == METHOD_AGENT_SPAWN {
+                args["function"] = "worker".into();
+            }
+            let msg = serde_json::json!({"method":method,"params":args});
+            let response = dir.join("response");
+            fs::write(dir.join("tmp"), msg.to_string()).unwrap();
+            fs::rename(dir.join("tmp"), dir.join("request")).unwrap();
+            let result = wait_for_file(&response).await;
+            fs::remove_file(response).unwrap();
+            return serde_json::from_str(&result).unwrap();
+        }
         let id = self.next_id;
         self.next_id += 1;
         let req = serde_json::json!({
@@ -224,6 +239,34 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_CWD_OUT", "WORKER_STDIN_OUT"]
         "spawn lead falhou: {spawn_lead:?}"
     );
     let lead_tok = wait_for_file(&lead_tok_file).await;
+
+    // Uma janela com saldo baixo protege o agendamento antes de criar branch.
+    let mut usage = serde_json::json!({"session_id":"lead-a3","usage":{"account":{"remaining_percent":20,"resets_at":chrono::Utc::now().timestamp()+3600}}});
+    let recorded = rpc.call("session.usage", usage.clone()).await;
+    assert_eq!(recorded["result"]["alert"], 20, "{recorded}");
+    let blocked = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({"token":lead_tok,"profile":"custom"}),
+        )
+        .await;
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("20%"),
+        "{blocked}"
+    );
+    assert!(!data_dir.path().join("worktrees").join("lead-a3").exists());
+    usage["usage"]["account"]["remaining_percent"] = serde_json::json!(80);
+    usage["usage"]["account"]["resets_at"] =
+        serde_json::json!(chrono::Utc::now().timestamp() + 7200);
+    assert!(
+        rpc.call("session.usage", usage)
+            .await
+            .get("error")
+            .is_none()
+    );
 
     // 1. Lead cria task via agent.task_create (D22: requests.task.create com source = lead-a3).
     let task_create_resp = rpc
@@ -1224,10 +1267,122 @@ async fn profile_model_and_effort_reach_the_harness_command() {
 /// `base_ref` explícito decide de onde o worktree parte; omitido, vale o HEAD do lead.
 #[tokio::test]
 async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
+    check_worktree_base(false).await;
+}
+
+#[tokio::test]
+async fn workspace_binds_task_run_and_worktree_to_selected_project() {
+    const NAME: &str = "workspace_binds_task_run_and_worktree_to_selected_project";
+    // O próprio executável de teste serve de lead para que o socket veja
+    // o PID real da sessão. Somente o cache privado permite a troca de fixtures.
+    if std::env::args()
+        .skip(1)
+        .eq(["--exact", NAME, "--nocapture", "--test-threads=3"])
+    {
+        let dir = std::env::temp_dir();
+        use std::io::Write;
+        use std::process::Stdio;
+        assert!(std::env::var_os("FAKE_CREDENTIAL").is_none());
+        let shell = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                r#"
+            printf ok > "$TMPDIR/control" && test "$(cat "$TMPDIR/control")" = ok || exit 1
+            if cat ../../api/README.md || cat link; then exit 2; fi
+            if (printf x > ../../api/forbidden) || (printf x > ../forbidden); then exit 3; fi
+            exit 0
+        "#,
+            )
+            .status()
+            .unwrap();
+        fs::write(dir.join("shell"), shell.to_string()).unwrap();
+        let mut mcp = Command::new(project_cli())
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        mcp.stdin
+            .take()
+            .unwrap()
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"github","arguments":{}}}
+"#,
+            )
+            .unwrap();
+        let response = mcp.wait_with_output().unwrap();
+        fs::write(dir.join("mcp"), response.stdout).unwrap();
+        let data = PathBuf::from(std::env::var_os("OCTRYX_DATA_DIR").unwrap());
+        let mut client = RpcClient::connect(&data.join("octryxd.sock")).await;
+        fs::write(
+            dir.join("token"),
+            std::env::var("OCTRYX_SESSION_TOKEN").unwrap(),
+        )
+        .unwrap();
+        loop {
+            let path = dir.join("request");
+            if let Ok(bytes) = fs::read(&path) {
+                fs::remove_file(path).unwrap();
+                let req: Value = serde_json::from_slice(&bytes).unwrap();
+                let answer = client
+                    .call(req["method"].as_str().unwrap(), req["params"].clone())
+                    .await;
+                fs::write(dir.join("out"), answer.to_string()).unwrap();
+                fs::rename(dir.join("out"), dir.join("response")).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    if let Some(parent) = std::env::var_os("OCTRYX_TEST_PROJECT_PARENT") {
+        let parent = PathBuf::from(parent);
+        assert!(parent.starts_with("/tmp") && parent == std::env::home_dir().unwrap());
+        assert!(!parent.join(".config").exists());
+        check_worktree_base(true).await;
+        return;
+    }
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture"])
+        .env_remove("OCTRYX_SESSION_TOKEN")
+        .env_remove("OCTRYX_DATA_DIR")
+        .env("HOME", home.path())
+        .env("TMPDIR", home.path())
+        .env("OCTRYX_TEST_PROJECT_PARENT", home.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn project_cli() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_octryxd")).with_file_name("octryx")
+}
+
+async fn check_worktree_base(multi: bool) {
     tokio::time::timeout(Duration::from_secs(30), async {
         let data_dir = TempDir::new().unwrap();
         let repo_tmp = TempDir::new().unwrap();
-        let repo = repo_tmp.path();
+        let selected = repo_tmp.path().join("web");
+        let repo = if multi {
+            fs::create_dir(&selected).unwrap();
+            let api = repo_tmp.path().join("api");
+            fs::create_dir(&api).unwrap();
+            init_git_repo_with_commit(&api);
+            fs::write(repo_tmp.path().join("octryx.workspace.toml"),"
+[[projects]]
+id='frontend'
+path='web'
+base='main'
+depends_on=['backend']
+[[projects]]
+id='backend'
+path='api'
+base='main'
+").unwrap();
+            selected.as_path()
+        } else {
+            repo_tmp.path()
+        };
         init_git_repo_with_commit(repo);
         let script = repo.join("agent_fake.sh");
         fs::write(
@@ -1244,6 +1399,59 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
             ),
         )
         .unwrap();
+        if multi {
+            let home=std::env::home_dir().unwrap();
+            let global=octryx_core::OctryxConfig::global_path(&home);
+            fs::create_dir_all(global.parent().unwrap()).unwrap();
+            let worker=home.join("worker.sh");
+            fs::write(&worker,"#!/bin/sh\nsleep 30\n").unwrap();
+            fs::set_permissions(&worker,fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(global,format!(r#"
+[notify]
+command=[]
+[agents.lead]
+command="{}"
+adapter="pty-generic"
+env_allow=["PATH","FAKE_CREDENTIAL"]
+[agents.worker]
+command="{}"
+adapter="pty-generic"
+env_allow=["PATH"]
+[agents.absent]
+command="/nonexistent/octryx-test"
+adapter="pty-generic"
+[agents.exhausted]
+command="{1}"
+adapter="pty-generic"
+env_allow=["PATH"]
+[run.agent_budgets]
+exhausted=0
+[agents.alternate]
+command="{1}"
+adapter="pty-generic"
+env_allow=["PATH"]
+[agents.independent]
+command="/bin/false"
+adapter="pty-generic"
+[run.routes.worker]
+standard=["absent","independent","exhausted","worker","alternate"]
+complex=["alternate"]
+[workflows.test]
+lead="lead"
+roles=["worker","reviewer"]
+[functions.lead]
+profile="lead"
+allow=["agent.delegate","task.create","status","run.pause"]
+delegate=["worker"]
+[functions.worker]
+profile="worker"
+allow=["status"]
+[functions.reviewer]
+profile="independent"
+allow=["review.submit"]
+"#,std::env::current_exe().unwrap().display(),worker.display())).unwrap();
+            fs::write(repo.join("octryx.toml"),"workflow='test'").unwrap();
+        }
         git_in(repo, &["add", "."]);
         git_in(repo, &["commit", "--quiet", "-m", "config"]);
         let main_commit = git_in(repo, &["rev-parse", "HEAD"]);
@@ -1256,31 +1464,86 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
         let lead_head = git_in(repo, &["rev-parse", "HEAD"]);
         assert_ne!(main_commit, lead_head);
 
-        let daemon = start_daemon(DaemonConfig {
+        let config=DaemonConfig {
             data_dir: data_dir.path().to_path_buf(),
             rebuild_projections: false,
-        })
-        .await
-        .unwrap();
+        };
+        let daemon=if multi {octryxd::start_daemon_with_octryx_bin(config,project_cli()).await} else {start_daemon(config).await}.unwrap();
         let mut rpc = RpcClient::connect(daemon.socket_path()).await;
         let token_path = data_dir.path().join("lead.token");
+        let workdir = if multi {
+            let sub = repo.join("src");
+            fs::create_dir(&sub).unwrap();
+            std::os::unix::fs::symlink("../../api/README.md",sub.join("link")).unwrap();
+            fs::copy(repo.join("octryx.toml"), sub.join("octryx.toml")).unwrap();
+            sub
+        } else {
+            repo.to_owned()
+        };
+        let extra=if multi {vec!["--exact","workspace_binds_task_run_and_worktree_to_selected_project","--nocapture","--test-threads=3"]} else {vec![]};
         let lead = rpc
             .call(
                 METHOD_SESSION_SPAWN,
                 serde_json::json!({
-                    "profile": "lead", "role": "lead", "workdir": repo,
-                    "session_id": "lead-base",
+                    "profile": "lead", "role": "lead", "workdir": workdir,
+                    "session_id": "lead-base", "extra_args": extra,
                     "env": {"PATH": std::env::var("PATH").unwrap_or_default(),
-                            "LEAD_TOK_OUT": token_path},
+                            "FAKE_CREDENTIAL":"fixture","LEAD_TOK_OUT": token_path},
                     "cols": 80, "rows": 24,
                 }),
             )
             .await;
         assert!(lead.get("error").is_none(), "{lead:?}");
+        let token_path=if multi {
+            let cache=fs::read_dir(std::env::temp_dir()).unwrap().flatten().find(|e|e.file_name().to_string_lossy().starts_with("octryx-cache-")).unwrap();
+            cache.path().join("tmp/token")
+        } else {token_path};
         let token = wait_for_file(&token_path).await;
+        if multi {
+            let dir=token_path.parent().unwrap();
+            assert_eq!(fs::read_to_string(dir.join("shell")).unwrap(),"exit status: 0");
+            assert!(!repo.join("forbidden").exists());
+            assert!(!repo_tmp.path().join("api/forbidden").exists());
+            let output=fs::read_to_string(dir.join("mcp")).unwrap();
+            let replies:Vec<Value>=output.lines().map(|l|serde_json::from_str(l).unwrap()).collect();
+            assert_eq!(replies.len(),2,"{output}");
+            let tools=replies[0]["result"]["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|t|t["name"]=="spawn_agent"),"{output}");
+            assert!(tools.iter().all(|t|t["name"]!="github" && t["name"]!="flow"));
+            assert!(replies[1]["result"]["isError"]==true || replies[1].get("error").is_some(),"{output}");
+            let outside=rpc.call(METHOD_AGENT_STATUS,serde_json::json!({"token":token})).await;
+            assert_eq!(outside["error"]["code"],ERR_FORBIDDEN,"{outside}");
+            let api=repo_tmp.path().join("api");
+            fs::create_dir(api.join("src")).unwrap();
+            fs::write(api.join("octryx.toml"),"workflow='test'").unwrap();
+            let second=rpc.call(METHOD_SESSION_SPAWN,serde_json::json!({
+                "profile":"lead","role":"lead","workdir":api.join("src"),"session_id":"lead-api","extra_args":extra,
+                "env":{"PATH":std::env::var("PATH").unwrap_or_default()},"cols":80,"rows":24
+            })).await;
+            assert!(second.get("error").is_none(),"{second}");
+            let other_cache=fs::read_dir(std::env::temp_dir()).unwrap().flatten().find(|e|e.file_name().to_string_lossy().starts_with("octryx-cache-") && !token_path.starts_with(e.path())).unwrap();
+            let other=wait_for_file(&other_cache.path().join("tmp/token")).await;
+            rpc.relay=Some(token_path.parent().unwrap().to_owned());
+            let wrong_project=rpc.call(METHOD_AGENT_STATUS,serde_json::json!({"token":other})).await;
+            assert_eq!(wrong_project["error"]["code"],ERR_FORBIDDEN);
+            let swapped=rpc.call(METHOD_AGENT_STATUS,serde_json::json!({"token":"other"})).await;
+            assert_eq!(swapped["error"]["code"],ERR_FORBIDDEN,"{swapped}");
+            let kill=rpc.call(METHOD_SESSION_KILL,serde_json::json!({"session_id":"lead-api"})).await;
+            assert_eq!(kill["error"]["code"],ERR_FORBIDDEN);
+            let read=rpc.call(METHOD_RUN_LIST,serde_json::json!({})).await;
+            assert_eq!(read["error"]["code"],ERR_FORBIDDEN,"{read}");
+        }
 
+        if multi {
+            let status = rpc.call(METHOD_AGENT_STATUS, serde_json::json!({"token":token})).await;
+            assert_eq!(status["result"]["project"],"frontend","{status}");
+            let wrong = rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({"token":token,"task":{
+                "id":"TASK-WRONG","repo":"backend","goal":"g","acceptance":["a"],"allowed_paths":["**"]
+            }})).await;
+            assert_eq!(wrong["error"]["code"],ERR_FORBIDDEN,"{wrong}");
+        }
         let cases = [
-            ("TASK-OMITTED", None, &lead_head),
+            ("TASK-OMITTED", None, if multi { &main_commit } else { &lead_head }),
             ("TASK-MAIN", Some("main"), &main_commit),
             ("TASK-TAG", Some("v1"), &main_commit),
             ("TASK-SHA", Some(main_commit.as_str()), &main_commit),
@@ -1290,6 +1553,7 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
             let mut task = serde_json::json!({
                 "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
             });
+            if multi && id=="TASK-FEATURE" {task["acceptance"]=serde_json::json!(["a","b","c"]);}
             if let Some(base_ref) = base_ref {
                 task["base_ref"] = base_ref.into();
             }
@@ -1302,6 +1566,12 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
             assert!(created.get("error").is_none(), "{id}: {created:?}");
             // A diferença entre omitido e explícito vem do log de eventos, não da memória.
             daemon.bus().recover_task_projections(true).await.unwrap();
+            if multi {
+                let state = daemon.bus().get_task_state(&TaskId::new(id).unwrap())
+                    .await.unwrap().unwrap();
+                assert_eq!(state.contract.unwrap().repo,"frontend");
+                assert!(!repo_tmp.path().join(".git").exists());
+            }
             let spawned = rpc
                 .call(
                     METHOD_AGENT_SPAWN,
@@ -1311,6 +1581,15 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
             assert!(spawned.get("error").is_none(), "{id}: {spawned:?}");
             let spawned: AgentSpawnResult =
                 serde_json::from_value(spawned["result"].clone()).unwrap();
+            if multi {
+                let info=daemon.sessions().get(&spawned.session_id).await.unwrap();
+                assert_eq!(info.profile,if id=="TASK-FEATURE" {"alternate"}else{"worker"});
+                assert_eq!(info.function.as_deref(),Some("worker"));
+                if id=="TASK-OMITTED" {
+                    let response=rpc.call(METHOD_AGENT_SPAWN,serde_json::json!({"token":token,"profile":"worker"})).await;
+                    assert!(response["error"]["message"].as_str().is_some_and(|s|s.contains("limite de 1")),"{response}");
+                }
+            }
             assert_eq!(
                 &git_in(&spawned.worktree, &["rev-parse", "HEAD"]),
                 expected,
@@ -1323,6 +1602,27 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
                 .unwrap();
         }
 
+        if multi {
+            // Após duas tentativas encerradas, a mesma tarefa passa ao próximo perfil.
+            let mut original:Option<(PathBuf,String)>=None;
+            for expected in ["worker","alternate"] {
+                let response=rpc.call(METHOD_AGENT_SPAWN,serde_json::json!({"token":token,"task_id":"TASK-MAIN"})).await;
+                assert!(response.get("error").is_none(),"{response}");
+                let next:AgentSpawnResult=serde_json::from_value(response["result"].clone()).unwrap();
+                let info=daemon.sessions().get(&next.session_id).await.unwrap();
+                assert_eq!(info.profile,expected);
+                if let Some((ref path,ref branch))=original{
+                    assert_eq!(path,&next.worktree);
+                    assert_eq!(branch,&next.branch);
+                    assert_eq!(fs::read_to_string(path.join("pending")).unwrap(),"preserve");
+                }else{
+                    fs::write(next.worktree.join("pending"),"preserve").unwrap();
+                    original=Some((next.worktree.clone(),next.branch.clone()));
+                }
+                assert_eq!(git_in(&next.worktree,&["rev-parse","HEAD"]),main_commit);
+                daemon.sessions().kill(&next.session_id,Some(100)).await.unwrap();
+            }
+        }
         let refs = |repo: &Path| git_in(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]);
         let worktrees = |repo: &Path| git_in(repo, &["worktree", "list", "--porcelain"]);
         let (refs_before, worktrees_before) = (refs(repo), worktrees(repo));
@@ -1379,6 +1679,14 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
         assert_eq!(refs(repo), refs_before);
         assert_eq!(worktrees(repo), worktrees_before);
         assert_eq!(folders(), folders_before);
+        if multi {
+            let pause=rpc.call(octryx_core::api::METHOD_RUN_PAUSE,serde_json::json!({"token":token,"reason":"user_pause"})).await;
+            assert!(pause.get("error").is_none(),"{pause}");
+            let blocked=rpc.call(METHOD_AGENT_TASK_CREATE,serde_json::json!({"token":token,"task":{
+                "id":"TASK-PAUSED","goal":"g","acceptance":["a"],"allowed_paths":["**"]
+            }})).await;
+            assert_eq!(blocked["error"]["code"],ERR_FORBIDDEN,"{blocked}");
+        }
         daemon.shutdown().await.unwrap();
     })
     .await

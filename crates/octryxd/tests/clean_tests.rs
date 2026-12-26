@@ -1067,3 +1067,69 @@ time.sleep(5)
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_cleanup_retries_locked_item_and_preserves_external_worktrees() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let root = data.join("worktrees");
+    fs::create_dir_all(&root).unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let (daemon, bus) = start_test_daemon(&data).await;
+    publish_session(
+        &bus,
+        "lead-safe",
+        SessionRole::Lead,
+        "run-safe",
+        &repo,
+        None,
+        true,
+    )
+    .await;
+    for (id, branch) in [
+        ("a-locked", "octryx/a-locked"),
+        ("b-ready", "octryx/b-ready"),
+        ("outside", "personal"),
+    ] {
+        let path = root.join(id);
+        add_worktree(&repo, &path, branch);
+        publish_session_spawned(&bus, id, "run-safe", &path, None, true).await;
+    }
+    let external = tmp.path().join("external");
+    add_worktree(&repo, &external, "octryx/external");
+    let locked = root.join("a-locked");
+    git(&repo, &["worktree", "lock", locked.to_str().unwrap()]);
+    let mut a = RpcClient::connect(daemon.socket_path()).await;
+    let mut b = RpcClient::connect(daemon.socket_path()).await;
+    let (first, second) = tokio::join!(
+        a.call(METHOD_CLEAN_APPLY, json!({})),
+        b.call(METHOD_CLEAN_APPLY, json!({}))
+    );
+    let mut removed = Vec::new();
+    for reply in [first, second] {
+        let batch: CleanApplyResult = serde_json::from_value(reply["result"].clone()).unwrap();
+        assert!(
+            batch
+                .kept
+                .iter()
+                .any(|e| e.name == "a-locked" && entry_reasons(e).contains("bloqueado"))
+        );
+        removed.extend(batch.removed);
+    }
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].name, "b-ready");
+    assert!(locked.is_dir());
+    git(&repo, &["worktree", "unlock", locked.to_str().unwrap()]);
+    for expected in [1, 0] {
+        let reply = a.call(METHOD_CLEAN_APPLY, json!({})).await;
+        let batch: CleanApplyResult = serde_json::from_value(reply["result"].clone()).unwrap();
+        assert_eq!(batch.removed.len(), expected, "{batch:?}");
+        assert!(batch.kept.iter().any(|e| e.name == "outside"));
+    }
+    assert!(!locked.exists());
+    for path in [repo, external, root.join("outside")] {
+        assert!(path.join("README.md").exists());
+    }
+    daemon.shutdown().await.unwrap();
+}

@@ -4,6 +4,7 @@
 mod flow_git;
 pub(crate) use flow_git::Patch;
 mod gates;
+pub(crate) use gates::verified_submission;
 mod reads;
 mod transport;
 mod writes;
@@ -171,7 +172,7 @@ impl SessionService {
             .try_acquire_owned()
             .map_err(|_| invalid("já há uma escrita pendente"))?;
         let op = writes::prepare(&p, &entry.spec.workdir, &grant.repo).await?;
-        self.verify_operation(&entry, &op).await?;
+        let workspace = self.verify_operation(&entry, &op).await?;
         let command = op.preview(&grant.repo)?;
         if !grant.active(&entry) {
             return Err(denied());
@@ -214,17 +215,23 @@ impl SessionService {
                     .await;
                 return;
             }
-            if service.verify_operation(&entry, &op).await.is_err() {
+            if !service
+                .verify_operation(&entry, &op)
+                .await
+                .is_ok_and(|live| live == workspace)
+            {
                 service.publish_runtime_message(&entry.id,None,format!("GitHub {id} · operação cancelada. Confira o SHA, os checks e a revisão.")).await;
                 return;
             }
             let outcome = op
                 .execute(&entry.spec.workdir, &grant.repo, || {
-                    if grant.active(&entry) {
-                        Ok(())
-                    } else {
-                        Err(denied())
+                    if !grant.active(&entry) || entry.live_workspace()? != workspace {
+                        return Err(denied());
                     }
+                    if let Some(ws) = &workspace {
+                        gates::coordinate(ws, &op)?;
+                    }
+                    Ok(())
                 })
                 .await;
             if grant.active(&entry) {

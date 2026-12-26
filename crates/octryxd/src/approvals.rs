@@ -369,6 +369,27 @@ impl SessionService {
         };
 
         let now = self.inner.clock.now();
+        if params.approve
+            && let Some(run) = &taken.run_id
+            && crate::workspace::managed(&self.inner.data_dir, run)?
+            && (taken.request.expires_at <= now
+                || self.is_run_pausing_or_paused(Some(run))
+                || !self
+                    .inner
+                    .entries
+                    .read()
+                    .expect("sessions")
+                    .get(&taken.key.session_id)
+                    .is_some_and(|e| {
+                        !e.is_exited()
+                            && e.run_id.as_ref() == Some(run)
+                            && e.live_workspace().is_ok()
+                    }))
+        {
+            return Err(SessionError::Forbidden(
+                "aprovação expirada ou sessão revogada".into(),
+            ));
+        }
         let note = params.note.filter(|s| !s.trim().is_empty());
         let outcome = ApprovalOutcome {
             approval_id: taken.request.approval_id.clone(),
@@ -1284,6 +1305,34 @@ mod tests {
             expires_at: now + ChronoDuration::seconds(120),
             waiting_decision: false,
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_expiration_cannot_create_late_grants() {
+        let start = Utc::now();
+        let clock = Arc::new(ManualClock::new(start));
+        let dir = TempDir::new().unwrap();
+        let bus = Arc::new(SqliteBus::open(dir.path().join("octryx.db")).unwrap());
+        let service = SessionService::new(bus, clock.clone(), dir.path().to_owned());
+        let run = RunId::new("run-expired").unwrap();
+        let path = dir.path().join("runs").join(run.as_str());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("workspace.json"), "{}").unwrap();
+        let sid = SessionId::new("sess-expired").unwrap();
+        let req = sample_req(&sid, start, false);
+        let key = ApprovalKey::new(sid, req.tool.clone(), &req.command, req.workdir.clone());
+        let queue = &service.inner.approvals;
+        drop(queue.begin_or_enqueue(key, req.clone(), Some(run), start, false, || None));
+        clock.advance(ChronoDuration::seconds(120));
+        let decision = service
+            .approval_decide(ApprovalDecideParams {
+                approval_id: req.approval_id,
+                approve: true,
+                note: None,
+            })
+            .await;
+        assert!(matches!(decision, Err(SessionError::Forbidden(_))));
+        assert!(queue.state.lock().unwrap().grants.is_empty());
     }
 
     #[test]

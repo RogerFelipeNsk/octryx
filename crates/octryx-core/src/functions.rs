@@ -52,7 +52,7 @@ fn identifier(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-fn valid_path(path: &str) -> bool {
+pub(crate) fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('~')
         && !path.chars().any(char::is_control)
@@ -403,6 +403,17 @@ impl OctryxConfig {
             });
             f.validate(name)?;
         }
+        for (name, route) in &self.run.routes {
+            let f = self
+                .functions
+                .get(name)
+                .ok_or("route requires a registered function")?;
+            if matches!(f.kind(), "reviewer" | "lead")
+                || route.profiles().any(|p| !self.agents.contains_key(p))
+            {
+                return Err(format!("invalid worker route for {name}"));
+            }
+        }
         for (name, flow) in &self.workflows {
             let error = || {
                 format!(
@@ -464,6 +475,28 @@ impl OctryxConfig {
     }
 
     pub(crate) fn check_function_ceiling(&self, global: &Self) -> Result<(), String> {
+        if self.run.routes != global.run.routes
+            || self
+                .run
+                .routes
+                .values()
+                .flat_map(|r| r.profiles())
+                .any(|p| self.agents.get(p) != global.agents.get(p))
+        {
+            return Err("worker routes and candidate profiles require global configuration".into());
+        }
+        if global
+            .run
+            .token_budget
+            .is_some_and(|n| self.run.token_budget.is_none_or(|m| m > n))
+            || global
+                .run
+                .agent_budgets
+                .iter()
+                .any(|(k, n)| self.run.agent_budgets.get(k).is_none_or(|m| m > n))
+        {
+            return Err("project cannot expand the global token budget".into());
+        }
         for (name, f) in &self.functions {
             match global.functions.get(name) {
                 Some(original) if !f.within(original) => {

@@ -754,6 +754,7 @@ pub(crate) fn aplicar_config_protegida(
     mut atual: octryx_core::config::OctryxConfig,
     snapshot: &octryx_core::config::OctryxConfig,
 ) -> octryx_core::config::OctryxConfig {
+    atual.run = snapshot.run.clone();
     atual.workflow = snapshot.workflow.clone();
     atual.workflows = snapshot.workflows.clone();
     atual.functions = snapshot.functions.clone();
@@ -3120,6 +3121,15 @@ impl SessionService {
         self.remove_inbox_consumers_for_sessions(&run_id, &consumers_to_remove)
             .await;
 
+        // A entrega já está encerrada. Falhas de limpeza não desfazem o evento ended.
+        let cleanup = match self
+            .clean_delivered(&run_id, &run_snapshot.worker_sessions)
+            .await
+        {
+            Ok(result) => serde_json::json!(result),
+            Err(err) => serde_json::json!({"warnings":[err.to_string()]}),
+        };
+
         if let Some(deferred_sid) = deferred_for_kill {
             if let Some(entry) = self
                 .inner
@@ -3158,6 +3168,7 @@ impl SessionService {
         Ok(serde_json::json!({
             "run_id": run_id,
             "status": RunStatus::Ended,
+            "cleanup":cleanup,
             "lead_session_id": run_snapshot.lead_session_id,
             "workdir": run_snapshot.workdir,
             "sessions": Vec::<SessionId>::new(),

@@ -883,6 +883,9 @@ pub struct WaveTask {
 /// Resultado de `agent.status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStatusResult {
+    /// Projeto selecionado no workspace da execução.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Sessões da run.
     pub sessions: Vec<SessionInfo>,
     /// Run associada à sessão do lead, quando o agente pertence a uma run.
