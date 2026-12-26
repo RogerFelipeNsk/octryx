@@ -274,6 +274,7 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_GITHUB_ENABLE
         | METHOD_APPROVAL_DECIDE
         | METHOD_CLEAN_APPLY
+        | "session.usage"
         | "policy.apply" => Some(MethodClass::HumanAction),
 
         _ => None,

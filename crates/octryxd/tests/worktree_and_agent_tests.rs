@@ -240,6 +240,34 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_CWD_OUT", "WORKER_STDIN_OUT"]
     );
     let lead_tok = wait_for_file(&lead_tok_file).await;
 
+    // Uma janela com saldo baixo protege o agendamento antes de criar branch.
+    let mut usage = serde_json::json!({"session_id":"lead-a3","usage":{"account":{"remaining_percent":20,"resets_at":chrono::Utc::now().timestamp()+3600}}});
+    let recorded = rpc.call("session.usage", usage.clone()).await;
+    assert_eq!(recorded["result"]["alert"], 20, "{recorded}");
+    let blocked = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({"token":lead_tok,"profile":"custom"}),
+        )
+        .await;
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("20%"),
+        "{blocked}"
+    );
+    assert!(!data_dir.path().join("worktrees").join("lead-a3").exists());
+    usage["usage"]["account"]["remaining_percent"] = serde_json::json!(80);
+    usage["usage"]["account"]["resets_at"] =
+        serde_json::json!(chrono::Utc::now().timestamp() + 7200);
+    assert!(
+        rpc.call("session.usage", usage)
+            .await
+            .get("error")
+            .is_none()
+    );
+
     // 1. Lead cria task via agent.task_create (D22: requests.task.create com source = lead-a3).
     let task_create_resp = rpc
         .call(

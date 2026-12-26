@@ -710,6 +710,19 @@ async fn dispatch_session_unary(
                 }
             }
         }
+        "session.usage" => {
+            let params: crate::usage::Report = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx.sessions.report_usage(params).await {
+                Ok(v) => serialize_ok(id, &v),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
         METHOD_SESSION_METRICS => {
             let params: SessionRef = match parse_params(raw_params) {
                 Ok(p) => p,

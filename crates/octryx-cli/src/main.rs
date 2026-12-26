@@ -293,6 +293,8 @@ enum SignalKind {
 enum SessionsAction {
     /// Métricas de atividade e tráfego em JSON.
     Metrics { id: String },
+    /// Registra contadores cumulativos do cliente em JSON pela entrada padrão.
+    Usage { id: String },
     /// Detalhes de uma sessão.
     Show {
         /// Id da sessão.
@@ -867,6 +869,17 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Sessions { all, action } => match action {
+            Some(SessionsAction::Usage { id }) => {
+                let usage: serde_json::Value =
+                    serde_json::from_reader(io::stdin().lock().take(16384))?;
+                let res = client
+                    .call(
+                        "session.usage",
+                        serde_json::json!({"session_id":SessionId::new(id)?,"usage":usage}),
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
             Some(SessionsAction::Metrics { id }) => {
                 let params = SessionRef {
                     session_id: SessionId::new(id)?,

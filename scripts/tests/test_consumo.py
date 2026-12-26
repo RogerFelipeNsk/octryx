@@ -51,6 +51,20 @@ class Medicao(unittest.TestCase):
         self.assertNotIn("privado", result.stdout + result.stderr)
         return json.loads(result.stdout) if sucesso else None
 
+    def test_exportacao_e_grupos(self):
+        uso = self.executar("--exportar")
+        self.assertEqual(uso["tokens"], dict(input=350, cached=150, output=40))
+        self.executar("--exportar", "--agregado", sucesso=False)
+        r = dict(run_id="r", session_id="a", function="qa", client="kiro", usage=uso,
+                 traffic=dict(channels=dict(a=dict(empty_waits=2)), repeated_bodies=1),
+                 attempts=2, rework=1, active_ms=90, state_durations_ms=dict(busy=90))
+        m = consumo.metricas([r, dict(r, session_id="b", usage=None)])
+        self.assertFalse(m["completa"])
+        self.assertEqual(m["grupos"][0]["entrada_sem_cache"], 200)
+        self.assertEqual(m["grupos"][0]["esperas_vazias"], 4)
+        with self.assertRaises(ValueError):
+            consumo.metricas([r, r])
+
     def test_intervalo_e_grupo(self):
         gravar(self.filho, meta("filho", "privado"), evento(2, 24000, 23000, 50))
         r = self.executar("--inicio", "2026-01-01T00:00:02Z", "--fim",

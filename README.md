@@ -493,6 +493,27 @@ octryx consumo onda --sessao lead.jsonl --sem-telemetria worker claude
 
 Pass one file per session, including failed attempts. Use `--agregado` if the lead already accounts for its children. Mark participants without compatible telemetry with `--sem-telemetria ROLE CLIENT`. The report shows coverage and cached input separately. Account quotas can include other sessions. Local token counts and message sizes cannot establish billed cost.
 
+For a managed session, import cumulative counters from a single client history. Run the import from a human terminal. Repeat it before delegating to refresh the scheduler. The daemon stores the counters in its event log. The command never sends the transcript.
+
+```sh
+octryx consumo onda --sessao lead.jsonl --exportar | octryx sessions usage "$LEAD_ID"
+octryx sessions metrics "$LEAD_ID" > lead-metrics.json
+octryx sessions metrics "$WORKER_ID" > worker-metrics.json
+octryx consumo metricas lead-metrics.json worker-metrics.json
+```
+
+Other clients can supply JSON on standard input, for example `{"tokens":{"input":120,"cached":80,"output":12},"credits_milli":25}`. Input includes cached tokens. Credits are client-declared thousandths of a credit. An optional `account` object takes `remaining_percent` and a Unix timestamp in seconds called `resets_at`. Missing counters stay unknown. Provide one cumulative stream per session, excluding child sessions and previous runs. Repeated snapshots replace prior counts. The summary rejects repeated session IDs and groups by adapter and function. Active time sums busy intervals, so overlapping agents contribute separately.
+
+```toml
+[run]
+max_concurrent = 2
+token_budget = 200000
+[run.agent_budgets]
+kiro = 50000
+```
+
+Run and profile budgets count observed uncached input plus output. They limit new workers and do not interrupt work in progress. An unexpired account reading applies to the same adapter within the run. At 30% remaining, the scheduler allows at most one worker. At 20% it blocks new workers to prepare a handoff. At 10% it requests consolidation. Account alerts fire once per descending band per session and reset window. Missing reports cannot enforce a billing limit. For comparisons, use `entrada_sem_cache` in both arms of each pair passed to `octryx consumo avaliar`. Legacy pairs using `volume` include output.
+
 ## Diagnosing the environment
 
 Use `octryx doctor --no-harness-exec` to locate clients without starting them. The report marks versions as unchecked. This also works with `--json`. The default version checks execute each client's version command, which may access OS services.

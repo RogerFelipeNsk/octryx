@@ -754,6 +754,7 @@ pub(crate) fn aplicar_config_protegida(
     mut atual: octryx_core::config::OctryxConfig,
     snapshot: &octryx_core::config::OctryxConfig,
 ) -> octryx_core::config::OctryxConfig {
+    atual.run = snapshot.run.clone();
     atual.workflow = snapshot.workflow.clone();
     atual.workflows = snapshot.workflows.clone();
     atual.functions = snapshot.functions.clone();

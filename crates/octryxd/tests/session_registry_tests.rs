@@ -466,6 +466,41 @@ async fn session_metrics_computes_durations_turns_and_sources_from_known_sequenc
 
     assert_eq!(metrics.session_id.as_str(), sid);
     assert_eq!(metrics.turns, 2);
+    assert_eq!(metrics.active_ms, 2000);
+    assert_eq!(metrics.client, "claude-code");
+    assert!(metrics.usage.is_none());
+    let mut report = serde_json::json!({"session_id":sid,"usage":{"tokens":{"input":100,"cached":60,"output":5},"account":{"remaining_percent":30,"resets_at":t0.timestamp()+3600}}});
+    for (saldo, alert) in [
+        (30, Some(30)),
+        (30, None),
+        (20, Some(20)),
+        (25, None),
+        (10, Some(10)),
+    ] {
+        report["usage"]["account"]["remaining_percent"] = serde_json::json!(saldo);
+        let response = rpc.call("session.usage", report.clone()).await;
+        assert!(response.get("error").is_none(), "{response}");
+        assert_eq!(response["result"]["alert"], serde_json::json!(alert));
+    }
+    report["usage"]["account"]["resets_at"] = serde_json::json!(t0.timestamp() + 7200);
+    assert_eq!(
+        rpc.call("session.usage", report.clone()).await["result"]["alert"],
+        10
+    );
+    report["usage"]["tokens"]["input"] = serde_json::json!(99);
+    assert!(
+        rpc.call("session.usage", report)
+            .await
+            .get("error")
+            .is_some()
+    );
+    let current = rpc
+        .call(
+            METHOD_SESSION_METRICS,
+            serde_json::json!({"session_id":sid}),
+        )
+        .await;
+    assert_eq!(current["result"]["usage"]["tokens"]["input"], 100);
     assert_eq!(metrics.total_state_changes, 6);
     assert_eq!(metrics.state_durations_ms.get("starting"), Some(&100));
     assert_eq!(metrics.state_durations_ms.get("idle"), Some(&900));
