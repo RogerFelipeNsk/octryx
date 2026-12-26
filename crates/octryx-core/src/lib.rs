@@ -31,3 +31,4 @@ pub use session::{
 };
 pub use state::{ApplyError, TaskState, TransitionError, transition};
 pub use subject::{Subject, SubjectFilter};
+pub mod workspace;

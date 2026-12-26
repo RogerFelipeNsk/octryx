@@ -504,6 +504,11 @@ pub async fn run(
         .map(|id| validate_resume_id(profile, &id))
         .transpose()?;
     let workdir = std::env::current_dir().context("falha ao obter diretório atual")?;
+    let workspace =
+        octryx_core::workspace::Workspace::configured(&workdir).map_err(anyhow::Error::msg)?;
+    if let Some(ws) = &workspace {
+        ws.current().map_err(anyhow::Error::msg)?;
+    }
     require_known_profile(profile, &workdir)?;
     let data_dir = crate::client::resolve_data_dir(data_dir)?;
     ensure_daemon(&data_dir).await?;
@@ -512,7 +517,17 @@ pub async fn run(
     let (cols, rows) = term::size();
     if resume {
         let run_id = match resume_run {
-            Some(id) => id,
+            Some(id) => {
+                if workspace.is_some()
+                    && !list_runs(&mut control)
+                        .await?
+                        .iter()
+                        .any(|r| r.run_id == id && same_workdir(&r.workdir, &workdir))
+                {
+                    bail!("execução fora do projeto selecionado");
+                }
+                id
+            }
             None => {
                 let runs = list_runs(&mut control).await?;
                 pick_latest_paused(&runs, &workdir)?

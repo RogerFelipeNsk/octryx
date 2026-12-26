@@ -38,6 +38,7 @@ impl SessionService {
         entry.ensure_tool(tools::READ_REVIEW)?;
         let core = CoreService::with_clock(self.inner.bus.clone(), self.inner.clock.clone());
         let task = core.get_task(&params.task_id).await?;
+        entry.verify_project(&task)?;
         let run_id = entry
             .run_id
             .as_ref()

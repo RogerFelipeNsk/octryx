@@ -1,0 +1,39 @@
+# Multiple repositories
+
+Use a separate lead run for each project. From a folder with two Git repositories named `api` and `web`, run
+
+```sh
+octryx workspace list --json
+octryx workspace init
+octryx workspace run web codex
+```
+
+Listing is read-only. Discovery stops at a Git root, including a linked worktree. Otherwise it inspects immediate, non-hidden child directories, skips symlinks and stops with an error above 512 entries. Initialization creates only `octryx.workspace.toml`, never initializes Git and refuses to overwrite a manifest. Without a manifest, the usual single-repository and plain-folder launch behavior stays available.
+
+Edit the generated file before launching a lead. Review the base branches, which default to the checked-out branches or HEAD when detached. Paths are direct child names, or `.` for a single Git root. Use up to 64 projects with distinct, case-insensitive ASCII identifiers. Avoid overlapping manifests. Managed workspaces require a conventional shared Git directory named `.git`. Bare repositories and separate Git directories are outside this layout.
+
+```toml
+release = "v1.2.0"
+
+[[projects]]
+id = "api"
+path = "api"
+base = "main"
+
+[[projects]]
+id = "web"
+path = "web"
+base = "main"
+depends_on = ["api"]
+```
+
+The parent selects no project. Entering a listed child, a subdirectory or an external worktree linked to its main Git directory also selects it. Ambiguous matches are rejected. Run `octryx status` there to see the selection, or `octryx workspace status --json` for the dependency order and remaining steps. The agent status includes the project ID. Task creation defaults to that ID and its base. An explicit task base can select another existing local ref in the same project. For human task creation use the selected project directory with one active run or supply its run ID. Managed worktrees, specialized agents, reviews and submissions follow that run. Changing paths, identifiers, bases or dependencies requires a new run. To resume, restore the original topology and launch the same project with the usual resume flags.
+
+## Coordinating delivery
+
+1. Prepare each PR against its configured base, which must match the GitHub default branch for PR creation. In each project table record `pr` as a positive PR number and `head` as its full lowercase commit SHA before requesting a merge. Use the order from `workspace status`.
+2. After confirming a merge, update the local base branch and record its exact commit in `target`. The PR head must be an ancestor of that commit. Squash merges that discard the original head do not satisfy this check. Dependents wait for all upstream projects.
+3. Before requesting a tag, set the shared `release` name and confirm every project's PR, head and target. Before requesting a release, bring each verified tag into its local repository. All tags must resolve to their respective targets. The GitHub integration still requires separate authorizations and approvals per origin.
+4. After interruption, check each remote for completed operations, refresh local refs, correct the manifest and run `octryx workspace status` again. Retry only missing steps. A changed delivery plan invalidates a pending operation.
+
+These checks use local refs and the PR information you recorded. They do not query other projects with the selected project's credentials. The GitHub integration checks readiness before each operation. Independent remote writes cannot be atomic across repositories. External shell commands and automatic publishing workflows triggered by tags need their own coordination.

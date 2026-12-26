@@ -242,6 +242,7 @@ pub(crate) struct ActiveCycleJob {
 }
 
 pub(crate) struct SessionEntry {
+    pub(crate) workspace: Option<octryx_core::workspace::Workspace>,
     pub(crate) function: Option<String>,
     pub(crate) flow_patch: tokio::sync::Mutex<Option<crate::github::Patch>>,
     pub(crate) flow_busy: Arc<tokio::sync::Semaphore>,
@@ -1070,6 +1071,15 @@ impl SessionService {
         } else {
             config
         };
+        let workspace = match &run_id {
+            Some(rid) => crate::workspace::binding(
+                &self.inner.data_dir,
+                rid,
+                config_dir.unwrap_or(&params.workdir),
+                is_new_lead_run,
+            )?,
+            None => None,
+        };
         let function = crate::workflow::bind_function(
             &config,
             &params.profile,
@@ -1616,6 +1626,7 @@ impl SessionService {
             .then(|| Duration::from_secs(u64::from(config.run.close_approved_after_minutes) * 60));
         let accepts_input_while_busy = adapter.accepts_input_while_busy();
         let entry = Arc::new(SessionEntry {
+            workspace,
             function,
             flow_patch: Default::default(),
             flow_busy: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -3127,6 +3138,7 @@ impl SessionService {
         if task.run_id.is_none() {
             task.run_id = entry.run_id.clone();
         }
+        entry.bind_project(&mut task)?;
         if let Some(base_ref) = task.requested_base_ref()
             && crate::runs::is_git_repo(&entry.spec.workdir)
         {
@@ -3162,6 +3174,7 @@ impl SessionService {
         let core =
             CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
         let task_state = core.get_task(&params.task_id).await?;
+        lead_entry.verify_project(&task_state)?;
         if task_state.run_id != lead_entry.run_id || lead_entry.run_id.is_none() {
             return Err(SessionError::Forbidden(format!(
                 "task '{}' não pertence à run do lead",
@@ -3323,12 +3336,28 @@ impl SessionService {
         let mut default_prompt: Option<String> = None;
         let mut reassign_from: Option<Participant> = None;
         let mut previous_worktree: Option<(PathBuf, String)> = None;
-        let mut base_ref: Option<String> = None;
+        lead_entry.live_workspace()?;
+        let mut base_ref = lead_entry
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.current().ok())
+            .map(|p| p.base.clone());
         if let Some(ref tid) = params.task_id {
             let Some(task_state) = self.inner.bus.get_task_state(tid).await? else {
                 return Err(SessionError::Core(CoreServiceError::NotFound(tid.clone())));
             };
-            if delegated.is_some() && task_state.run_id != lead_entry.run_id {
+            lead_entry.verify_project(&task_state)?;
+            // Runs legadas sem fluxo podem compartilhar uma tarefa. Uma tarefa
+            // de workspace continua vinculada mesmo se o outro lead for avulso.
+            if task_state.run_id != lead_entry.run_id
+                && (delegated.is_some()
+                    || task_state
+                        .run_id
+                        .as_ref()
+                        .map(|id| crate::workspace::managed(&self.inner.data_dir, id))
+                        .transpose()?
+                        .unwrap_or(false))
+            {
                 return Err(SessionError::Forbidden("tarefa fora do fluxo".into()));
             }
             base_ref = task_state
@@ -3610,6 +3639,7 @@ impl SessionService {
         }
 
         Ok(AgentStatusResult {
+            project: entry.workspace.as_ref().and_then(|ws| ws.selected.clone()),
             sessions,
             run_id: entry.run_id.as_ref().map(ToString::to_string),
         })
@@ -3643,6 +3673,7 @@ impl SessionService {
         let core =
             CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
         let task_state = core.get_task(&task_id).await?;
+        entry.verify_project(&task_state)?;
         let worker_participant = Participant::Agent(entry.id.as_str().to_string());
         let is_owner = match task_state.assignee.as_ref() {
             Some(Participant::Agent(owner)) => {
