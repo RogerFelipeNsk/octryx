@@ -1,13 +1,8 @@
 # Security Policy
 
-## Supported Versions
+## Release scope
 
-| Version | Supported |
-| --- | --- |
-| `0.1.x` | Yes |
-| `< 0.1.0` | No |
-
-Security fixes are released on the latest `0.1.x` version.
+This document describes the [0.3.0 release](https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.3.0). Check both `octryx --version` and `octryxd --version` when reporting a problem. Use `octryx status` to identify the running daemon. See [upgrade instructions](README.md#upgrade-an-existing-installation) and the [changelog](CHANGELOG.md) for fixes in later releases.
 
 ## Reporting a Vulnerability
 
@@ -23,13 +18,20 @@ Do not open a public issue for security vulnerabilities.
 
 Octryx is a **local, same-user** orchestration runtime, not a container or multi-tenant boundary. The OS sandbox (Seatbelt on macOS, Landlock on Linux) limits what workers, the oneshot reviewer and task checks can write and protects configured sensitive paths, but it does not isolate processes from the OS user that started the daemon.
 
-Notable limits include:
+## Workflow permissions
+
+Without a workflow, the lead can use GitHub after a human enables access for the specific session and repository. With a workflow, the configured function determines which actions an eligible session can request. Enabling GitHub does not grant all actions. Each remote write requires its own human decision.
+
+Review the global workflow definitions, executable paths, arguments, branch rules and strict sandbox grants before activating a workflow in a project. A registered deployment command runs outside the checkout with a cleared environment. Only register programs you control. A task verdict does not authorize a deployment. See the [workflow guide](docs/workflows.md#approvals).
+
+## Limits
 
 - No isolation from other processes running as the same OS user.
 - No protection against broad permissions the user has already granted to a harness.
-- General disk reads outside the default deny list (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.config/gh`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.git-credentials`, `~/.cargo/credentials.toml`) and other harnesses' credential files remain readable unless added to `sandbox_deny_read`. Paths listed in `sandbox_allow_read` are explicitly reopened by exact path.
+- With the standard worker profile, general disk reads outside the default deny list (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `~/.config/gh`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.git-credentials`, `~/.cargo/credentials.toml`) and other harnesses' credential files remain readable unless added to `sandbox_deny_read`. Paths listed in `sandbox_allow_read` are explicitly reopened by exact path.
 - Credentials stored in the macOS Keychain are not covered by the OS sandbox.
-- Network access for workers and the oneshot reviewer, CPU usage and cloud spend are not restricted by the OS sandbox. Setting `[policy] checks_network = "deny"` applies to task checks only: on macOS it blocks all network (including loopback and Unix sockets) via `(deny network*)`; on Linux it blocks TCP `bind` and `connect` via Landlock ABI 4+ (kernel 6.7+), leaving UDP and Unix sockets open. When `checks_network = "deny"` cannot be enforced (sandbox disabled, unavailable or Linux without ABI 4), the check is refused with an explicit reason instead of running unrestricted.
+- The default standard profile allows worker and reviewer network access. Strict profiles and active workflows use separate domain controls. The operating system sandbox sets no CPU or spending budget.
+- Workflow checks use network denial. Outside a workflow, setting `[policy] checks_network = "deny"` applies to task checks only: on macOS it blocks all network (including loopback and Unix sockets) via `(deny network*)`; on Linux it blocks TCP `bind` and `connect` via Landlock ABI 4+ (kernel 6.7+), leaving UDP and Unix sockets open. When `checks_network = "deny"` cannot be enforced (sandbox disabled, unavailable or Linux without ABI 4), the check is refused with an explicit reason instead of running unrestricted.
 - On Linux, Landlock cannot express the regex rules of the macOS profile and protects paths by allowing their existing siblings at session start.
 - Windows is not supported.
 

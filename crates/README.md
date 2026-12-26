@@ -5,7 +5,7 @@ Workspace Cargo (`resolver = "3"`, `edition = "2024"`, `unsafe_code = "forbid"`)
 ## Toolchain
 
 Sem `rust-toolchain.toml`: utiliza a toolchain Rust instalada no ambiente.
-Versão verificada nesta configuração: `rustc 1.99.0` / `cargo 1.99.0`.
+O [CI](../.github/workflows/ci.yml) usa Rust 1.100 com rustfmt e Clippy.
 
 ## Crates
 
@@ -13,10 +13,15 @@ Versão verificada nesta configuração: `rustc 1.99.0` / `cargo 1.99.0`.
 | --- | --- | --- |
 | [`octryx-core`](octryx-core) | lib | Tipos de domínio, subjects, validação de contratos, geração de JSON Schemas e máquina de estados da task. |
 | [`octryx-bus`](octryx-bus) | lib | Trait `EventBus` e implementação embutida em SQLite (WAL): log append-only, dedup, assinatura ao vivo, CAS e consumers duráveis. |
-| [`octryxd`](octryxd) | bin (`octryxd`) | Daemon do Core: único escritor de estado, Control API em Unix socket e recuperação de projeções. |
+| [`octryxd`](octryxd) | lib e binários `octryxd` e `octryx-sandbox` (Linux) | Daemon do Core: único escritor de estado, Control API em Unix socket e recuperação de projeções. |
 | [`octryx-cli`](octryx-cli) | bin (`octryx`) | Interface de linha de comando que conversa com o `octryxd` pela Control API. |
+| [`octryx-pty`](octryx-pty) | lib | Terminais, entrada, captura de saída e conexão a sessões. |
+| [`octryx-adapters`](octryx-adapters) | lib | Integração com clientes, hooks, detecção de estado e geração de regras de isolamento. |
+| [`octryx-checks`](octryx-checks) | lib | Escopo da entrega, inspeção de dados sensíveis e execução dos checks. |
+| [`octryx-confinement`](octryx-confinement) | lib | Consulta de marcas de confinamento de processos no macOS e no Linux. |
+| [`octryx-netproxy`](octryx-netproxy) | lib | Proxy local HTTP e CONNECT com domínios e credenciais por sessão. |
 
-## Critérios de saída da Fase 1
+## Testes de referência
 
 | Critério | O que prova |
 | --- | --- |
@@ -36,9 +41,10 @@ scripts/check.sh
 
 O script executa em sequência (parando na primeira falha):
 
-1. `cargo fmt --all --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`
+1. `python3 -B -m unittest discover -s scripts/tests`
+2. `cargo fmt --all --check`
+3. `cargo clippy --workspace --all-targets -- -D warnings`
+4. `cargo test --workspace`
 
 Para rodar a varredura de segredos nos arquivos staged antes de commitar:
 

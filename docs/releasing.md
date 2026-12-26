@@ -23,22 +23,53 @@ A branch `main` só recebe alterações por pull request.
 4. Opcional, ensaio sem publicar: `gh workflow run release.yml --ref main` compila e empacota os quatro alvos; os pacotes ficam como artefatos do run (`gh run download <id>`).
 5. Com a `main` local atualizada no commit do merge, crie e envie a tag: `git tag -a vX.Y.Z -m "Octryx vX.Y.Z" && git push origin vX.Y.Z`.
 6. Acompanhe com `gh run watch`. O primeiro job confere que a tag bate com a versão do `Cargo.toml`; se não bater, nada é publicado.
-7. Verifique o atestado de origem de um pacote baixado do release:
-   `gh attestation verify octryx-vX.Y.Z-<alvo>.tar.gz --repo RogerFelipeNsk/octryx`.
-8. Confira o release em <https://github.com/RogerFelipeNsk/octryx/releases> e teste o instalador:
-   `curl -fsSL https://raw.githubusercontent.com/RogerFelipeNsk/octryx/main/scripts/install.sh | sh`.
+7. Confira o commit da tag e o conteúdo publicado em [Releases](https://github.com/RogerFelipeNsk/octryx/releases). Verifique os quatro pacotes conforme o procedimento abaixo.
 
-Uma versão com hífen (`0.2.0-rc.1`) sai como pre-release. Para refazer um release que falhou no meio, apague o release e a tag (`gh release delete vX.Y.Z --cleanup-tag`), corrija na `main` por PR e repita a partir do passo 5.
+Se um runner ficar indisponível, verifique a causa em Actions. Para repetir apenas jobs com falha no mesmo commit, use `gh run rerun ID --failed`. Não mova uma tag publicada. Se a correção exigir outro commit, publique uma nova versão. Versões com hífen, como `0.3.0-rc.1`, saem como pré-release.
+
+## Verificar uma versão publicada
+
+Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa uma pasta temporária, o GitHub CLI autenticado e a versão 0.3.0. A troca de diretório acontece em um subshell.
+
+```sh
+(
+  set -eu
+  repo=RogerFelipeNsk/octryx
+  tag=v0.3.0
+  sha=$(git rev-parse "$tag^{commit}")
+  tmp=$(mktemp -d)
+  gh release download "$tag" -R "$repo" --dir "$tmp"
+  cd "$tmp"
+  shasum -a 256 -c SHA256SUMS
+  for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu
+  do
+    file="octryx-$tag-$target.tar.gz"
+    shasum -a 256 -c "$file.sha256"
+    gh attestation verify "$file" -R "$repo" --source-digest "$sha" \
+      --source-ref "refs/tags/$tag" --signer-workflow "$repo/.github/workflows/release.yml"
+  done
+)
+```
+
+O checksum detecta divergência de conteúdo. O atestado permite conferir a origem do build, a tag e o commit. Nenhum desses passos substitui a notarização da Apple.
 
 ## Testar o instalador sem publicar
 
-```bash
-cargo build --release -p octryx-cli -p octryxd
-scripts/release/package.sh aarch64-apple-darwin target/release
-OCTRYX_VERSION=0.1.0 OCTRYX_INSTALL_DIR=/tmp/octryx-bin OCTRYX_DOWNLOAD_URL="file://$PWD/dist" sh scripts/install.sh
-```
+Use o alvo nativo da máquina de teste. O script de empacotamento e o instalador precisam da mesma versão. Este exemplo usa o diretório de build padrão do Cargo e não altera a instalação atual.
 
-No Linux, o mesmo pelo container: `scripts/linux/check.sh sh -c '...'`, com `"$CARGO_TARGET_DIR/release"` como pasta dos binários.
+```sh
+(
+  set -eu
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+  bin=$(mktemp -d)
+  cargo build --release --locked -p octryx-cli -p octryxd
+  scripts/release/package.sh "$host" "${CARGO_TARGET_DIR:-target}/release"
+  OCTRYX_VERSION="$version" OCTRYX_INSTALL_DIR="$bin" OCTRYX_DOWNLOAD_URL="file://$PWD/dist" sh scripts/install.sh
+  "$bin/octryx" --version
+  "$bin/octryxd" --version
+)
+```
 
 ## Limites
 
