@@ -76,6 +76,10 @@ for bin in octryx octryxd octryx-sandbox; do
     mv -f "$install_dir/.$bin.new" "$install_dir/$bin"
 done
 
+marker=$(mktemp "$install_dir/.octryx-release.XXXXXX")
+printf '%s\n' "$version" > "$marker"
+mv -f "$marker" "$install_dir/.octryx-release"
+
 say "instalado $("$install_dir/octryx" --version 2>/dev/null || echo "octryx $tag") em $install_dir"
 case ":$PATH:" in
     *":$install_dir:"*) ;;
