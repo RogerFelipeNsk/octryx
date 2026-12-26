@@ -99,6 +99,14 @@ The script picks your platform, downloads the latest release, checks its SHA-256
 
 ## Upgrade an existing installation
 
+For releases with the built-in updater, run `octryx update --check` to see the current version, latest stable version, platform, installation source and directory permissions. Set `OCTRYX_UPDATE_NOTIFY=1` to check for updates during `octryx status`. Version mismatches with a running daemon always produce a warning.
+
+Run `octryx update` after the daemon has stopped. Use the same `--data-dir` as the daemon. The updater defers changes while that directory is locked. It requires a writable release installation, hard links, curl, tar and an authenticated GitHub CLI with `gh attestation verify`. It checks the checksum, release workflow and tag, then tests the installed binaries with a temporary daemon. If the test fails, it restores the previous set. The next launch starts the daemon with your usual data.
+
+Use `octryx rollback` offline to restore the previous set or recover an interrupted swap. Keep the hidden release marker and backup beside the binaries. Rollback covers binaries only. It does not migrate databases or reset credentials.
+
+### Older releases
+
 Octryx 0.3.0 has no built-in `update` or `rollback` command. For a release installation, rerun the installer in the directory containing the current binaries. Check the path first. If you build from source, follow the [source instructions](#install-from-source) instead.
 
 ```sh

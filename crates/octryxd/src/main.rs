@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use octryxd::{DaemonConfig, default_data_dir, start_daemon};
 use tokio::signal::unix::{SignalKind, signal};
@@ -29,6 +29,20 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // A mesma instalação pode servir a vários diretórios de dados.
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let _release_guard = if executable.with_file_name(".octryx-release").try_exists()? {
+        let file = std::fs::File::open(&executable)?;
+        file.try_lock_shared()
+            .context("atualização do Octryx em andamento")?;
+        anyhow::ensure!(
+            !executable.with_file_name(".octryx-pending").try_exists()?,
+            "troca pendente, aguarde a atualização ou execute octryx rollback"
+        );
+        Some(file)
+    } else {
+        None
+    };
     let data_dir = match cli.data_dir {
         Some(dir) => dir,
         None => default_data_dir()?,

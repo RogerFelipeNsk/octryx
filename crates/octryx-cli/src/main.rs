@@ -14,6 +14,7 @@ mod shell_init;
 mod stop;
 mod term;
 mod undo;
+mod update;
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -72,6 +73,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Consulta ou instala a última versão estável verificada.
+    Update {
+        /// Consulta a versão sem instalar.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Restaura o conjunto de binários anterior.
+    Rollback,
     /// Autoriza a integração GitHub para um lead ativo ou revoga com off.
     Github {
         /// Identificador da sessão do lead.
@@ -419,6 +428,10 @@ async fn main() -> Result<()> {
         );
     }
     match cli.command {
+        Commands::Update { check } => {
+            return update::run(cli.data_dir, cli.json, check, false).await;
+        }
+        Commands::Rollback => return update::run(cli.data_dir, cli.json, false, true).await,
         Commands::Consumo { args } => {
             use std::os::unix::process::CommandExt;
             // Programa fixo incorporado. -I exclui módulos do projeto e PYTHONPATH.
@@ -484,7 +497,9 @@ async fn main() -> Result<()> {
     let mut client = ControlClient::connect(&data_dir).await?;
 
     match cli.command {
-        Commands::Consumo { .. }
+        Commands::Update { .. }
+        | Commands::Rollback
+        | Commands::Consumo { .. }
         | Commands::Setup(_)
         | Commands::Config { .. }
         | Commands::Sandbox(_)
@@ -569,6 +584,7 @@ async fn main() -> Result<()> {
         Commands::Status => {
             let res = client.call("system.ping", Value::Null).await?;
             let status: SystemPingResult = serde_json::from_value(res)?;
+            update::diagnose(&status.version);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
