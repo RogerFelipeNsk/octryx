@@ -25,17 +25,17 @@ A branch `main` só recebe alterações por pull request.
 6. Acompanhe com `gh run watch`. O primeiro job confere que a tag bate com a versão do `Cargo.toml`; se não bater, nada é publicado.
 7. Confira o commit da tag e o conteúdo publicado em [Releases](https://github.com/RogerFelipeNsk/octryx/releases). Verifique os quatro pacotes conforme o procedimento abaixo.
 
-Se um runner ficar indisponível, verifique a causa em Actions. Para repetir apenas jobs com falha no mesmo commit, use `gh run rerun ID --failed`. Não mova uma tag publicada. Se a correção exigir outro commit, publique uma nova versão. Versões com hífen, como `0.4.0-rc.1`, saem como pré-release.
+Se um runner ficar indisponível, verifique a causa em Actions. Para repetir apenas jobs com falha no mesmo commit, use `gh run rerun ID --failed`. Não mova uma tag publicada. Se a correção exigir outro commit, publique uma nova versão. Versões com hífen, como `0.5.0-rc.1`, saem como pré-release.
 
 ## Verificar uma versão publicada
 
-Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa uma pasta temporária, o GitHub CLI autenticado e a versão 0.4.0. A troca de diretório acontece em um subshell.
+Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa uma pasta temporária, o GitHub CLI autenticado e a versão 0.5.0. A troca de diretório acontece em um subshell.
 
 ```sh
 (
   set -eu
   repo=RogerFelipeNsk/octryx
-  tag=v0.4.0
+  tag=v0.5.0
   sha=$(git rev-parse "$tag^{commit}")
   tmp=$(mktemp -d)
   gh release download "$tag" -R "$repo" --dir "$tmp"

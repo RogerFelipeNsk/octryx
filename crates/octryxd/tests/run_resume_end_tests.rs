@@ -1081,6 +1081,25 @@ env_allow = ["PATH", "LEAD_TOK_OUT", "LEAD_ARGV_OUT", "LEAD_INPUT_LOG", "LEAD_AU
             .await;
         assert!(p1.get("error").is_none(), "p1: {p1:?}");
 
+        // Uma falha de escrita não consome a pausa nem exige reiniciar o daemon.
+        let occupied = repo.join(".octryx/resume-briefing.md");
+        fs::create_dir_all(&occupied).unwrap();
+        let refused = rpc
+            .call(
+                METHOD_RUN_RESUME,
+                serde_json::json!({
+                    "run_id":"run-lead-nat","env":env_map,"cols":80,"rows":24,
+                }),
+            )
+            .await;
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("briefing")),
+            "{refused}"
+        );
+        fs::remove_dir(occupied).unwrap();
+
         // Retomada 1 com o MESMO perfil `native_lead` -> deve passar `resume_args` (`--resume-native nat-conv-999`).
         fs::write(&lead_tok_file, "").unwrap();
         fs::write(&lead_argv_file, "").unwrap();
