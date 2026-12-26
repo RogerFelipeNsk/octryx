@@ -390,6 +390,24 @@ fn default_close_approved_after_minutes() -> u32 {
     15
 }
 
+/// Perfis autorizados para a mesma função, por ordem de preferência.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Route {
+    pub standard: Vec<String>,
+    pub complex: Vec<String>,
+    pub pinned: Option<String>,
+    pub disabled: bool,
+}
+impl Route {
+    pub fn profiles(&self) -> impl Iterator<Item = &String> {
+        self.standard
+            .iter()
+            .chain(&self.complex)
+            .chain(&self.pinned)
+    }
+}
+
 /// Seção `[run]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -399,6 +417,8 @@ pub struct RunConfig {
     /// Entrada sem cache mais saída. Ausência de limite preserva o modo legado.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub routes: BTreeMap<String, Route>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_budgets: BTreeMap<String, u64>,
     /// Minutos para encerrar um worker ocioso após a task ser aprovada (`0` desliga).
@@ -412,6 +432,7 @@ impl Default for RunConfig {
             max_concurrent: 2,
             budget_minutes: 180,
             token_budget: None,
+            routes: BTreeMap::new(),
             agent_budgets: BTreeMap::new(),
             close_approved_after_minutes: default_close_approved_after_minutes(),
         }

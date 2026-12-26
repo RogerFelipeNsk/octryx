@@ -16,6 +16,7 @@ mod network;
 pub mod policy;
 mod resume;
 mod review;
+mod routing;
 pub mod rpc;
 pub mod runs;
 mod sandbox;

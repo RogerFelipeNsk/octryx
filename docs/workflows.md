@@ -185,3 +185,13 @@ unit = ["/usr/bin/make", "test"]
 - `patch.apply` needs a clean target and the same base commit as the source patch.
 - Names in `ask` are limited to the actions listed above.
 - Results from `flow`, `github` and review tools are external data and carry no authority to give instructions.
+
+## Choosing workers
+
+Append [the routing example](routing.example.toml) to the global example. Start a new run after editing. Codex coordinates and handles publication. Kiro is preferred for implementation, tests and Git operations. For documentation tasks, add `docs` to the implementation write roots in the global policy and include the intended files in the task contract. Activate `entrega` for architecture review by Claude or `seguranca` for security review by a separate Codex session.
+
+The lead delegates by function. The daemon selects the first eligible profile in `standard`. It uses `complex` when provided and the task lists at least three acceptance criteria, three checks or four allowed paths. Each profile supplies its own command, model and effort. Use `pinned` for a human selection or `disabled = true` to use the function's original profile. A project cannot change a route or its profiles.
+
+The scheduler checks executable availability, review separation and [reported usage](../README.md). An executable check cannot verify a login or provider health. Without measurements, routed workers run one at a time. When a worker has exited and the task remains in progress, delegate the same task and function again. The scheduler checks the current budget and skips profiles with two ended attempts for this task unless pinned. With no eligible candidate it requests intervention. It never starts a replacement while the previous worker is live.
+
+The new session reuses the same worktree, branch, contract, base and checks. It gets a fresh token and a brief from the task, without the previous conversation or a copy of the previous process environment. Run-scoped permissions still apply. A missing worktree or changed function blocks the transfer. Inspect the actual profile with `octryx sessions show SESSION_ID`.

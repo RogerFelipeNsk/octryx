@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Verify and install published updates, with rollback to the previous binaries.
+- Select a repository in a multi-project workspace and inspect effective access before saving restrictions.
+- Inspect worktree ownership and automatically remove eligible integrated deliveries when a run ends.
+- Import cumulative usage counters, group activity by client and function, and limit new workers by budget.
+- Route tasks to authorized worker profiles and resume an unfinished task in the same worktree.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
