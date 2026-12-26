@@ -4,6 +4,7 @@
 mod flow_git;
 pub(crate) use flow_git::Patch;
 mod gates;
+pub(crate) use gates::verified_submission;
 mod reads;
 mod transport;
 mod writes;

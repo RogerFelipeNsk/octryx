@@ -508,7 +508,7 @@ Run `octryx doctor` before a run to check harness versions and duplicate binarie
 
 ## Cleaning old worktrees
 
-Run `octryx clean` to inspect every entry under `<data_dir>/worktrees` with its size, repository, branch, session, run state and whether it can be removed safely (or why it is kept). Without `--apply`, nothing is changed. Add `--json` for structured output.
+Run `octryx clean` to inspect every entry under `<data_dir>/worktrees` with its size, repository, branch, owning session, task, task status, run state and whether it can be removed safely (or why it is kept). Without `--apply`, nothing is changed. Add `--json` for structured output.
 
 ```bash
 octryx clean [--json]
@@ -517,9 +517,11 @@ octryx clean --apply [--yes] [--json]
 
 `octryx clean --apply` shows the list, asks for confirmation in the terminal (`--yes` skips the prompt), and removes only eligible worktrees. There is no `--force` option, and `clean.apply` is refused by the server from inside any agent session (same `HumanAction` guard as `octryx policy apply`).
 
-A worktree is eligible only when all of the following hold (any verification error keeps it):
+Ending a run automatically checks its own workers for cleanup. The original worker must have exited and still own the approved task. The current commit must match the submission that passed checks and review and must already be reachable from the main branch. Even ignored build files prevent automatic removal. Only the runtime files `.octryx/task.json` and `.octryx/feedback.md` are exempt. The `run.end` response reports removed and retained entries under `cleanup`. If integration happens later or cleanup is interrupted, inspect with `octryx clean` and retry with `octryx clean --apply`.
 
-- it belongs to the repository of a project where a lead has run, and it is not a new worktree (under 1 hour) without a registered session;
+For manual cleanup, a worktree is eligible only when all of the following hold (any verification error keeps it):
+
+- its branch is `octryx/<directory-name>`, its Git registration points back to that directory, it is unlocked, it belongs to the repository of a project where a lead has run, and it is not a new worktree (under 1 hour) without a registered session;
 - its session has exited and its run is ended (not active, pausing, paused, resuming or ending);
 - its task is terminal or does not exist;
 - `git status --porcelain` is empty (including untracked files);
@@ -527,7 +529,7 @@ A worktree is eligible only when all of the following hold (any verification err
 - there is no stash created on its branch;
 - its `HEAD` is an ancestor of the repository's main branch (local or `origin/<main>`, without running `git fetch`). Squash merges cannot be detected safely, so those worktrees are kept with that reason.
 
-Everything is revalidated immediately before each removal. Worktrees are removed with `git worktree remove` without `--force`; if only known ignored directories get in the way, those directories are deleted first without following symlinks and only inside the worktree. Symlinks at the worktree root and folders not registered as git worktrees are only listed. Branches are never deleted. Each removal publishes `runs.<run>.worktree_removed` (or `worktrees.<name>.worktree_removed` when there is no run) and prints the freed disk space at the end.
+Everything is revalidated immediately before each removal. Octryx uses `git worktree remove` without `--force`. If Git refuses, Octryx reports the reason and continues with the next item. It never deletes files separately to retry a failed removal. Symlinks at the worktree root and folders not registered as git worktrees are only listed. Branches are never deleted. Each removal publishes `runs.<run>.worktree_removed` (or `worktrees.<name>.worktree_removed` when there is no run) and prints the freed disk space at the end.
 
 ## Security model
 

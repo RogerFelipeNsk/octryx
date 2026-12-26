@@ -6,7 +6,7 @@ use super::{
 use octryx_core::{Event, Participant, RunId, TaskId, TaskStatus};
 use serde_json::Value;
 
-fn verified_submission(
+pub(crate) fn verified_submission(
     events: &[Event],
     run: &RunId,
     task: &TaskId,

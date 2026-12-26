@@ -545,6 +545,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) session_redirects: RwLock<HashMap<SessionId, SessionId>>,
     pub(crate) runs_loaded: AtomicBool,
     pub(crate) runs_load_lock: tokio::sync::Mutex<()>,
+    pub(crate) worktree_gate: Arc<tokio::sync::RwLock<()>>,
     pub(crate) task_spawn_lock: tokio::sync::Mutex<()>,
     pub(crate) trust_lock: Arc<Mutex<()>>,
     pub(crate) hook_lock: Arc<Mutex<()>>,
@@ -675,6 +676,7 @@ impl SessionService {
                 session_redirects: RwLock::new(HashMap::new()),
                 runs_loaded: AtomicBool::new(false),
                 runs_load_lock: tokio::sync::Mutex::new(()),
+                worktree_gate: Arc::new(tokio::sync::RwLock::new(())),
                 task_spawn_lock: tokio::sync::Mutex::new(()),
                 trust_lock: Arc::new(Mutex::new(())),
                 hook_lock: Arc::new(Mutex::new(())),
@@ -1013,6 +1015,8 @@ impl SessionService {
         new_base_commit: Option<&str>,
         requested_function: Option<String>,
     ) -> Result<SessionSpawnResult, SessionError> {
+        // A limpeza não pode validar uma pasta enquanto a sessão ainda está sendo registrada.
+        let _gate = self.inner.worktree_gate.read().await;
         if params.cols == 0 || params.rows == 0 {
             return Err(SessionError::SpawnFailed(format!(
                 "dimensões inválidas {}x{}",
