@@ -242,7 +242,11 @@ O isolamento não separa contas do mesmo usuário do sistema. Não conceda acess
 | Há decisões pendentes? | `octryx approvals` |
 | Há problema com clientes ou hooks? | `octryx doctor --no-harness-exec` |
 
-`octryx consumo onda` usa telemetria local compatível. Com `--vigiar`, acompanha as faixas de 30%, 20% e 10% de saldo. Registre clientes sem telemetria ao comparar sessões. Contagens locais e tamanho das mensagens não determinam o custo faturado. O resumo de uma onda não compacta automaticamente o histórico interno do cliente.
+`octryx consumo onda` usa telemetria local compatível. Com `--vigiar`, acompanha as faixas de 30%, 20% e 10% de saldo. Registre clientes sem telemetria ao comparar sessões. Contagens locais e tamanho das mensagens não determinam o custo faturado. O lead recebe um resumo ao terminar uma onda ou encontrar um bloqueio. `status(summary=true, offset=0)` recupera páginas de quatro tarefas, incluindo revisão, commit e contagem de checks. Um histórico incompleto pede validação humana. O adapter pode solicitar compactação ao cliente pelo canal nativo apenas ao concluir a onda. Os adapters atuais não expõem esse canal e o daemon não envia comandos pelo terminal para compactar.
+
+A retomada registra `resumed`, as mensagens redirecionadas e a baixa nas caixas antigas em uma transação SQLite. Se ela falhar, o manifesto anterior continua válido. A entrega ainda exige `ack`. Confirme o resultado da tarefa antes de repetir uma ação externa. Use `wait_for_events` para aguardar sem consultar o modelo em loop. Após três esperas vazias consecutivas, `intervention` orienta interromper consultas e pedir ajuda. Receber mensagens reinicia a contagem.
+
+A revisão retomada exige uma árvore limpa no commit entregue e um registro de checks ligado à entrega, contrato, base resolvida, rodada e política. A falta dessa evidência, inclusive em históricos antigos, gera `stale_checks` para intervenção humana. A fila descarta autorizações pendentes ao pausar ou recuperar o daemon.
 
 ## 17. Configuração
 

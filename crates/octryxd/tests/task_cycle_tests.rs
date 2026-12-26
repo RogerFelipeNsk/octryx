@@ -1132,6 +1132,9 @@ async fn checks_and_review_use_the_commit_the_worktree_started_from() {
                     assert_eq!(task.task_id, task_id);
                     assert_eq!(task.commit.as_deref(), Some(commit.as_str()));
                     assert_eq!(task.checks_passed, Some(true));
+                    assert!(!task.incomplete_history);
+                    assert!(task.checks_count.is_some());
+                    assert!(task.guardrail.is_none());
                     assert_eq!(task.untrusted_goal.as_deref(), Some("g"));
                     if id=="T-NO-MAIN" {
                         let continued = rpc.call(METHOD_AGENT_STATUS, serde_json::json!({

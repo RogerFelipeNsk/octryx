@@ -634,7 +634,7 @@ fn catalog_entry(name: &str) -> Option<Value> {
             }),
         ),
         tools::WAIT_FOR_EVENTS => (
-            "Espera mensagens por até 45s por padrão. Com correlation_id, só a resposta daquela pergunta. Processe items diretamente e confirme com ack. Repita enquanto houver trabalho pendente.",
+            "Espera mensagens por até 45s por padrão. Com correlation_id, só a resposta daquela pergunta. Processe items diretamente e confirme com ack. Ao receber intervention, pare de consultar e peça ajuda humana.",
             json!({
                 "type": "object",
                 "properties": {

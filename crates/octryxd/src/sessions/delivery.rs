@@ -118,7 +118,7 @@ impl SessionService {
         deliveries: Vec<Delivery>,
         channel: &str,
     ) -> Result<InboxReadResult, SessionError> {
-        let approvals = crate::wave::new_approvals(&deliveries);
+        let outcomes = crate::wave::new_outcomes(&deliveries);
         let retries = deliveries.iter().filter(|d| d.attempt > 1).count();
         let items = deliveries
             .into_iter()
@@ -133,8 +133,19 @@ impl SessionService {
                 .await?;
         }
         let unread = self.report_unread_with_piggyback(entry, consumer).await?;
-        let wave_summary = self.completed_wave(entry, &approvals).await;
+        let wave_summary = self.completed_wave(entry, &outcomes).await;
+        // Não lance um modelo nem gere uma nova mensagem para cada timeout.
+        use std::sync::atomic::Ordering;
+        let intervention = if !items.is_empty() {
+            entry.empty_waits.store(0, Ordering::Relaxed);
+            None
+        } else if channel == "wait" && entry.empty_waits.fetch_add(1, Ordering::Relaxed) >= 2 {
+            Some("Três ou mais esperas sem eventos. Pare de consultar e peça intervenção humana se houver bloqueio.".into())
+        } else {
+            None
+        };
         let result = InboxReadResult {
+            intervention,
             wave_summary,
             timed_out: items.is_empty() && channel == "wait",
             items,

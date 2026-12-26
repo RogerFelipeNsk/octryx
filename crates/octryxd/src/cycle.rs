@@ -1125,7 +1125,23 @@ pub(crate) async fn resume_reviewing_pipeline(params: CycleRunParams) {
         return;
     };
     let round = review_state.round;
-    run_oneshot_review(&params, &core, &contract, round).await;
+    let clean = resolve_commit_sha(&params.workdir, "HEAD").ok().as_ref() == Some(&params.commit)
+        && crate::git_safe::changes_vs_head(&params.workdir, None, false, None)
+            .is_ok_and(|changes| changes.is_empty());
+    let Some(checks) = verified_checks(&params, &core, &contract, round)
+        .await
+        .filter(|_| clean)
+    else {
+        let payload = TaskGuardrailPayload {
+            guardrail: "stale_checks".into(),
+            reason: "Entrega, escopo, política ou histórico divergente. Solicite nova validação."
+                .into(),
+            round,
+        };
+        escalate_and_notify(&core, &params, &payload).await;
+        return;
+    };
+    run_oneshot_review(&params, &core, &contract, round, &checks).await;
 }
 
 async fn run_checks_once(
@@ -1211,12 +1227,67 @@ where
     unreachable!()
 }
 
+// O resultado só pode atravessar a pausa se pertencer à mesma entrega e política.
+fn check_inputs(params: &CycleRunParams, contract: &Task, round: u32) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let base = resolve_commit_sha(&params.workdir, &contract.base_ref).ok()?;
+    let bytes = serde_json::to_vec(&(
+        contract,
+        base,
+        &params.commit,
+        round,
+        params.submitted_event_id,
+        &params.config.checks,
+        &params.config.sandbox,
+        &params.config.policy,
+    ))
+    .ok()?;
+    let mut hex = String::with_capacity(64);
+    for b in Sha256::digest(bytes) {
+        write!(hex, "{b:02x}").ok()?;
+    }
+    Some(hex)
+}
+
+async fn verified_checks(
+    params: &CycleRunParams,
+    core: &CoreService,
+    contract: &Task,
+    round: u32,
+) -> Option<TaskChecksPayload> {
+    let inputs = check_inputs(params, contract, round)?;
+    let events = core.list_task_events(&params.task_id).await.ok()?;
+    let event = events.iter().rev().find(|ev| {
+        matches!(
+            ev.event_type.as_str(),
+            "submitted" | "checks.failed" | "checks.passed"
+        )
+    })?;
+    if event.source != Participant::Core
+        || event.run_id != params.run_id
+        || event.task_id.as_ref() != Some(&params.task_id)
+        || event.event_type != "checks.passed"
+        || event.causation_id != Some(params.submitted_event_id)
+        || event.payload["inputs_sha256"] != inputs
+    {
+        return None;
+    }
+    let checks: TaskChecksPayload = serde_json::from_value(event.payload.clone()).ok()?;
+    (checks.commit == params.commit
+        && checks.round == round
+        && checks.results.iter().all(|r| r.ok && !r.timed_out)
+        && checks.scope_violations.is_empty()
+        && checks.sensitive_findings.is_empty())
+    .then_some(checks)
+}
+
 async fn execute_checks_and_review(
     params: &CycleRunParams,
     core: &CoreService,
     contract: &Task,
     round: u32,
 ) {
+    let inputs = check_inputs(params, contract, round);
     let req = ChecksRequest {
         workdir: params.workdir.clone(),
         base_ref: contract.base_ref.clone(),
@@ -1271,10 +1342,11 @@ async fn execute_checks_and_review(
         let history = TaskEpochHistory::from_task_events(&prior_events, created_at)
             .with_pause_intervals(&pause_intervals, now);
         let reviewing_state = match core
-            .record_checks_passed(
+            .record_verified_checks(
                 params.task_id.clone(),
                 &outcome.payload,
                 Some(params.submitted_event_id),
+                inputs,
             )
             .await
         {
@@ -1298,7 +1370,7 @@ async fn execute_checks_and_review(
             return;
         }
 
-        run_oneshot_review(params, core, contract, round).await;
+        run_oneshot_review(params, core, contract, round, &outcome.payload).await;
         return;
     }
 
@@ -1445,6 +1517,7 @@ async fn run_oneshot_review(
     core: &CoreService,
     contract: &Task,
     round: u32,
+    checks: &TaskChecksPayload,
 ) {
     let reviewer_profile_name = params.config.roles.reviewer.profile.clone();
     let profile_opt = params.config.agents.get(&reviewer_profile_name);
@@ -1479,15 +1552,6 @@ async fn run_oneshot_review(
     let previous_verdicts = load_previous_verdicts(&*params.bus, &params.task_id).await;
     let diff_text = read_git_diff_bounded(&params.workdir, &contract.base_ref, &params.commit);
     let commit_msg = read_git_commit_message(&params.workdir, &params.commit);
-    let checks = core
-        .list_task_events(&params.task_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .rev()
-        .filter(|event| event.event_type == "checks.passed")
-        .filter_map(|event| serde_json::from_value::<TaskChecksPayload>(event.payload).ok())
-        .find(|payload| payload.commit == params.commit);
     let prompt = build_reviewer_prompt(
         contract,
         round,
@@ -1496,7 +1560,7 @@ async fn run_oneshot_review(
         &commit_msg,
         &diff_text,
         &previous_verdicts,
-        checks.as_ref(),
+        Some(checks),
     );
 
     let max_attempts = params.config.guardrails.invalid_verdict_threshold.max(1);

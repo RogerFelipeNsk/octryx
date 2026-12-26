@@ -47,6 +47,7 @@ enum DbCommand {
         reply: oneshot::Sender<Result<Published, BusError>>,
     },
     Transaction {
+        pending: std::collections::BTreeMap<String, Vec<u64>>,
         state_updates: Vec<StateUpdate>,
         events: Vec<Event>,
         reply: oneshot::Sender<Result<TransactionResult, BusError>>,
@@ -376,11 +377,17 @@ fn writer_loop(
                 let _ = reply.send(res);
             }
             DbCommand::Transaction {
+                pending,
                 state_updates,
                 events,
                 reply,
             } => {
-                let res = handle_transaction(&mut conn, state_updates, events, &broadcast_tx);
+                let transfer = !pending.is_empty();
+                let res =
+                    handle_transaction(&mut conn, state_updates, events, pending, &broadcast_tx);
+                if transfer && res.is_ok() {
+                    bump_watch(&pending_watch_tx);
+                }
                 if let Ok(ref tx_res) = res
                     && tx_res.published.iter().any(|p| !p.duplicate)
                 {
@@ -631,11 +638,23 @@ fn handle_transaction(
     conn: &mut Connection,
     state_updates: Vec<StateUpdate>,
     events: Vec<Event>,
+    pending: std::collections::BTreeMap<String, Vec<u64>>,
     broadcast_tx: &broadcast::Sender<SequencedEvent>,
 ) -> Result<TransactionResult, BusError> {
     let tx = conn.transaction()?;
     let prev_max_seq: i64 =
         tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    for (consumer, seqs) in pending {
+        let current = handle_pending_inbox_events(&tx, &consumer)?;
+        if !current.iter().map(|item| item.seq).eq(seqs.iter().copied()) {
+            return Err(BusError::InvalidArgument(
+                "pendências alteradas durante a retomada".into(),
+            ));
+        }
+        for seq in seqs {
+            crate::sqlite_consumers::dismiss_in_tx(&tx, &consumer, seq)?;
+        }
+    }
     let has_state_updates = !state_updates.is_empty();
 
     for upd in state_updates {
@@ -987,7 +1006,24 @@ impl EventBus for SqliteBus {
     ) -> BoxFuture<'_, Result<TransactionResult, BusError>> {
         Box::pin(async move {
             self.send_cmd(|reply| DbCommand::Transaction {
+                pending: Default::default(),
                 state_updates,
+                events,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn commit_resume(
+        &self,
+        events: Vec<Event>,
+        pending: std::collections::BTreeMap<String, Vec<u64>>,
+    ) -> BoxFuture<'_, Result<TransactionResult, BusError>> {
+        Box::pin(async move {
+            self.send_cmd(|reply| DbCommand::Transaction {
+                pending,
+                state_updates: vec![],
                 events,
                 reply,
             })
