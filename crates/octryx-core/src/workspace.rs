@@ -13,6 +13,8 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "crate::access::Access::empty")]
+    pub access: crate::access::Access,
     pub id: String,
     pub path: PathBuf,
     pub base: String,
@@ -29,6 +31,8 @@ pub struct Project {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
+    #[serde(default, skip_serializing_if = "crate::access::Access::empty")]
+    pub access: crate::access::Access,
     pub projects: Vec<Project>,
     pub release: Option<String>,
 }
@@ -257,6 +261,7 @@ impl Workspace {
             let base = git(&root.join(&path), &["symbolic-ref", "--short", "HEAD"])
                 .unwrap_or_else(|| "HEAD".into());
             projects.push(Project {
+                access: Default::default(),
                 id,
                 path,
                 base,
@@ -267,6 +272,7 @@ impl Workspace {
             });
         }
         let manifest = Manifest {
+            access: Default::default(),
             projects,
             release: None,
         };

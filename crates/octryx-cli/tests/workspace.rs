@@ -295,3 +295,207 @@ fn separate_git_dir_is_not_silently_registered() {
     assert!(!dir.join("octryx.workspace.toml").exists());
     assert!(path.join(".git").is_file());
 }
+
+#[test]
+fn permissions_preview_intersects_layers_and_requires_confirmation() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let web = root.join("web");
+    init_repo(&web);
+    let api = root.join("api");
+    init_repo(&api);
+    fs::write(api.join("octryx.toml"), "workflow='entrega'").unwrap();
+    fs::create_dir(web.join("src")).unwrap();
+    fs::create_dir(web.join("src/ui")).unwrap();
+    fs::write(web.join("octryx.toml"), "workflow='entrega'").unwrap();
+    let global = root.join(".config/octryx/config.toml");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    let policy = include_str!("../../../docs/workflows.example.toml")
+        .replace(
+            "domains = []",
+            "domains = ['api.example.org','cdn.example.org']",
+        )
+        .replace("read = []", "read = ['~/auth-a','~/auth-b']");
+    fs::write(&global, &policy).unwrap();
+    let manifest = root.join("octryx.workspace.toml");
+    let raw = r#"# preserve
+[access]
+read=['src','docs']
+write=['src']
+checks=['unit']
+domains=['api.example.org']
+credentials=['~/auth-a','~/auth-c']
+deny=['playbook.read']
+[access.functions]
+testes=['message']
+[[projects]]
+id='api'
+path='api'
+base='main'
+[projects.access]
+deny=['github.create_pr']
+[[projects]]
+id='web'
+path='web'
+base='main'
+[projects.access]
+read=['src/ui','tests']
+credentials=['~/auth-a','~/auth-b','~/auth-c']
+write=['src','tests']
+domains=['api.example.org','untrusted.example.org']
+deny=['github.push']
+"#;
+    fs::write(&manifest, raw).unwrap();
+    let simulate = |role: &str, args: &[&str], answer: &str| -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_octryx"))
+            .current_dir(root)
+            .env("HOME", root)
+            .env_remove("OCTRYX_SESSION_TOKEN")
+            .env_remove("OCTRYX_SESSION_ID")
+            .env_remove("CODEX_SANDBOX")
+            .args(["workspace", "permissions", "web", role, "--json"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(answer.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let write = |path: &str| {
+        simulate(
+            "implementacao",
+            &[
+                "--action",
+                "contract.write",
+                "--path",
+                path,
+                "--task-path",
+                "src/ui/**",
+            ],
+            "",
+        )
+    };
+    let managed = octryx_core::workspace::Workspace::configured(&api)
+        .unwrap()
+        .unwrap();
+    let cfg = managed.policy(root).unwrap().0;
+    assert!(cfg.sandbox.strict.read.is_empty() && cfg.sandbox.strict.domains.is_empty());
+    assert!(!cfg.function("testes").unwrap().permits("message"));
+    assert!(
+        !cfg.function("coordenador")
+            .unwrap()
+            .permits("playbook.read")
+    );
+    let result = write("src/ui/new.rs");
+    assert_eq!(result["allowed"], true);
+    assert_eq!(
+        result["effective"]["credentials"],
+        serde_json::json!(["~/auth-a"])
+    );
+    assert_eq!(result["effective"]["read"], serde_json::json!(["src/ui"]));
+    assert_eq!(result["effective"]["write"], serde_json::json!(["src/ui"]));
+    assert_eq!(
+        simulate(
+            "implementacao",
+            &["--action", "contract.write", "--path", "src/private"],
+            ""
+        )["allowed"],
+        false
+    );
+    assert_eq!(
+        result["effective"]["domains"],
+        serde_json::json!(["api.example.org"])
+    );
+    assert!(!result["sources"].as_object().unwrap().is_empty());
+    std::os::unix::fs::symlink(root, web.join("src/ui/link")).unwrap();
+    fs::hard_link(&manifest, web.join("src/ui/hard")).unwrap();
+    for path in [
+        "tests/a",
+        "src/a",
+        "src/ui/../a",
+        "src/ui/link/x",
+        "src/ui/hard",
+        "src/ui/.env",
+    ] {
+        assert_eq!(write(path)["allowed"], false, "{path}");
+    }
+    fs::remove_file(web.join("src/ui/hard")).unwrap();
+    assert_eq!(
+        simulate(
+            "implementacao",
+            &[
+                "--action",
+                "contract.write",
+                "--path",
+                "src/ui/a",
+                "--task-path",
+                "tests/**"
+            ],
+            ""
+        )["allowed"],
+        false
+    );
+    assert_eq!(
+        simulate("testes", &[], "")["effective"]["checks"],
+        serde_json::json!(["unit"])
+    );
+    assert_eq!(
+        simulate("gitflow", &["--action", "github.push"], "")["allowed"],
+        false
+    );
+    assert_eq!(
+        simulate("gitflow", &["--action", "github.create_pr"], "")["requires_approval"],
+        true
+    );
+    assert_eq!(
+        simulate("coordenador", &["--delegate-only"], "")["effective"]["allow"],
+        serde_json::json!(["task.create", "agent.delegate", "status"])
+    );
+    let args = [
+        "--deny",
+        "contract.write",
+        "--action",
+        "contract.write",
+        "--apply",
+    ];
+    assert_eq!(simulate("implementacao", &args[..4], "")["allowed"], false);
+    simulate("implementacao", &args, "n\n");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), raw);
+    simulate("implementacao", &args, "s\n");
+    assert_eq!(write("src/ui/new.rs")["allowed"], false);
+    assert!(
+        fs::read_to_string(manifest)
+            .unwrap()
+            .starts_with("# preserve")
+    );
+    assert_eq!(fs::read_to_string(global).unwrap(), policy);
+    let updated = octryx_core::workspace::Workspace::configured(&api)
+        .unwrap()
+        .unwrap();
+    assert_eq!(managed.current().unwrap(), updated.current().unwrap());
+}
+
+#[test]
+fn rejects_delegation_outside_workflow_even_for_global_function() {
+    let example = include_str!("../../../docs/workflows.example.toml");
+    let bad = example.replace("roles = [\"implementacao\", ", "roles = [");
+    let tmp = TempDir::new().unwrap();
+    let error = octryx_core::OctryxConfig::preview(
+        tmp.path(),
+        tmp.path(),
+        Some(&bad),
+        Some("workflow='entrega'"),
+    )
+    .unwrap_err();
+    assert!(error.contains("delegation"), "{error}");
+}

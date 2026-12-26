@@ -5,7 +5,6 @@ Use a separate lead run for each project. From a folder with two Git repositorie
 ```sh
 octryx workspace list --json
 octryx workspace init
-octryx workspace run web codex
 ```
 
 Listing is read-only. Discovery stops at a Git root, including a linked worktree. Otherwise it inspects immediate, non-hidden child directories, skips symlinks and stops with an error above 512 entries. Initialization creates only `octryx.workspace.toml`, never initializes Git and refuses to overwrite a manifest. Without a manifest, the usual single-repository and plain-folder launch behavior stays available.
@@ -28,6 +27,45 @@ depends_on = ["api"]
 ```
 
 The parent selects no project. Entering a listed child, a subdirectory or an external worktree linked to its main Git directory also selects it. Ambiguous matches are rejected. Run `octryx status` there to see the selection, or `octryx workspace status --json` for the dependency order and remaining steps. The agent status includes the project ID. Task creation defaults to that ID and its base. An explicit task base can select another existing local ref in the same project. For human task creation use the selected project directory with one active run or supply its run ID. Managed worktrees, specialized agents, reviews and submissions follow that run. Changing paths, identifiers, bases or dependencies requires a new run. To resume, restore the original topology and launch the same project with the usual resume flags.
+
+## Project permissions
+
+Before launching a managed project, review and install the global functions and workflow from [the example](workflows.example.toml). Set `workflow = "entrega"` above the first table in each project’s `octryx.toml`. Managed projects require OS confinement. Start each lead from the workspace with `octryx workspace run web codex`. Direct workers require delegation by the lead.
+
+Use the assistant to inspect rule sources, simulate a task and propose restrictions. Only a human outside the sandbox can confirm a change with `--apply`. It backs up the manifest and leaves global policy intact.
+
+```sh
+octryx workspace permissions web implementacao --action contract.write --path src/app.rs --task-path 'src/**' --json
+octryx workspace permissions web gitflow --deny github.push --apply
+octryx workspace permissions web coordenador --delegate-only --apply
+```
+
+The delegation preset retains task creation, delegation and status when already granted. Simulation reports policy eligibility. Actual execution also checks the session, existing task roots, resource, approvals and applicable commit SHA.
+
+Place `[access]` before the first project and `[projects.access]` under the relevant project. For example,
+
+```toml
+[access]
+write = ["src", "tests"]
+checks = ["unit"]
+
+[[projects]]
+id = "web"
+path = "web"
+base = "main"
+
+[projects.access]
+read = ["src", "tests"]
+write = ["src"]
+deny = ["github.push"]
+domains = ["api.example.org"]
+credentials = []
+
+[projects.access.functions]
+implementacao = ["contract.write"]
+```
+
+Restrictions accumulate across global policy, project configuration, workspace, repository, function and task. A denial wins. The worker sandbox makes writable paths readable, so contract writes must also fall within the effective read roots. Checks refer to registered command names. Network hosts and individual external credential files require explicit project lists matching global strict settings. Both default to empty. Credentials must be regular files outside the workspace without links. Never put tokens in the manifest. Start a new run after changing access rules.
 
 ## Coordinating delivery
 

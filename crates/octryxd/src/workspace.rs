@@ -59,6 +59,102 @@ pub(crate) fn binding(
     Ok(ws)
 }
 
+pub(crate) fn policy(ws: &Workspace) -> Result<octryx_core::OctryxConfig> {
+    use std::os::unix::fs::MetadataExt;
+    let home = std::env::home_dir().ok_or_else(mismatch)?;
+    let cfg = ws.policy(&home).map_err(invalid)?.0;
+    for grant in &cfg.sandbox.strict.read {
+        let path = octryx_adapters::expand_home_path(grant, &home);
+        let meta = path.symlink_metadata().map_err(|_| mismatch())?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || path.starts_with(&ws.root)
+            || path.canonicalize().map_err(|_| mismatch())? != path
+        {
+            return Err(SessionError::Forbidden(
+                "credencial exige arquivo regular externo ao workspace, sem links".into(),
+            ));
+        }
+    }
+    Ok(cfg)
+}
+
+pub(crate) fn validate_policy(ws: &Workspace, cfg: &octryx_core::OctryxConfig) -> Result<()> {
+    let live = policy(ws)?;
+    if crate::runs::aplicar_config_protegida(live.clone(), cfg) != live {
+        return Err(SessionError::Forbidden(
+            "permissões mudaram, abra nova execução".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl crate::SessionService {
+    pub(crate) fn project_peer_allowed(
+        &self,
+        caller: Option<&octryx_core::SessionId>,
+        method: &str,
+        params: &serde_json::Value,
+        confined: bool,
+    ) -> bool {
+        use crate::security::effective_method_class;
+        use octryx_core::api::MethodClass;
+        let class = effective_method_class(method, params);
+        let token = params
+            .get("token")
+            .and_then(|v| v.as_str())
+            .and_then(|t| self.authenticate(t).ok());
+        let entries = self.inner.entries.read().expect("sessions");
+        let managed = caller
+            .and_then(|id| entries.get(id))
+            .is_some_and(|e| e.workspace.is_some());
+        if class == Some(MethodClass::HumanRead) {
+            return !managed
+                && !token.as_ref().is_some_and(|e| e.workspace.is_some())
+                && !(caller.is_none()
+                    && confined
+                    && entries
+                        .values()
+                        .any(|e| e.workspace.is_some() && !e.is_exited()));
+        }
+        drop(entries);
+        if class != Some(MethodClass::Agent) {
+            return true;
+        }
+        if !managed && !token.as_ref().is_some_and(|e| e.workspace.is_some()) {
+            return true;
+        }
+        token.is_some_and(|e| {
+            Some(&e.id) == caller
+                && (matches!(
+                    method,
+                    octryx_core::api::METHOD_AGENT_HANDOFF_DONE
+                        | octryx_core::api::METHOD_AGENT_WHOAMI
+                ) || !self.is_run_pausing_or_paused(e.run_id.as_ref()))
+        })
+    }
+
+    pub(crate) fn check_message_scope(
+        &self,
+        sender: &SessionEntry,
+        dest: &octryx_core::Participant,
+    ) -> Result<()> {
+        if let octryx_core::Participant::Agent(id) = dest {
+            let sid = octryx_core::SessionId::new(id.clone()).map_err(|_| mismatch())?;
+            let entries = self.inner.entries.read().expect("sessions");
+            let other = entries.get(&sid);
+            if (sender.workspace.is_some() || other.is_some_and(|e| e.workspace.is_some()))
+                && !other.is_some_and(|e| {
+                    e.run_id == sender.run_id && e.workspace == sender.workspace && !e.is_exited()
+                })
+            {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl SessionEntry {
     pub(crate) fn bind_project(&self, task: &mut Task) -> Result<()> {
         if let Some(ws) = &self.workspace {
@@ -93,6 +189,9 @@ impl SessionEntry {
                 "workspace alterado, confira o manifesto e abra nova execução".into(),
             ));
         }
+        if let Some(ws) = &live {
+            validate_policy(ws, &self.config_protegida)?;
+        }
         Ok(live)
     }
 }
@@ -123,6 +222,8 @@ mod tests {
         let saved = binding(root, &run, &project, true).unwrap();
         fs::write(&file, format!("{config}\npr=1")).unwrap();
         assert_eq!(binding(root, &run, &project, false).unwrap(), saved);
+        fs::write(&file, format!("{config}\n[projects.access]\nwrite=[]")).unwrap();
+        assert!(binding(root, &run, &project, false).is_err());
         fs::write(&file, config.replace("main", "other")).unwrap();
         assert!(binding(root, &run, &project, false).is_err());
         fs::remove_file(&file).unwrap();
