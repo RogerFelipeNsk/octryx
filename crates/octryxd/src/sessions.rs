@@ -1080,6 +1080,17 @@ impl SessionService {
             )?,
             None => None,
         };
+        if let Some(ws) = &workspace {
+            crate::workspace::validate_policy(ws, &config)?;
+        } else if run_id.is_none()
+            && octryx_core::workspace::Workspace::configured(&params.workdir)
+                .map_err(SessionError::InvalidParams)?
+                .is_some()
+        {
+            return Err(SessionError::Forbidden(
+                "worker do workspace exige delegação pela execução".into(),
+            ));
+        }
         let function = crate::workflow::bind_function(
             &config,
             &params.profile,
@@ -4388,6 +4399,18 @@ impl SessionService {
         entry.ensure_tool(required_tool)?;
 
         let dest = self.resolve_msg_target(&entry, &params.to).await?;
+        self.check_message_scope(&entry, &dest)?;
+        if let Some(id) = &params.refs.task_id
+            && entry.workspace.is_some()
+        {
+            let state = self
+                .inner
+                .bus
+                .get_task_state(id)
+                .await?
+                .ok_or_else(|| SessionError::Forbidden("tarefa fora do projeto".into()))?;
+            entry.verify_project(&state)?;
+        }
         let now = self.inner.clock.now();
         self.check_depth_guardrail(&entry, 0, now).await?;
         self.check_and_record_rate_guardrail(&entry, now).await?;
@@ -4503,6 +4526,7 @@ impl SessionService {
             }
             other => other,
         };
+        self.check_message_scope(&entry, &dest)?;
         let new_depth = orig.depth.saturating_add(1);
         let now = self.inner.clock.now();
         self.check_depth_guardrail(&entry, new_depth, now).await?;
@@ -6794,7 +6818,13 @@ pub(crate) fn load_session_config(
     workdir: &Path,
     config_dir: Option<&Path>,
 ) -> Result<OctryxConfig, SessionError> {
-    OctryxConfig::load_project(config_dir.unwrap_or(workdir)).map_err(SessionError::SpawnFailed)
+    let dir = config_dir.unwrap_or(workdir);
+    if let Some(ws) =
+        octryx_core::workspace::Workspace::configured(dir).map_err(SessionError::SpawnFailed)?
+    {
+        return crate::workspace::policy(&ws);
+    }
+    OctryxConfig::load_project(dir).map_err(SessionError::SpawnFailed)
 }
 
 fn build_inherited_env(requested_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {

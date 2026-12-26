@@ -1,5 +1,6 @@
 //! Tipos de domínio, subjects, validação de contratos, máquina de estados e schemas do Octryx.
 
+pub mod access;
 pub mod api;
 pub mod config;
 pub mod domain;

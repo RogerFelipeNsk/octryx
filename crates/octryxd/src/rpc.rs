@@ -300,6 +300,23 @@ pub async fn handle_connection(
             continue;
         }
 
+        if !ctx.sessions.project_peer_allowed(
+            caller_session.as_ref(),
+            &req.method,
+            &req.params,
+            confined_at_accept && !ctx.daemon_confined,
+        ) {
+            let resp = err_response(
+                req.id,
+                ERR_FORBIDDEN,
+                "chamador fora da sessão ou do projeto autorizado",
+                None,
+            );
+            if write_ndjson_line(&mut write_half, &resp).await.is_err() {
+                break;
+            }
+            continue;
+        }
         if let Some(ref sid) = caller_session
             && check_caller_access(Some(sid), &req.method, &req.params).is_err()
         {

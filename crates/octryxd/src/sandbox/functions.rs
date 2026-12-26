@@ -6,34 +6,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn private_component(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    matches!(
-        name.as_str(),
-        ".git"
-            | ".octryx"
-            | ".aws"
-            | ".ssh"
-            | ".env"
-            | ".netrc"
-            | ".npmrc"
-            | ".codex"
-            | ".claude"
-            | ".agents"
-            | ".gemini"
-            | ".kiro"
-            | ".kube"
-            | ".secrets"
-            | "auth.json"
-            | "credentials.json"
-            | "id_rsa"
-            | "id_ed25519"
-            | "octryx.toml"
-    ) || name.starts_with(".env.")
-        || [".pem", ".key", ".pfx", ".p12", ".keychain-db"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
-}
+pub(crate) use octryx_core::access::private_component;
 
 fn relative(text: &str) -> Result<&Path, String> {
     if text.starts_with('~')
