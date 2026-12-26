@@ -76,7 +76,7 @@ impl Runtime {
         os: bool,
         offline: bool,
     ) -> Result<Self, String> {
-        let strict = cfg.policy.sandbox_profile == SandboxProfile::Strict;
+        let strict = cfg.workflow.is_some() || cfg.policy.sandbox_profile == SandboxProfile::Strict;
         let domains = if strict {
             Some(&cfg.sandbox.strict.domains)
         } else {
@@ -214,7 +214,8 @@ impl Runtime {
         }
     }
     pub fn apply_spec(&self, spec: &mut SandboxSpec, cfg: &OctryxConfig) {
-        spec.strict = cfg.policy.sandbox_profile == SandboxProfile::Strict;
+        spec.strict =
+            cfg.workflow.is_some() || cfg.policy.sandbox_profile == SandboxProfile::Strict;
         if spec.strict {
             spec.strict_read = cfg
                 .sandbox
@@ -223,12 +224,18 @@ impl Runtime {
                 .iter()
                 .map(|p| expand_home_path(p, &spec.home))
                 .collect();
+            // Um check não recebe as credenciais de autenticação do cliente.
+            if cfg.workflow.is_some() && spec.kind == octryx_adapters::SandboxKind::Checks {
+                spec.strict_read.clear();
+            }
             spec.strict_read.extend(self.files.iter().cloned());
             spec.extra_writable.clear();
-            if matches!(
-                spec.kind,
-                octryx_adapters::SandboxKind::Lead | octryx_adapters::SandboxKind::Worker
-            ) {
+            if cfg.workflow.is_none()
+                && matches!(
+                    spec.kind,
+                    octryx_adapters::SandboxKind::Lead | octryx_adapters::SandboxKind::Worker
+                )
+            {
                 spec.extra_writable.extend(
                     cfg.sandbox
                         .strict

@@ -7,7 +7,7 @@ use tokio::{
 };
 
 // O ambiente não vem do cliente nem do diretório do projeto.
-fn command(program: &str, dir: &Path, authenticated: bool) -> Command {
+pub(super) fn command(program: &str, dir: &Path, authenticated: bool) -> Command {
     let mut c = Command::new(program);
     c.env_clear()
         .current_dir(dir)
@@ -40,7 +40,7 @@ fn command(program: &str, dir: &Path, authenticated: bool) -> Command {
     c
 }
 
-async fn run(c: &mut Command, body: Option<Value>, secs: u64) -> Result<Vec<u8>> {
+pub(super) async fn run(c: &mut Command, body: Option<Value>, secs: u64) -> Result<Vec<u8>> {
     if body.is_some() {
         c.stdin(Stdio::piped());
     }

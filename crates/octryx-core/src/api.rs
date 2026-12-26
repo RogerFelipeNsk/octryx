@@ -154,6 +154,11 @@ pub fn executable_identity(path: &std::path::Path) -> Option<String> {
 /// Visão de uma sessão (`session.get`, itens de `session.list` e projeção `sessions`, D25).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
+    /// Função e ações efetivas congeladas na abertura da sessão.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
     /// Id da sessão.
     pub session_id: SessionId,
     /// Perfil usado.
@@ -410,6 +415,8 @@ pub const METHOD_AGENT_TASK_UPDATE_BASE: &str = "agent.task_update_base";
 /// `agent.spawn`: o lead pede ao Core um worker num worktree gerenciado.
 pub const METHOD_AGENT_SPAWN: &str = "agent.spawn";
 /// Operação GitHub vinculada à sessão do lead.
+pub const METHOD_AGENT_FLOW: &str = "agent.flow";
+/// Operações do GitHub.
 pub const METHOD_AGENT_GITHUB: &str = "agent.github";
 /// Habilita o GitHub para uma sessão e um repositório por ação humana.
 pub const METHOD_GITHUB_ENABLE: &str = "github.enable";
@@ -446,6 +453,8 @@ pub mod tools {
     /// Sobe worker (lead).
     pub const SPAWN_AGENT: &str = "spawn_agent";
     /// Operações GitHub mediadas pelo daemon (lead).
+    pub const FLOW: &str = "flow";
+    /// GitHub mediado pelo daemon.
     pub const GITHUB: &str = "github";
     /// Consulta parecer de revisão (lead).
     pub const READ_REVIEW: &str = "read_review";
@@ -529,6 +538,10 @@ pub struct WhoAmIResult {
     pub lead_session_id: Option<SessionId>,
     /// Tools permitidas.
     pub tools: Vec<String>,
+    /// Ações concedidas pela função (`allow` + `ask`). Ausente no modo legado ou em
+    /// daemons antigos: nesse caso nenhum enum de ação é filtrado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_actions: Option<Vec<String>>,
 }
 
 /// Perfil disponível na configuração congelada da run.
@@ -686,6 +699,18 @@ pub struct GithubEnableParams {
     pub repo: String,
 }
 
+/// Operação tipada restrita à função e ao worktree da sessão.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentFlowParams {
+    pub token: String,
+    pub action: String,
+    pub task_id: Option<TaskId>,
+    pub message: Option<String>,
+    pub target: Option<String>,
+    pub check: Option<String>,
+}
+
 /// Pedido do lead. Repositório e credenciais são responsabilidade do daemon.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -783,6 +808,9 @@ pub struct AgentTaskUpdateBaseResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSpawnParams {
+    /// Função delegada no fluxo ativo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
     /// Token do lead.
     pub token: String,
     /// Sem perfil explícito, usa roles.worker da run.
@@ -1065,6 +1093,9 @@ pub enum PauseReason {
 /// Sessão registrada no manifesto de checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestSession {
+    /// Função preservada para retomada, sem autorizações temporárias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
     /// Sessão.
     pub session_id: SessionId,
     /// Perfil.

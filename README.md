@@ -113,6 +113,8 @@ Build and test the tree with `scripts/check.sh` (format, clippy, tests). From ma
 
 ## Quick start
 
+You can launch a lead with `octryx codex` in a directory containing multiple repositories. Octryx keeps that directory as the workspace and leaves the child repositories’ Git settings alone. Start from the intended repository root for managed worktrees and Git operations.
+
 From a git repository:
 
 ```bash
@@ -185,6 +187,8 @@ Inside the lead harness, `/dispatch` is a slash command Octryx injects for the s
 Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx/<session>`. The worktree starts from the lead's current `HEAD`, or from the contract's `base_ref` (commit, branch or tag) when the task sets one. Checks and review compare the delivery with that same starting commit. The reference must already exist locally: Octryx does not run `git fetch`. Reassigning or resuming a task keeps its existing worktree. The worktree stays after the session for a human merge.
 
 ## Configuration
+
+See [role-based workflows](docs/workflows.md) for optional delegation rules, project scopes and approval requirements.
 
 Run `octryx setup` to choose roles, models, limits and notifications. It writes `~/.config/octryx/config.toml`. Use `octryx setup --project` for the current project. Setup checks the executable paths and runs diagnostics without launching clients, checking login or requesting Keychain access. Changes to an existing file create a private backup alongside it. Keep those backups out of version control.
 

@@ -1,13 +1,14 @@
-//! A autorização humana vincula um único lead vivo ao origin. Credenciais e
+//! A autorização humana vincula uma única sessão viva ao origin. Credenciais e
 //! processos de rede ficam no daemon, fora do ambiente do cliente.
+#[path = "flow_git.rs"]
+mod flow_git;
+pub(crate) use flow_git::Patch;
+mod gates;
 mod reads;
 mod transport;
 mod writes;
 
-use crate::{
-    SessionError, SessionService,
-    sessions::{SessionEntry, ensure_role_allows},
-};
+use crate::{SessionError, SessionService, sessions::SessionEntry};
 use octryx_core::api::{AgentGithubParams as Request, GithubEnableParams, tools};
 use serde_json::{Value, json};
 use std::{
@@ -73,7 +74,7 @@ impl SessionService {
             .get(&p.session_id)
             .cloned()
             .ok_or_else(denied)?;
-        ensure_role_allows(entry.role, tools::GITHUB)?;
+        entry.ensure_tool(tools::GITHUB)?;
         let new = if p.repo == "off" {
             None
         } else {
@@ -103,7 +104,14 @@ impl SessionService {
 
     pub(crate) async fn agent_github(&self, p: Request) -> Result<Value> {
         let entry = self.authenticate(&p.token)?;
-        ensure_role_allows(entry.role, tools::GITHUB)?;
+        entry.ensure_tool(tools::GITHUB)?;
+        if let Some(config) = entry.function_config()
+            && !config.permits(&format!("github.{}", p.action))
+        {
+            return Err(SessionError::Forbidden(
+                "ação GitHub fora do escopo da função".into(),
+            ));
+        }
         let grant = entry
             .github
             .lock()
@@ -163,6 +171,7 @@ impl SessionService {
             .try_acquire_owned()
             .map_err(|_| invalid("já há uma escrita pendente"))?;
         let op = writes::prepare(&p, &entry.spec.workdir, &grant.repo).await?;
+        self.verify_operation(&entry, &op).await?;
         let command = op.preview(&grant.repo)?;
         if !grant.active(&entry) {
             return Err(denied());
@@ -203,6 +212,10 @@ impl SessionService {
                         format!("GitHub {id} · operação negada."),
                     )
                     .await;
+                return;
+            }
+            if service.verify_operation(&entry, &op).await.is_err() {
+                service.publish_runtime_message(&entry.id,None,format!("GitHub {id} · operação cancelada. Confira o SHA, os checks e a revisão.")).await;
                 return;
             }
             let outcome = op

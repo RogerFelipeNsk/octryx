@@ -929,6 +929,8 @@ mod tests {
         role: SessionRole,
     ) -> SessionInfo {
         SessionInfo {
+            function: None,
+            permissions: vec![],
             session_id: sid(id),
             profile: profile.to_string(),
             adapter: "pty-generic".to_string(),

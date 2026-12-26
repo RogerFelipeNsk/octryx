@@ -1612,6 +1612,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT"]
 
         let spawned = service
             .agent_spawn(octryx_core::api::AgentSpawnParams {
+                function: None,
                 token: lead_tok,
                 profile: Some("worker_fake".to_string()),
                 task_id: Some(TaskId::new("TASK-K6-1").unwrap()),

@@ -201,6 +201,8 @@ async fn daemon_restart_marks_previously_live_sessions_as_daemon_restart() {
         let bus = SqliteBus::open(&db_path).unwrap();
         let spawned = AgentSpawnedPayload {
             session: SessionInfo {
+                function: None,
+                permissions: vec![],
                 session_id: SessionId::new("sess-crashed").unwrap(),
                 profile: "codex".to_string(),
                 adapter: "codex".to_string(),
@@ -346,6 +348,8 @@ async fn session_metrics_computes_durations_turns_and_sources_from_known_sequenc
     let spawned_ev: Event = {
         let payload = AgentSpawnedPayload {
             session: SessionInfo {
+                function: None,
+                permissions: vec![],
                 session_id: SessionId::new(sid).unwrap(),
                 profile: "claude".to_string(),
                 adapter: "claude-code".to_string(),

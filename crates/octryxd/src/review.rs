@@ -2,7 +2,6 @@
 use octryx_core::api::{AgentReviewParams, AgentReviewResult, TaskVerdictPayload, tools};
 use octryx_core::{Event, Participant, RunId, SessionId, TaskId};
 
-use crate::sessions::ensure_role_allows;
 use crate::{CoreService, SessionError, SessionService};
 
 impl SessionService {
@@ -36,7 +35,7 @@ impl SessionService {
         params: AgentReviewParams,
     ) -> Result<AgentReviewResult, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, tools::READ_REVIEW)?;
+        entry.ensure_tool(tools::READ_REVIEW)?;
         let core = CoreService::with_clock(self.inner.bus.clone(), self.inner.clock.clone());
         let task = core.get_task(&params.task_id).await?;
         let run_id = entry

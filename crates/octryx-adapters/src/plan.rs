@@ -248,7 +248,18 @@ fn remove_empty_parents(path: &Path, root: &Path) -> Result<(), AdapterError> {
 fn upsert_exclude(plan: &SpawnPlan, spec: &SessionSpec) -> Result<(), AdapterError> {
     let patterns = normalize_patterns(&plan.git_exclude)?;
     let block = exclude_block(spec.session_id.as_str(), &patterns);
-    let path = exclude_path(spec)?;
+    let path = match exclude_path(spec) {
+        Ok(path) => path,
+        Err(AdapterError::GitDirNotFound { .. })
+            if spec.role == octryx_core::SessionRole::Lead
+                && outside_repository(&spec.workdir)? =>
+        {
+            // A pasta do lead pode agrupar vários repositórios independentes.
+            // Não crie metadados Git nem escolha um dos filhos.
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -337,6 +348,18 @@ fn strip_block(current: &str, session_id: &str) -> String {
     out.push_str(&current[..start]);
     out.push_str(&current[end_idx..]);
     out
+}
+
+/// Não omita o exclude em subpastas de um repositório ou com .git inacessível.
+fn outside_repository(workdir: &Path) -> std::io::Result<bool> {
+    for directory in workdir.canonicalize()?.ancestors() {
+        match fs::symlink_metadata(directory.join(".git")) {
+            Ok(_) => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
 }
 
 fn exclude_path(spec: &SessionSpec) -> Result<PathBuf, AdapterError> {

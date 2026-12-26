@@ -1345,6 +1345,10 @@ fn format_session_line(info: &SessionInfo) -> String {
 }
 
 fn print_session_details(info: &SessionInfo) {
+    if let Some(name) = &info.function {
+        println!("função: {name}");
+        println!("permissões: {}", info.permissions.join(", "));
+    }
     let pid = info
         .pid
         .map_or_else(|| "-".to_string(), |pid| pid.to_string());

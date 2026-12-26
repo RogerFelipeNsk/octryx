@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::functions::{FunctionConfig, WorkflowConfig};
+
 /// Nome do arquivo opcional de playbook na raiz do projeto (ao lado de `octryx.toml`).
 pub const PLAYBOOK_FILE: &str = "octryx-playbook.md";
 
@@ -48,6 +50,15 @@ Edite fora dos comentários HTML para ativar cada seção.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OctryxConfig {
+    /// Nome do fluxo ativo. Sem seleção, o catálogo tradicional por papel continua valendo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// Fluxos nomeados, associados a funções do projeto.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflows: BTreeMap<String, WorkflowConfig>,
+    /// Permissões por função, separadas do perfil de execução.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub functions: BTreeMap<String, FunctionConfig>,
     /// Limites globais da execução.
     pub run: RunConfig,
     /// Guardrails determinísticos por task e run.
@@ -133,6 +144,9 @@ impl Default for OctryxConfig {
         );
 
         Self {
+            workflow: None,
+            workflows: BTreeMap::new(),
+            functions: BTreeMap::new(),
             run: RunConfig::default(),
             guardrails: GuardrailsConfig::default(),
             ui: UiConfig::default(),
@@ -241,10 +255,21 @@ impl OctryxConfig {
         overlay(&mut merged, project.clone());
         let cfg = Self::decode(&merged).map_err(|e| format!("{}: {e}", project_path.display()))?;
         check_global_security(&global, &baseline, &cfg)?;
+        cfg.check_function_ceiling(&baseline)?;
         let effective = toml::Table::try_from(&cfg).map_err(|e| e.to_string())?;
         record_sources(&effective, "", "default", &mut sources);
         record_sources(&global, "", "global", &mut sources);
         record_sources(&project, "", "project", &mut sources);
+        for (field, function) in [
+            ("roles.lead.profile", cfg.lead_function()),
+            ("roles.reviewer.profile", cfg.reviewer_function()),
+        ] {
+            if let Some((name, _)) = function
+                && let Some(origin) = sources.get(&format!("functions.{name}.profile")).cloned()
+            {
+                sources.insert(field.into(), origin);
+            }
+        }
         Ok((cfg, sources))
     }
 
@@ -261,7 +286,8 @@ impl OctryxConfig {
 
     fn decode(table: &toml::Table) -> Result<Self, toml::de::Error> {
         use serde::de::Error;
-        let cfg: Self = table.clone().try_into()?;
+        let mut cfg: Self = table.clone().try_into()?;
+        cfg.resolve_functions().map_err(toml::de::Error::custom)?;
         if cfg.policy.sandbox_profile == SandboxProfile::Strict {
             if let Some(allowed) = &cfg.policy.network_domains
                 && !subset(&cfg.sandbox.strict.domains, allowed)

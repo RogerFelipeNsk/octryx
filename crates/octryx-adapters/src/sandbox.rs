@@ -194,11 +194,25 @@ pub struct SandboxSpec {
     pub strict: bool,
     pub proxy_port: Option<u16>,
     pub cache_dir: Option<PathBuf>,
+    /// Raízes explícitas de leitura. Quando presentes, substituem o workdir
+    /// implícito e a escrita fica limitada a extra_writable e cache privado.
+    pub project_scope: Option<Vec<PathBuf>>,
     pub strict_read: Vec<PathBuf>,
 }
 
 impl SandboxSpec {
     fn network(&self) -> std::io::Result<(bool, Option<u16>)> {
+        if self.project_scope.is_some()
+            && (!self.strict
+                || self.git.is_some()
+                || self.lead_git.is_some()
+                || (self.kind != SandboxKind::Worker && !self.extra_writable.is_empty()))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "escopo de função exige strict sem acesso direto ao Git nem escrita global",
+            ));
+        }
         if self.proxy_port == Some(0) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -212,7 +226,10 @@ impl SandboxSpec {
     }
 
     fn read_roots(&self, system: &[&str]) -> std::io::Result<Vec<PathBuf>> {
-        let mut roots = vec![self.workdir.clone()];
+        let mut roots = self
+            .project_scope
+            .clone()
+            .unwrap_or_else(|| vec![self.workdir.clone()]);
         roots.extend(self.strict_read.iter().cloned());
         roots.extend(self.extra_writable.iter().cloned());
         roots.extend(self.cache_dir.iter().cloned());
@@ -292,6 +309,7 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
     }
 
     match spec.kind {
+        _ if spec.project_scope.is_some() => {}
         SandboxKind::Worker | SandboxKind::Checks => {
             writable.push((spec.workdir.clone(), false));
         }
@@ -357,7 +375,13 @@ pub fn generate_profile(spec: &SandboxSpec) -> Result<String, std::io::Error> {
         push_allow(&mut out, cache, false)?;
     }
     if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Checks) {
-        push_allow_within_data_dir(&mut out, &spec.data_dir, &spec.workdir, false)?;
+        if spec.project_scope.is_none() {
+            push_allow_within_data_dir(&mut out, &spec.data_dir, &spec.workdir, false)?;
+        } else {
+            for path in &spec.extra_writable {
+                push_allow_within_data_dir(&mut out, &spec.data_dir, path, path.is_file())?;
+            }
+        }
         if let Some(git) = &spec.git {
             for (path, literal) in git_write_paths(spec, git)? {
                 push_allow_within_data_dir(&mut out, &spec.data_dir, &path, literal)?;
@@ -480,6 +504,7 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
         roots
     };
     match spec.kind {
+        _ if spec.project_scope.is_some() => {}
         SandboxKind::Worker | SandboxKind::Checks => roots.push(spec.workdir.clone()),
         SandboxKind::Lead => {
             if let Some(lead_git) = &spec.lead_git {
@@ -567,7 +592,13 @@ pub fn generate_landlock_rules(spec: &SandboxSpec) -> Result<LandlockRules, std:
     }
     // Reopen the worktree and git paths after the data_dir exclusion.
     if matches!(spec.kind, SandboxKind::Worker | SandboxKind::Checks) {
-        if spec.workdir.starts_with(&spec.data_dir) && spec.workdir != spec.data_dir {
+        if spec.project_scope.is_some() {
+            for path in &spec.extra_writable {
+                if path.starts_with(&spec.data_dir) && path.starts_with(&spec.workdir) {
+                    write_dirs.extend(existing_canonical(path)?);
+                }
+            }
+        } else if spec.workdir.starts_with(&spec.data_dir) && spec.workdir != spec.data_dir {
             write_dirs.extend(existing_canonical(&spec.workdir)?);
         }
         if let Some(git) = &spec.git
@@ -794,6 +825,7 @@ mod landlock_rule_tests {
             strict: false,
             proxy_port: None,
             cache_dir: None,
+            project_scope: None,
             strict_read: Vec::new(),
             data_dir: root.join("data"),
         }
@@ -1349,6 +1381,7 @@ mod landlock_rule_tests {
             strict: false,
             proxy_port: None,
             cache_dir: None,
+            project_scope: None,
             strict_read: Vec::new(),
             data_dir: data.clone(),
         };
@@ -1700,6 +1733,7 @@ mod tests {
             strict: false,
             proxy_port: None,
             cache_dir: None,
+            project_scope: None,
             strict_read: Vec::new(),
             data_dir: root.join("data"),
         }
@@ -3000,6 +3034,7 @@ mod tests {
             strict: false,
             proxy_port: None,
             cache_dir: None,
+            project_scope: None,
             strict_read: Vec::new(),
             data_dir: data.clone(),
         };
@@ -3125,6 +3160,7 @@ mod tests {
             strict: false,
             proxy_port: None,
             cache_dir: None,
+            project_scope: None,
             strict_read: Vec::new(),
             data_dir: data,
         };

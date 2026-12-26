@@ -1,5 +1,8 @@
 //! Sandbox de sistema dos workers (EXEC-013, R3).
 
+mod functions;
+pub(crate) use functions::{scope_checks, scope_function};
+
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write;
@@ -404,6 +407,7 @@ pub(crate) fn sandbox_spec_for_worker(input: WorkerSandboxSpecInput<'_>) -> Sand
         strict: false,
         proxy_port: None,
         cache_dir: None,
+        project_scope: None,
         strict_read: Vec::new(),
         data_dir: input.data_dir.to_path_buf(),
     }
