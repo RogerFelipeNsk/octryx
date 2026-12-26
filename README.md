@@ -147,7 +147,7 @@ Build and test the tree with `scripts/check.sh` (format, clippy, tests). From ma
 
 ## Quick start
 
-You can launch a lead with `octryx codex` in a directory containing multiple repositories. Octryx keeps that directory as the workspace and leaves the child repositories’ Git settings alone. Start from the intended repository root for managed worktrees and Git operations.
+For multiple repositories, run `octryx workspace list` in the parent folder, then `octryx workspace init` and `octryx workspace run <project> codex`. Review the generated bases first. See [workspaces and coordinated releases](docs/workspaces.md). An unconfigured parent still supports a plain-folder lead.
 
 From a git repository:
 

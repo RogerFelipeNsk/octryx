@@ -266,6 +266,7 @@ impl SessionService {
             .get_task_state(&task)
             .await?
             .ok_or_else(scope_error)?;
+        entry.verify_project(&state)?;
         let Some(Participant::Agent(owner)) = &state.assignee else {
             return Err(scope_error());
         };

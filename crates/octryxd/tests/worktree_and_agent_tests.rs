@@ -1224,10 +1224,39 @@ async fn profile_model_and_effort_reach_the_harness_command() {
 /// `base_ref` explícito decide de onde o worktree parte; omitido, vale o HEAD do lead.
 #[tokio::test]
 async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
+    check_worktree_base(false).await;
+}
+
+#[tokio::test]
+async fn workspace_binds_task_run_and_worktree_to_selected_project() {
+    check_worktree_base(true).await;
+}
+
+async fn check_worktree_base(multi: bool) {
     tokio::time::timeout(Duration::from_secs(30), async {
         let data_dir = TempDir::new().unwrap();
         let repo_tmp = TempDir::new().unwrap();
-        let repo = repo_tmp.path();
+        let selected = repo_tmp.path().join("web");
+        let repo = if multi {
+            fs::create_dir(&selected).unwrap();
+            let api = repo_tmp.path().join("api");
+            fs::create_dir(&api).unwrap();
+            init_git_repo_with_commit(&api);
+            fs::write(repo_tmp.path().join("octryx.workspace.toml"),"
+[[projects]]
+id='frontend'
+path='web'
+base='main'
+depends_on=['backend']
+[[projects]]
+id='backend'
+path='api'
+base='main'
+").unwrap();
+            selected.as_path()
+        } else {
+            repo_tmp.path()
+        };
         init_git_repo_with_commit(repo);
         let script = repo.join("agent_fake.sh");
         fs::write(
@@ -1264,11 +1293,19 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
         .unwrap();
         let mut rpc = RpcClient::connect(daemon.socket_path()).await;
         let token_path = data_dir.path().join("lead.token");
+        let workdir = if multi {
+            let sub = repo.join("src");
+            fs::create_dir(&sub).unwrap();
+            fs::copy(repo.join("octryx.toml"), sub.join("octryx.toml")).unwrap();
+            sub
+        } else {
+            repo.to_owned()
+        };
         let lead = rpc
             .call(
                 METHOD_SESSION_SPAWN,
                 serde_json::json!({
-                    "profile": "lead", "role": "lead", "workdir": repo,
+                    "profile": "lead", "role": "lead", "workdir": workdir,
                     "session_id": "lead-base",
                     "env": {"PATH": std::env::var("PATH").unwrap_or_default(),
                             "LEAD_TOK_OUT": token_path},
@@ -1279,8 +1316,16 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
         assert!(lead.get("error").is_none(), "{lead:?}");
         let token = wait_for_file(&token_path).await;
 
+        if multi {
+            let status = rpc.call(METHOD_AGENT_STATUS, serde_json::json!({"token":token})).await;
+            assert_eq!(status["result"]["project"],"frontend","{status}");
+            let wrong = rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({"token":token,"task":{
+                "id":"TASK-WRONG","repo":"backend","goal":"g","acceptance":["a"],"allowed_paths":["**"]
+            }})).await;
+            assert_eq!(wrong["error"]["code"],ERR_FORBIDDEN,"{wrong}");
+        }
         let cases = [
-            ("TASK-OMITTED", None, &lead_head),
+            ("TASK-OMITTED", None, if multi { &main_commit } else { &lead_head }),
             ("TASK-MAIN", Some("main"), &main_commit),
             ("TASK-TAG", Some("v1"), &main_commit),
             ("TASK-SHA", Some(main_commit.as_str()), &main_commit),
@@ -1302,6 +1347,12 @@ async fn agent_spawn_starts_worktree_from_explicit_base_ref_only() {
             assert!(created.get("error").is_none(), "{id}: {created:?}");
             // A diferença entre omitido e explícito vem do log de eventos, não da memória.
             daemon.bus().recover_task_projections(true).await.unwrap();
+            if multi {
+                let state = daemon.bus().get_task_state(&TaskId::new(id).unwrap())
+                    .await.unwrap().unwrap();
+                assert_eq!(state.contract.unwrap().repo,"frontend");
+                assert!(!repo_tmp.path().join(".git").exists());
+            }
             let spawned = rpc
                 .call(
                     METHOD_AGENT_SPAWN,

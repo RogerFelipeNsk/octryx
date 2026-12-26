@@ -24,6 +24,7 @@ pub mod service;
 pub mod sessions;
 mod wave;
 mod workflow;
+mod workspace;
 
 pub use daemon::{
     DaemonConfig, DaemonHandle, MAX_UNIX_SOCKET_PATH_BYTES, default_data_dir, start_daemon,
