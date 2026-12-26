@@ -73,7 +73,8 @@ fn two_clients_receive_same_live_bytes_and_late_client_gets_redraw() {
         "sh",
         &[
             "-c",
-            "read _; echo PHASE_ONE; read _; echo PHASE_TWO_LIVE; read _; echo PHASE_THREE",
+            // Não deixe um CRLF da primeira fase pendente ao conectar o terceiro cliente.
+            "read _; printf PHASE_ONE; read _; echo PHASE_TWO_LIVE; read _; echo PHASE_THREE",
         ],
     );
 
