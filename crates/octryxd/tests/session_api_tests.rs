@@ -462,7 +462,8 @@ for raw in sys.stdin:
         sys.stdout.flush()
     elif line == "size":
         sz = shutil.get_terminal_size()
-        sys.stdout.write(f"SIZE={sz.columns}x{sz.lines}\n")
+        # A quebra de linha pode chegar em outro frame antes do EOF de Detach.
+        sys.stdout.write(f"SIZE={sz.columns}x{sz.lines};")
         sys.stdout.flush()
     elif line == "work":
         sys.stdout.write("\x1b]7501;state=working:app=codex\x07WORKING\n")
@@ -556,8 +557,8 @@ env_allow = ["PATH"]
     c2.send(&AttachFrame::Focus).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     c1.send(&AttachFrame::Data(b"size\n".to_vec())).await;
-    c1.collect_data_until(b"SIZE=115x35").await;
-    c2.collect_data_until(b"SIZE=115x35").await;
+    c1.collect_data_until(b"SIZE=115x35;").await;
+    c2.collect_data_until(b"SIZE=115x35;").await;
 
     // Cliente inválido envia frame desconhecido -> só a conexão dele cai; daemon e sessão seguem firmes
     let (_info_bad, mut bad_client) = RpcClient::connect(daemon.socket_path())
