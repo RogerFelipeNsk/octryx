@@ -8,6 +8,7 @@ mod denials;
 pub mod destructive;
 pub mod error;
 mod git_safe;
+mod github;
 pub mod guardrails;
 pub mod landlock;
 mod network;

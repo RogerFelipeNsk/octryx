@@ -1,6 +1,6 @@
 # Sessão real do Claude Code 2.1.329, sanitizada.
 # Prompt "Reply with exactly OK", Stop, e ~60 s depois Notification idle_prompt.
-# Gravada com pty-probe e spikes/harness-probes/common/hook_recorder.py, sem alterar os spikes.
+# Gravada com pty-probe e hooks de teste.
 {"t_ms": 0, "kind": "hook", "data": {"harness": "claude", "name": "SessionStart", "payload": {"session_id": "session-1", "transcript_path": "/work/transcript.jsonl", "cwd": "/work", "scratchpad_dir": "/work/scratch", "hook_event_name": "SessionStart", "source": "startup", "model": "model"}}}
 {"t_ms": 400, "kind": "hook", "data": {"harness": "claude", "name": "UserPromptSubmit", "payload": {"session_id": "session-1", "transcript_path": "/work/transcript.jsonl", "cwd": "/work", "scratchpad_dir": "/work/scratch", "prompt_id": "prompt-1", "permission_mode": "default", "hook_event_name": "UserPromptSubmit", "prompt": "Reply with exactly OK"}}}
 {"t_ms": 3200, "kind": "hook", "data": {"harness": "claude", "name": "Stop", "payload": {"session_id": "session-1", "transcript_path": "/work/transcript.jsonl", "cwd": "/work", "scratchpad_dir": "/work/scratch", "prompt_id": "prompt-1", "permission_mode": "default", "effort": {"level": "high"}, "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "OK", "background_tasks": [], "session_crons": []}}}

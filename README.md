@@ -24,7 +24,7 @@ Octryx is a local orchestration runtime for AI coding agents. You pick any suppo
 It is **vendor-agnostic**. Claude Code, Codex CLI, Antigravity (`agy`) and Kiro CLI have dedicated adapters and can take any role. Other CLIs, such as Cursor's `cursor-agent`, run as workers through the generic PTY adapter.
 
 > [!NOTE]
-> This README describes **what the binary actually does today**. The living design, including the decision log, is in [`docs/architecture.md`](docs/architecture.md). The design docs, plans and reports under [`docs/`](docs/) are written in Portuguese.
+See the [architecture overview](docs/architecture.md) in Portuguese for the main components and their responsibilities.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
 
@@ -42,10 +42,11 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 - [Pause, resume and end](#pause-resume-and-end)
 - [Prefix shortcuts](#prefix-shortcuts)
 - [Command policy and approvals](#command-policy-and-approvals)
+- [GitHub for the lead](#github-for-the-lead)
 - [Inspecting runs](#inspecting-runs)
 - [Diagnosing the environment](#diagnosing-the-environment)
 - [Security model](#security-model)
-- [Project status](#project-status)
+- [Architecture](#architecture)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -392,6 +393,33 @@ octryx policy apply    # asks for confirmation; only works outside agent session
 
 The new values apply to sessions opened afterwards.
 
+## GitHub for the lead
+
+GitHub access starts disabled. In a separate human terminal, use the live lead ID from `octryx sessions` and the repository matching its local `origin`. The daemon needs Git and an authenticated GitHub CLI in a standard system or Homebrew binary directory. Use a GitHub account or credential scoped to the intended repository. Keep tokens out of prompts, project configuration and worker environments.
+
+```sh
+octryx sessions
+octryx github SESSION_ID OWNER/REPO
+octryx approvals
+octryx approve APPROVAL_ID
+# To decline a pending request, use octryx deny APPROVAL_ID
+octryx github SESSION_ID off
+```
+
+The lead can use the MCP tool `github`. Workers and reviewers cannot invoke it. The daemon sends requests to github.com and returns limited structured results. This does not change the client's network sandbox or shell command policy. Treat titles and paths as untrusted data.
+
+| Action | Input and behavior |
+| --- | --- |
+| `prs`, `issues`, `ci` | List up to ten items or pass `number` to select one. For CI this is the workflow run ID. |
+| `logs` | Pass a job ID in `number` for failed steps, available file and line annotations and a link. Raw logs stay on GitHub. |
+| `watch` | Pass a run ID in `number`. The daemon checks once a minute, up to 120 attempts, with one active watch per lead. It sends a terminal result or a notice after repeated errors or timeout. |
+| `push` | Request a fast-forward push of the current committed branch and SHA. Direct pushes to main, master and the default branch are blocked. |
+| `create_pr` | Supply `title` and optional `body`. Push the branch first. The base is the default branch. |
+| `merge` | Supply a PR number. The approved base and head SHA are checked again. Repository protections apply. |
+| `tag`, `release` | Supply `tag` and the full commit SHA in `target`. A release requires an existing matching tag, `title` and optional `body`. Check for automated release workflows before requesting both. |
+
+Every write requires a separate human decision. Inspect the exact repository, action and arguments in `octryx approvals` and review all outgoing commits for secrets before approving. An approval ID indicates a pending request. Wait for the result before requesting another write. GitHub operations have a ten-minute approval window. Revocation cancels pending requests and watches. It cannot undo a request already sent to GitHub. Re-enable access after resuming a session or restarting the daemon.
+
 ## Inspecting runs
 
 ```bash
@@ -409,9 +437,16 @@ octryx runs [--all]
 
 `octryx sessions` includes `warning` when a harness reports an operational problem. A common cause is a global hook resolving an outdated binary earlier in `PATH` (for example, an old `rtk`); `octryx doctor` helps identify missing or duplicate hook commands.
 
-Session metrics include unique and repeated message bodies, retries, empty waits and payload sizes. A pending count or a terminal hint can refer to a message without repeating its body. The lead gets a short approval notice and can fetch details with `read_review`. Use `status(summary=true)` for a compact task summary. See the [delivery guide](docs/plans/executions/022-eventos/plan.md) and [local usage monitor](docs/plans/executions/021-consumo/plan.md) for role totals and quota alerts.
+Session metrics include unique and repeated message bodies, retries, empty waits and payload sizes. A pending count or a terminal hint can refer to a message without repeating its body. The lead gets a short approval notice and can fetch details with `read_review`. Use `status(summary=true)` for a compact task summary.
 
 The installed CLI includes the monitor. Only this command requires Python 3. Run `octryx consumo onda --vigiar` from a Codex session, or supply the lead JSONL with `--sessao FILE`. Include separate sessions with `--worker FILE` and `--revisor FILE`. The monitor prints changes to the terminal at 30%, 20% and 10% remaining quota. Add `--continuo` to keep monitoring after 10%.
+
+```sh
+octryx consumo onda --sessao lead.jsonl --worker worker.jsonl --revisor review.jsonl
+octryx consumo onda --sessao lead.jsonl --sem-telemetria worker claude
+```
+
+Pass one file per session, including failed attempts. Use `--agregado` if the lead already accounts for its children. Mark participants without compatible telemetry with `--sem-telemetria ROLE CLIENT`. The report shows coverage and cached input separately. Account quotas can include other sessions. Local token counts and message sizes cannot establish billed cost.
 
 ## Diagnosing the environment
 
@@ -598,25 +633,7 @@ For Codex and Claude sessions, Octryx can deliver the pause instruction during a
 
 Agent output that flows to another agent is untrusted input. Prompt injection is part of the threat model; the reviewer is anchored on the contract and the diff, not on the worker's narrative.
 
-## Project status
-
-| Phase | What shipped |
-| --- | --- |
-| 0 — Discovery | Harness matrix for Claude Code, Codex, Antigravity ([`docs/research/`](docs/research/)) |
-| 1 — Core | Task state machine, embedded SQLite event bus, `octryxd`, `octryx` CLI ([report](docs/reports/fase-1-core-bus.md)) |
-| 2 — Sessions | PTY sessions, adapters, attach, hooks, startup dialogs ([report](docs/reports/fase-2c-fechamento.md)) |
-| 3 — Communication | MCP server, inbox/ask/reply, `/dispatch`, managed worktrees ([report](docs/reports/fase-3-comunicacao.md)) |
-| 4a — Cycle | Commit → checks → oneshot review → approved / changes / escalated ([report](docs/reports/fase-4a-ciclo.md)) |
-| 4b — Pause | Pause, checkpoint, resume (including another lead harness), end, crash recovery ([report](docs/reports/fase-4b-pausa.md)) |
-| Post-v1 — Codex lead | Codex lead sandbox, MCP tools without approval prompts in Codex, pause instruction delivered mid-turn ([report](docs/reports/exec-010-codex-lead.md)) |
-| Post-v1 — Robustness | Harness versions revalidated, `octryx task resume` with worker reassignment, trust cleanup after a daemon crash, repeatable real pause/resume script ([report](docs/reports/exec-011-robustez.md)) |
-| Post-v1 — Real-validation findings | `octryx doctor`, broken global hook warning, folder trust kept for the whole run, `run_id` in the MCP `status` tool ([report](docs/reports/exec-012-achados.md)) |
-| Post-v1 — OS sandbox | macOS Seatbelt for workers, oneshot review and checks, validated with the four harnesses ([report](docs/reports/exec-013-sandbox.md)) |
-| Post-v1 — Kiro CLI | Kiro as lead, worker and reviewer with `[policy]`, OS sandbox and native resume; agy MCP tools fixed; Codex workers never wait for approval inside the sandbox ([report](docs/reports/exec-014-kiro.md)) |
-| Post-v1 — Linux | Portable test suite in a Linux container and a Landlock sandbox for workers, oneshot review and checks; real harnesses not yet validated on Linux ([report](docs/reports/exec-015-linux.md)) |
-| Next | Tauri desktop app (phase 5). See the [roadmap](docs/architecture.md#19-roadmap-e-critérios-de-saída) |
-
-**v1 is complete** with EXEC-009: Control API caller identification, the human approval queue wired end-to-end, a git ref guard on managed worktrees, the `Ctrl-] a/e/t` shortcuts, and this README ([report](docs/reports/v1-fechamento.md)).
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -636,7 +653,9 @@ Code lives under [`crates/`](crates/): `octryx-core`, `octryx-bus`, `octryx-pty`
 
 ## Contributing
 
-For compact validation output, use `scripts/check-resumido.sh local`, `linux` or `dados`. Each check keeps a private local log and returns its original exit status. The [EXEC-021 guide](docs/plans/executions/021-consumo/plan.md) covers optional local Codex usage measurements, quota alerts and comparisons across matched tasks. CI uses synthetic data.
+For compact validation output, use `scripts/check-resumido.sh local`, `linux` or `dados`. Each check keeps a private local log and returns its original exit status. CI uses synthetic data.
+
+Run `scripts/check-sensitive.sh` after staging and **before pushing**. Use `--all` to check the entire Git index. Both modes read the exact staged bytes even when local edits differ. The scan covers common credential formats, user paths and private artifacts. Review the diff too, especially images and test fixtures. Keep plans, execution reports, transcripts, database backups and logs local. If a secret was published, revoke it immediately and follow [SECURITY.md](SECURITY.md). Removing a file from a new commit leaves earlier copies in Git history.
 
 Useful work right now: adapters as harnesses change, deterministic tests, threat-model gaps, and Linux validation. Before opening a pull request, run `scripts/check.sh` and `scripts/check-sensitive.sh --all` (secret and personal-data scan). Tests never call real harnesses; the real-session driver and its fake-harness self-test are documented in [`scripts/real/`](scripts/real/README.md). Open an issue to start a discussion.
 

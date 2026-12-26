@@ -1,6 +1,6 @@
 # Telas de inicialização (TASK-B1)
 
-Capturadas com `pty-probe` (`spikes/pty-lab`, sem alterá-lo) em pastas temporárias. Sanitizadas: caminhos de usuário, e-mail e workdirs de probe viraram `/tmp/project` e `user@example.com`.
+Capturadas com `pty-probe` em pastas temporárias. Sanitizadas: caminhos de usuário, e-mail e workdirs de probe viraram `/tmp/project` e `user@example.com`.
 
 | Arquivo | Harness | Modal |
 | --- | --- | --- |

@@ -72,6 +72,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Autoriza a integração GitHub para um lead ativo ou revoga com off.
+    Github {
+        /// Identificador da sessão do lead.
+        session_id: String,
+        /// Dono/repositório do origin no github.com, ou off.
+        repo: String,
+    },
     /// Mede consumo local do Codex e compara ondas (requer Python 3).
     #[command(disable_help_flag = true)]
     Consumo {
@@ -778,6 +785,19 @@ async fn main() -> Result<()> {
                     eprintln!("aviso: {warning}");
                 }
             }
+        }
+        Commands::Github { session_id, repo } => {
+            let params = octryx_core::api::GithubEnableParams {
+                session_id: SessionId::new(session_id)?,
+                repo,
+            };
+            let res = client
+                .call(
+                    octryx_core::api::METHOD_GITHUB_ENABLE,
+                    serde_json::to_value(params)?,
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Sessions { all, action } => match action {
             Some(SessionsAction::Metrics { id }) => {

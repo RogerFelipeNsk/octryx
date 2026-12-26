@@ -102,35 +102,9 @@ Um evento por linha, JSON. Linhas vazias e comentários `#` são ignorados. A or
 
 Fixtures de sessões reais ficam em `fixtures/<harness>/`. O sintético `fixtures/pty-generic/idle-busy-idle.jsonl` cobre `Idle → Busy → Idle` com prompt `(?m)\$$` e silêncio de 1000 ms. Telas de modal de inicialização (D27), capturadas com `pty-probe` e sanitizadas, ficam em `fixtures/startup/`.
 
-## Como gravar um fixture
+## Como preparar uma fixture
 
-Os spikes da Fase 0 não devem ser alterados. Rode-os de fora e converta a saída para o JSONL acima. Sanitize antes de versionar: e-mail, plano, caminhos com nome de usuário, ids de conta. `scripts/check-sensitive.sh` é obrigatório no commit.
-
-1. **Tela, saída e silêncio** com `pty-probe` (a partir da raiz do repositório):
-
-   ```bash
-   cargo run --manifest-path spikes/pty-lab/Cargo.toml --bin pty-probe -- run \
-     --cols 120 --rows 40 \
-     --script spikes/harness-probes/<harness>/probe-pty.probe \
-     --out /tmp/octryx-fixture-<harness> \
-     -- <comando do harness, sem auto-aprovação total>
-   ```
-
-   No diretório `--out`:
-
-   - `raw.log`: bytes do PTY. Sequências `ESC ] <code> ; <data>` terminadas em BEL ou ST viram eventos `osc` (no Codex, `code` 7501).
-   - `timeline.jsonl`: cada linha `kind: output` vira `output` com o campo `preview` (o log corta em 200 caracteres; se precisar do texto inteiro, recorte de `raw.log`). Cada `kind: idle` vira `silence` com `data.ms` = `idle_ms`. Cada `kind: exit` vira `exit` com `exit_code`.
-   - `<nome>.txt`: snapshots de tela viram `screen` (`text` = conteúdo do arquivo, `cursor` se o roteiro o tiver deixado óbvio).
-
-2. **Hooks** com `spikes/harness-probes/common/hook_recorder.py`, apontando o comando do hook para um log fora do spike, por exemplo `/tmp/octryx-hooks.jsonl`. Cada linha do recorder tem `hook_event` e `payload`. Vira:
-
-   ```json
-   {"t_ms":0,"kind":"hook","data":{"harness":"<harness>","name":"<hook_event>","payload":{}}}
-   ```
-
-   Não copie `octryx_env` se houver token. Troque `cwd`, `transcript_path` e ids de conta por placeholders (`/work`, `session-1`).
-
-3. Ordene os eventos pelo tempo, grave `fixtures/<harness>/<cena>.jsonl` e confira com `replay` que a sequência é `Idle`, prompt → `Busy` → `Idle`, permissão → `NeedsAttention`, fim → `Exited`.
+Crie uma sequência sintética no formato JSONL acima com as transições relevantes. Use identificadores fictícios e caminhos temporários. Não registre sessões reais, credenciais ou logs brutos. Revise o conteúdo e execute `scripts/check-sensitive.sh` após adicionar o arquivo ao índice.
 
 ## Testes
 

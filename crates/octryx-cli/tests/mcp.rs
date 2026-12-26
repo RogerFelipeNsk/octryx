@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use octryx_core::SessionRole;
 use octryx_core::api::{
-    ERR_FORBIDDEN, ERR_GUARDRAIL, METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK,
-    METHOD_AGENT_REVIEW, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE,
-    METHOD_AGENT_WHOAMI, METHOD_EVENTS_WAIT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY,
-    METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_TASK_SIGNAL, tools,
-    tools_for_role,
+    ERR_FORBIDDEN, ERR_GUARDRAIL, METHOD_AGENT_GITHUB, METHOD_AGENT_HANDOFF_DONE,
+    METHOD_AGENT_PLAYBOOK, METHOD_AGENT_REVIEW, METHOD_AGENT_SPAWN, METHOD_AGENT_STATUS,
+    METHOD_AGENT_TASK_CREATE, METHOD_AGENT_WHOAMI, METHOD_EVENTS_WAIT, METHOD_INBOX_ACK,
+    METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_LIST,
+    METHOD_RUN_PAUSE, METHOD_TASK_SIGNAL, tools, tools_for_role,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -174,6 +174,11 @@ fn dispatch_daemon(method: &str, params: &Value) -> (bool, Value) {
             true,
             json!({"items": [], "unread": 1, "timed_out": method == METHOD_EVENTS_WAIT}),
         ),
+        METHOD_AGENT_GITHUB if role_for_token(token) != Some(SessionRole::Lead) => (
+            false,
+            json!({"code": ERR_FORBIDDEN, "message": "GitHub exige lead"}),
+        ),
+        METHOD_AGENT_GITHUB => (true, json!({"action":params["action"]})),
         METHOD_AGENT_REVIEW => (true, json!({"untrusted_review_json":"abc","next_offset":6})),
         METHOD_AGENT_TASK_CREATE => {
             if role_for_token(token) != Some(SessionRole::Lead) {
@@ -357,6 +362,56 @@ fn tool_text(resp: &Value) -> Value {
 }
 
 #[test]
+fn github_routes_lead_without_overrides_or_credentials() {
+    let daemon = FakeDaemon::start();
+    let mut lead = McpProc::start(daemon.data_dir(), Some("tok-lead"));
+    lead.handshake();
+    let list = lead.request("tools/list", json!({}));
+    let schema = &list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == tools::GITHUB)
+        .unwrap()["inputSchema"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+    for args in [
+        json!({"action":"watch","number":27}),
+        json!({"action":"create_pr","title":"Test","body":"Body"}),
+        json!({"action":"release","title":"Test","body":"Body","tag":"v1.2.3","target":"a".repeat(40)}),
+    ] {
+        let result = lead.request("tools/call", json!({"name":tools::GITHUB,"arguments":args}));
+        assert_eq!(tool_text(&result)["action"], args["action"]);
+        let mut expected = args;
+        expected["token"] = json!("tok-lead");
+        assert!(
+            daemon
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&(METHOD_AGENT_GITHUB.into(), expected))
+        );
+    }
+    let before = daemon.calls.lock().unwrap().len();
+    for args in [
+        json!({"action":"enable"}),
+        json!({"action":"prs","repo":"other/project"}),
+        json!({"action":"issues","token":"tok-worker"}),
+        json!({"action":"push","approved":true}),
+    ] {
+        let result = lead.request("tools/call", json!({"name":tools::GITHUB,"arguments":args}));
+        assert_eq!(result["result"]["isError"], true);
+    }
+    assert_eq!(daemon.calls.lock().unwrap().len(), before);
+}
+
+#[test]
 fn handshake_list_call_and_errors_by_role() {
     let daemon = FakeDaemon::start();
 
@@ -467,6 +522,12 @@ fn handshake_list_call_and_errors_by_role() {
     assert!(!worker_tools.contains(&tools::GET_PLAYBOOK.to_string()));
     assert!(!worker_tools.contains(&tools::SPAWN_AGENT.to_string()));
     assert!(!worker_tools.contains(&tools::READ_REVIEW.to_string()));
+    assert!(!worker_tools.contains(&tools::GITHUB.to_string()));
+    let forbidden_github = worker.request(
+        "tools/call",
+        json!({"name":tools::GITHUB,"arguments":{"action":"prs"}}),
+    );
+    assert_eq!(tool_text(&forbidden_github)["code"], ERR_FORBIDDEN);
     assert!(!worker_tools.contains(&tools::CREATE_TASK.to_string()));
     assert!(!worker_tools.contains(&tools::UPDATE_TASK_BASE.to_string()));
     assert!(worker_tools.contains(&tools::ASK.to_string()));
