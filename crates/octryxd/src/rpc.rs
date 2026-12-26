@@ -9,7 +9,7 @@ use octryx_core::api::{
     AgentGithubParams, AgentReviewParams, AgentSpawnParams, AgentStatusParams,
     AgentTaskCreateParams, AgentTaskUpdateBaseParams, ApprovalDecideParams, AttachFrame,
     CleanApplyParams, ERR_FORBIDDEN, EventsWaitParams, GithubEnableParams, HandoffDoneParams,
-    HookReportParams, InboxAckParams, InboxReadParams, METHOD_AGENT_GITHUB,
+    HookReportParams, InboxAckParams, InboxReadParams, METHOD_AGENT_FLOW, METHOD_AGENT_GITHUB,
     METHOD_AGENT_HANDOFF_DONE, METHOD_AGENT_PLAYBOOK, METHOD_AGENT_REVIEW, METHOD_AGENT_SPAWN,
     METHOD_AGENT_STATUS, METHOD_AGENT_TASK_CREATE, METHOD_AGENT_TASK_UPDATE_BASE,
     METHOD_AGENT_WHOAMI, METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_CLEAN_APPLY,
@@ -849,12 +849,43 @@ async fn dispatch_session_unary(
                 }
             }
         }
+        METHOD_AGENT_FLOW => {
+            let params: octryx_core::api::AgentFlowParams = match parse_params(raw_params) {
+                Ok(p) => p,
+                Err((code, msg)) => return Some(err_response(id, code, msg, None)),
+            };
+            match ctx
+                .sessions
+                .audit_tool(
+                    &params.token,
+                    "flow",
+                    &params.action,
+                    ctx.sessions.agent_flow(params.clone()),
+                )
+                .await
+            {
+                Ok(res) => serialize_ok(id, &res),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
         METHOD_AGENT_GITHUB => {
             let params: AgentGithubParams = match parse_params(raw_params) {
                 Ok(p) => p,
                 Err((code, msg)) => return Some(err_response(id, code, msg, None)),
             };
-            match ctx.sessions.agent_github(params).await {
+            match ctx
+                .sessions
+                .audit_tool(
+                    &params.token,
+                    "github",
+                    &params.action,
+                    ctx.sessions.agent_github(params.clone()),
+                )
+                .await
+            {
                 Ok(res) => serialize_ok(id, &res),
                 Err(err) => {
                     let (code, msg, data) = err.to_rpc();
@@ -1361,6 +1392,7 @@ mod tests {
             (METHOD_AGENT_TASK_CREATE, MethodClass::Agent),
             (METHOD_AGENT_TASK_UPDATE_BASE, MethodClass::Agent),
             (METHOD_AGENT_SPAWN, MethodClass::Agent),
+            (METHOD_AGENT_FLOW, MethodClass::Agent),
             (METHOD_AGENT_GITHUB, MethodClass::Agent),
             (METHOD_AGENT_REVIEW, MethodClass::Agent),
             (METHOD_AGENT_STATUS, MethodClass::Agent),
@@ -1432,6 +1464,7 @@ mod tests {
                 "METHOD_AGENT_TASK_CREATE" => Some(METHOD_AGENT_TASK_CREATE),
                 "METHOD_AGENT_TASK_UPDATE_BASE" => Some(METHOD_AGENT_TASK_UPDATE_BASE),
                 "METHOD_AGENT_SPAWN" => Some(METHOD_AGENT_SPAWN),
+                "METHOD_AGENT_FLOW" => Some(METHOD_AGENT_FLOW),
                 "METHOD_AGENT_GITHUB" => Some(METHOD_AGENT_GITHUB),
                 "METHOD_AGENT_REVIEW" => Some(METHOD_AGENT_REVIEW),
                 "METHOD_AGENT_STATUS" => Some(METHOD_AGENT_STATUS),

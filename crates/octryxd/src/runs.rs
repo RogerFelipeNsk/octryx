@@ -38,8 +38,8 @@ use crate::cycle::{
 use crate::guardrails::TaskEpochHistory;
 use crate::service::CoreService;
 use crate::sessions::{
-    ActiveCycleJob, SessionEntry, SessionError, SessionService, ensure_role_allows,
-    inbox_consumer_name, load_session_config,
+    ActiveCycleJob, SessionEntry, SessionError, SessionService, inbox_consumer_name,
+    load_session_config,
 };
 
 /// Payload de `runs.<run>.started`.
@@ -754,6 +754,9 @@ pub(crate) fn aplicar_config_protegida(
     mut atual: octryx_core::config::OctryxConfig,
     snapshot: &octryx_core::config::OctryxConfig,
 ) -> octryx_core::config::OctryxConfig {
+    atual.workflow = snapshot.workflow.clone();
+    atual.workflows = snapshot.workflows.clone();
+    atual.functions = snapshot.functions.clone();
     atual.policy = snapshot.policy.clone();
     atual.notify = snapshot.notify.clone();
     atual.agents = snapshot.agents.clone();
@@ -1337,7 +1340,7 @@ impl SessionService {
         params: TokenParams,
     ) -> Result<PlaybookResult, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, tools::GET_PLAYBOOK)?;
+        entry.ensure_tool(tools::GET_PLAYBOOK)?;
 
         let (cfg, snapshot, current) = if let Some(ref run_id) = entry.run_id {
             self.ensure_runs_loaded().await?;
@@ -1535,7 +1538,7 @@ impl SessionService {
     /// `agent.handoff_done`: confirma que a sessão gravou o handoff durante a pausa.
     pub async fn handoff_done(&self, params: HandoffDoneParams) -> Result<Value, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, tools::HANDOFF_DONE)?;
+        entry.ensure_tool(tools::HANDOFF_DONE)?;
         let normalized = validate_handoff_path(&params.path)?;
         entry.set_handoff_path(normalized.clone());
         let unread = self
@@ -1560,7 +1563,7 @@ impl SessionService {
 
         let (run_id, async_from_token) = if let Some(ref token) = params.token {
             let entry = self.authenticate(token)?;
-            ensure_role_allows(entry.role, tools::PAUSE_RUN)?;
+            entry.ensure_tool(tools::PAUSE_RUN)?;
             let Some(ref lead_run_id) = entry.run_id else {
                 return Err(SessionError::InvalidParams(
                     "sessão lead não possui run associada".to_string(),
@@ -1856,6 +1859,12 @@ impl SessionService {
             pending_inbox.insert(meta.session_id.as_str().to_string(), pending_count);
 
             let ms = ManifestSession {
+                function: self
+                    .inner
+                    .bus
+                    .get_session(&meta.session_id)
+                    .await?
+                    .and_then(|s| s.function),
                 session_id: meta.session_id,
                 profile: meta.profile,
                 role: meta.role,
@@ -2213,6 +2222,12 @@ impl SessionService {
                 .map_err(|err| SessionError::SpawnFailed(format!("falha em snapshot: {err}")))??;
 
                 let ms = ManifestSession {
+                    function: self
+                        .inner
+                        .bus
+                        .get_session(&meta.session_id)
+                        .await?
+                        .and_then(|s| s.function),
                     session_id: meta.session_id,
                     profile: meta.profile,
                     role: meta.role,
@@ -2473,6 +2488,7 @@ impl SessionService {
             Some(params.run_id.clone()),
             lead_native_override,
             None,
+            manifest.lead.function.clone(),
         )
         .await?;
 
@@ -2567,6 +2583,7 @@ impl SessionService {
                 Some(params.run_id.clone()),
                 worker_native_override,
                 None,
+                ws.function.clone(),
             )
             .await?;
 
@@ -2830,7 +2847,7 @@ impl SessionService {
 
         let run_id = if let Some(ref token) = params.token {
             let entry = self.authenticate(token)?;
-            ensure_role_allows(entry.role, tools::END_RUN)?;
+            entry.ensure_tool(tools::END_RUN)?;
             let Some(ref lead_run_id) = entry.run_id else {
                 return Err(SessionError::InvalidParams(
                     "sessão lead não possui run associada".to_string(),

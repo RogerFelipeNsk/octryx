@@ -7,6 +7,7 @@ pub mod daemon;
 mod denials;
 pub mod destructive;
 pub mod error;
+mod flow_commands;
 mod git_safe;
 mod github;
 pub mod guardrails;
@@ -22,6 +23,7 @@ pub mod security;
 pub mod service;
 pub mod sessions;
 mod wave;
+mod workflow;
 
 pub use daemon::{
     DaemonConfig, DaemonHandle, MAX_UNIX_SOCKET_PATH_BYTES, default_data_dir, start_daemon,

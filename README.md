@@ -186,6 +186,8 @@ Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx
 
 ## Configuration
 
+See [role-based workflows](docs/workflows.md) for optional delegation rules, project scopes and approval requirements.
+
 Run `octryx setup` to choose roles, models, limits and notifications. It writes `~/.config/octryx/config.toml`. Use `octryx setup --project` for the current project. Setup checks the executable paths and runs diagnostics without launching clients, checking login or requesting Keychain access. Changes to an existing file create a private backup alongside it. Keep those backups out of version control.
 
 ```sh

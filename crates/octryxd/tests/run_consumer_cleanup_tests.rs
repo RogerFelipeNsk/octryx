@@ -423,6 +423,7 @@ async fn seed_ended_and_paused_runs(
         reason: PauseReason::UserPause,
         clean: true,
         lead: ManifestSession {
+            function: None,
             session_id: p_lead1.clone(),
             profile: "lead".to_string(),
             role: SessionRole::Lead,
@@ -435,6 +436,7 @@ async fn seed_ended_and_paused_runs(
             last_state: SessionState::Idle,
         },
         sessions: vec![ManifestSession {
+            function: None,
             session_id: p_worker1.clone(),
             profile: "worker".to_string(),
             role: SessionRole::Worker,

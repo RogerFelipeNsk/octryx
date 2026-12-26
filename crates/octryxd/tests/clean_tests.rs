@@ -134,6 +134,8 @@ async fn publish_session(
     let tid = task_id.map(|t| TaskId::new(t).unwrap());
     let now = Utc::now();
     let info = SessionInfo {
+        function: None,
+        permissions: vec![],
         session_id: sid.clone(),
         profile: "generic".to_string(),
         adapter: "pty-generic".to_string(),
@@ -186,6 +188,7 @@ fn manifest_for(run_id: &str, lead_id: &str, worker_id: &str, wt: &Path) -> Chec
         reason: PauseReason::UserPause,
         clean: true,
         lead: ManifestSession {
+            function: None,
             session_id: lead_sid,
             profile: "generic".to_string(),
             role: SessionRole::Lead,
@@ -198,6 +201,7 @@ fn manifest_for(run_id: &str, lead_id: &str, worker_id: &str, wt: &Path) -> Chec
             last_state: SessionState::Exited { code: Some(0) },
         },
         sessions: vec![ManifestSession {
+            function: None,
             session_id: worker_sid,
             profile: "generic".to_string(),
             role: SessionRole::Worker,
@@ -521,6 +525,7 @@ env_allow = ["PATH", "TOK_OUT"]
         .call(
             METHOD_AGENT_SPAWN,
             serde_json::to_value(AgentSpawnParams {
+                function: None,
                 token: lead_token,
                 profile: Some("quick_exit".to_string()),
                 task_id: None,

@@ -829,6 +829,30 @@ fn is_command_tool(lower: &str) -> bool {
     )
 }
 
+/// O hook é uma segunda barreira para clientes que o emitem. Operações
+/// privilegiadas passam por RPC tipado mesmo quando o papel pode publicá-las.
+pub(crate) fn function_tool_denial(
+    function: &octryx_core::config::FunctionConfig,
+    payload: &Value,
+) -> Option<HookDecision> {
+    let (tool, input) = extract_tool_and_input(payload);
+    let lower = tool.to_ascii_lowercase();
+    let allowed = if let Some(call) = parse_mcp_call(&tool, input) {
+        call.is_own()
+    } else if is_write_tool(&lower) || matches!(lower.as_str(), "fs_write" | "str_replace") {
+        function.permits("contract.write")
+    } else if is_file_tool(&lower) {
+        function.permits("project.read") || function.permits("snapshot.read")
+    } else {
+        false
+    };
+    (!allowed).then(|| HookDecision {
+        action: HookAction::Deny,
+        reason: "ferramenta fora das permissões da função; use operações tipadas do Octryx".into(),
+        rule: Some("function_scope".into()),
+    })
+}
+
 /// Ferramenta que a política cobre (comando, escrita e MCP de terceiros). Leitura de arquivo,
 /// MCP do Octryx e as demais ferramentas ficam de fora: não contam nem são paradas.
 pub(crate) fn is_policy_covered_tool(payload: &Value) -> bool {

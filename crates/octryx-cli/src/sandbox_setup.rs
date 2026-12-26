@@ -435,6 +435,7 @@ async fn check(project: &Project, cfg: &OctryxConfig, checks: &Checks) -> Result
         strict: true,
         proxy_port: None,
         cache_dir: Some(scratch.clone()),
+        project_scope: None,
         strict_read,
     };
     let wrapper = || -> Result<_> {

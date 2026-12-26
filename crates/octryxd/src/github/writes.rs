@@ -38,7 +38,7 @@ pub(super) enum Operation {
     },
 }
 
-fn hash(s: &str) -> Result<String> {
+pub(super) fn hash(s: &str) -> Result<String> {
     if s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
         Ok(s.to_ascii_lowercase())
     } else {
@@ -46,7 +46,7 @@ fn hash(s: &str) -> Result<String> {
     }
 }
 
-fn reference(name: &str) -> Result<String> {
+pub(super) fn reference(name: &str) -> Result<String> {
     if name.len() > 128
         || name.starts_with('-')
         || name.contains("..")
@@ -62,7 +62,7 @@ fn reference(name: &str) -> Result<String> {
     Ok(name.into())
 }
 
-fn safe(text: &str) -> bool {
+pub(super) fn safe(text: &str) -> bool {
     !text.chars().any(|c| {
         (c.is_control() && c != '\n') || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
     }) && octryx_checks::sanitize_text(text) == text
@@ -86,7 +86,7 @@ fn description(p: &Request) -> Result<(String, String)> {
     Ok((title.into(), body.into()))
 }
 
-async fn local(dir: &Path) -> Result<(String, String)> {
+pub(super) async fn local(dir: &Path) -> Result<(String, String)> {
     let branch = git(dir, &["symbolic-ref", "--short", "HEAD"]).await?;
     let sha = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
     Ok((reference(&branch)?, hash(&sha)?))

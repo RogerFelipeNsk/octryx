@@ -38,6 +38,7 @@ impl SessionService {
     ) -> Result<StatusWithSummary, SessionError> {
         if params.summary {
             let entry = self.authenticate(&params.token)?;
+            entry.ensure_tool(octryx_core::api::tools::STATUS)?;
             let run = entry
                 .run_id
                 .as_ref()

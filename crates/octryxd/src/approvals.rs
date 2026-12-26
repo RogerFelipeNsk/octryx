@@ -383,6 +383,7 @@ impl SessionService {
             && late_decision
             && !taken.denial_stop
             && taken.request.tool != "octryx:github"
+            && taken.request.tool != "octryx:deploy"
         {
             self.inner.approvals.insert_grant(
                 ApprovalGrant {
@@ -700,6 +701,37 @@ impl SessionService {
             .await
     }
 
+    pub(crate) async fn request_deploy(
+        &self,
+        entry: &crate::sessions::SessionEntry,
+        action: &str,
+        sha: String,
+    ) -> Result<Option<(String, oneshot::Receiver<ApprovalOutcome>)>, SessionError> {
+        let requested_at = self.inner.clock.now();
+        let req = ApprovalRequest {
+            approval_id: format!("apr-{}", Uuid::new_v4().simple()),
+            session_id: entry.id.clone(),
+            role: entry.role,
+            task_id: None,
+            tool: "octryx:deploy".into(),
+            summary: format!("Autorizar {action} no commit {sha}?"),
+            command: format!("{action} {sha}"),
+            command_truncated: false,
+            workdir: entry.spec.workdir.display().to_string(),
+            rule: Some("deploy".into()),
+            targets: vec![sha],
+            requested_at,
+            expires_at: requested_at + ChronoDuration::minutes(10),
+            waiting_decision: true,
+        };
+        self.request_external(req, entry.run_id.as_ref(), &entry.notify)
+            .await
+    }
+
+    pub(crate) async fn cancel_deploy(&self, id: &str) {
+        self.cancel_external(id, "autorização de deploy encerrada")
+            .await;
+    }
     async fn request_external(
         &self,
         req: ApprovalRequest,

@@ -18,6 +18,8 @@ fn ts(offset_ms: i64) -> chrono::DateTime<Utc> {
 
 fn make_session_info(id: &str, started_ms: i64) -> SessionInfo {
     SessionInfo {
+        function: None,
+        permissions: vec![],
         session_id: SessionId::new(id).unwrap(),
         profile: "codex".to_string(),
         adapter: "codex".to_string(),

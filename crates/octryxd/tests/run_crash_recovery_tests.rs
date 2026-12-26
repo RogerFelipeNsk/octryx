@@ -662,6 +662,8 @@ env_allow = ["PATH", "LEAD_TOK_OUT"]
             let bus = SqliteBus::open(&db_path).unwrap();
             let spawned = AgentSpawnedPayload {
                 session: SessionInfo {
+                    function: None,
+                    permissions: vec![],
                     session_id: lead_sid.clone(),
                     profile: "lead_fake".to_string(),
                     adapter: "claude-code".to_string(),

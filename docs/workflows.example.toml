@@ -1,0 +1,80 @@
+# Merge these sections into ~/.config/octryx/config.toml after review.
+# Activate in the project's octryx.toml by adding this at the top level
+# before the first table
+# workflow = "entrega"
+#
+# Keep the global policy and the registered commands under human control.
+# Adapt the strict sandbox to the local clients before launching them.
+# The example checks and deployment commands only print a dry-run message.
+
+[policy]
+lead_sandbox = "os"
+worker_sandbox = "os"
+# Using the OS sandbox avoids nested Codex sandboxes. This setting also
+# affects other Codex leads that inherit the same global policy.
+codex_lead_sandbox = "none"
+checks_network = "deny"
+
+[sandbox.strict]
+# Add only indispensable client libraries and individual auth files.
+# Never grant the whole project, home directory or Git metadata here.
+read = []
+write = []
+# Add the API hosts required by the configured clients.
+domains = []
+
+[workflows.entrega]
+lead = "coordenador"
+roles = ["implementacao", "testes", "revisao", "gitflow", "publicacao"]
+default = "deny"
+
+[functions.coordenador]
+role = "lead"
+profile = "codex"
+allow = ["task.create", "agent.delegate", "message", "status", "review.summary", "playbook.read", "run.pause"]
+delegate = ["implementacao", "testes", "gitflow", "publicacao"]
+
+[functions.implementacao]
+role = "implementation"
+profile = "codex"
+allow = ["message", "project.read", "contract.write", "patch.submit"]
+read = ["src", "tests", "docs"]
+write = ["src", "tests"]
+
+[functions.testes]
+role = "qa"
+profile = "kiro"
+allow = ["message", "checks.run", "checks.report", "project.read"]
+read = ["src", "tests"]
+checks = ["unit", "lint"]
+
+[functions.testes.commands]
+unit = ["/bin/echo", "Dry run for unit tests"]
+lint = ["/bin/echo", "Dry run for lint"]
+
+[functions.revisao]
+role = "reviewer"
+profile = "claude"
+allow = ["snapshot.read", "diff.read", "review.submit"]
+read = ["src", "tests", "docs", "Cargo.toml", "Cargo.lock"]
+
+[functions.gitflow]
+role = "gitflow"
+profile = "codex"
+allow = ["message", "project.read", "git.status", "git.diff", "git.log", "patch.apply", "git.commit", "github.prs", "github.issues", "github.ci", "github.watch", "github.logs"]
+read = ["src", "tests", "docs"]
+write = ["src", "tests"]
+ask = ["github.push", "github.create_pr"]
+branches = ["octryx/*"]
+require = ["checks.passed", "review.approved", "same_sha"]
+
+[functions.publicacao]
+role = "release"
+profile = "codex"
+allow = ["message", "github.ci", "github.watch", "artifact.verify"]
+ask = ["github.merge", "github.tag", "github.release", "deploy.staging", "deploy.production"]
+require = ["checks.passed", "review.approved", "ci.success", "same_sha"]
+
+[functions.publicacao.commands]
+"deploy.staging" = ["/bin/echo", "Dry run for staging"]
+"deploy.production" = ["/bin/echo", "Dry run for production"]

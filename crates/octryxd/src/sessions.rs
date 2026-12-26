@@ -242,6 +242,9 @@ pub(crate) struct ActiveCycleJob {
 }
 
 pub(crate) struct SessionEntry {
+    pub(crate) function: Option<String>,
+    pub(crate) flow_patch: tokio::sync::Mutex<Option<crate::github::Patch>>,
+    pub(crate) flow_busy: Arc<tokio::sync::Semaphore>,
     runtime: Mutex<Option<crate::network::Runtime>>,
     pub(crate) id: SessionId,
     pub(crate) role: SessionRole,
@@ -923,7 +926,7 @@ impl SessionService {
         &self,
         params: SessionSpawnParams,
     ) -> Result<SessionSpawnResult, SessionError> {
-        self.spawn_inner(params, None, None, None, None, None, None, None, None)
+        self.spawn_inner(params, None, None, None, None, None, None, None, None, None)
             .await
     }
 
@@ -938,6 +941,7 @@ impl SessionService {
             params,
             None,
             Some(detector),
+            None,
             None,
             None,
             None,
@@ -966,6 +970,7 @@ impl SessionService {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -980,6 +985,7 @@ impl SessionService {
         self.spawn_inner(
             params,
             Some(adapter),
+            None,
             None,
             None,
             None,
@@ -1004,6 +1010,7 @@ impl SessionService {
         native_session_id_override: Option<String>,
         // Base de um worktree recém-criado, ainda não registrada na task.
         new_base_commit: Option<&str>,
+        requested_function: Option<String>,
     ) -> Result<SessionSpawnResult, SessionError> {
         if params.cols == 0 || params.rows == 0 {
             return Err(SessionError::SpawnFailed(format!(
@@ -1063,6 +1070,21 @@ impl SessionService {
         } else {
             config
         };
+        let function = crate::workflow::bind_function(
+            &config,
+            &params.profile,
+            params.role,
+            requested_function.as_deref(),
+            params.managed_worktree,
+        )?;
+        let initial_prompt = initial_prompt.map(|prompt| {
+            if let Some(name) = function.as_deref() {
+                let permissions = crate::workflow::describe(&config, Some(name)).join(" | ");
+                format!("Octryx function {name} ({permissions}). Use only granted actions. Delegate with spawn_agent(function, task_id, prompt) only when granted.\n{prompt}")
+            } else {
+                prompt
+            }
+        });
         let command_policy =
             CommandPolicy::compile(&config.policy).map_err(SessionError::SpawnFailed)?;
         let profile = config.agents.get(&params.profile).ok_or_else(|| {
@@ -1152,6 +1174,11 @@ impl SessionService {
                 None,
             ),
         };
+        if function.is_some() && sandbox_exec_path.is_none() {
+            return Err(SessionError::Forbidden(
+                "funções exigem o sandbox do SO, inclusive para o lead".into(),
+            ));
+        }
         let mut runtime = crate::network::Runtime::start(
             self,
             &config,
@@ -1262,6 +1289,7 @@ impl SessionService {
             return Err(map_adapter_err(err));
         }
 
+        let mut function_paths = None;
         let mut should_start_assigned_task = false;
         let mut allowed_ref: Option<String> = None;
         let mut managed_hooks_dir: Option<PathBuf> = None;
@@ -1282,6 +1310,7 @@ impl SessionService {
                     if let Some(base_commit) = new_base_commit {
                         contract.base_ref = base_commit.to_string();
                     }
+                    function_paths = Some(contract.allowed_paths.clone());
                     prepare_worktree_task_files(&params.workdir, &contract)?;
                 }
                 if ts.status == TaskStatus::Assigned {
@@ -1407,6 +1436,17 @@ impl SessionService {
                 data_dir: &self.inner.data_dir,
             });
             runtime.apply_spec(&mut sandbox_spec, &config);
+            if let Some(name) = &function
+                && let Err(error) = crate::sandbox::scope_function(
+                    &mut sandbox_spec,
+                    &config.functions[name],
+                    function_paths.as_deref(),
+                )
+            {
+                let _ = cleanup(&plan, &spec);
+                let _ = fs::remove_dir_all(&session_dir);
+                return Err(SessionError::SpawnFailed(error));
+            }
             let profile_path = match if sandbox_plan.kind == SessionSandboxKind::LinuxLandlock {
                 write_rules(&self.inner.data_dir, session_id.as_str(), &sandbox_spec)
             } else {
@@ -1546,6 +1586,8 @@ impl SessionService {
         };
         let started_at = self.inner.clock.now();
         let initial_info = SessionInfo {
+            function: function.clone(),
+            permissions: crate::workflow::describe(&config, function.as_deref()),
             session_id: session_id.clone(),
             profile: params.profile.clone(),
             adapter: adapter.id().to_string(),
@@ -1574,6 +1616,9 @@ impl SessionService {
             .then(|| Duration::from_secs(u64::from(config.run.close_approved_after_minutes) * 60));
         let accepts_input_while_busy = adapter.accepts_input_while_busy();
         let entry = Arc::new(SessionEntry {
+            function,
+            flow_patch: Default::default(),
+            flow_busy: Arc::new(tokio::sync::Semaphore::new(1)),
             runtime: Mutex::new(Some(runtime)),
             id: session_id.clone(),
             role: params.role,
@@ -2831,6 +2876,11 @@ impl SessionService {
                     {
                         result.0.decision = deny;
                     }
+                    if let Some(f) = entry.function_config()
+                        && let Some(deny) = crate::policy::function_tool_denial(f, &payload)
+                    {
+                        result.0.decision = deny;
+                    }
                     result
                 })
                 .await
@@ -3068,7 +3118,7 @@ impl SessionService {
         params: AgentTaskCreateParams,
     ) -> Result<Value, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, tools::CREATE_TASK)?;
+        entry.ensure_tool(tools::CREATE_TASK)?;
         if let Some(ref rid) = entry.run_id {
             self.ensure_run_active(rid).await?;
         }
@@ -3104,7 +3154,7 @@ impl SessionService {
         params: AgentTaskUpdateBaseParams,
     ) -> Result<AgentTaskUpdateBaseResult, SessionError> {
         let lead_entry = self.authenticate(&params.token)?;
-        ensure_role_allows(lead_entry.role, tools::UPDATE_TASK_BASE)?;
+        lead_entry.ensure_tool(tools::UPDATE_TASK_BASE)?;
         if let Some(ref rid) = lead_entry.run_id {
             self.ensure_run_active(rid).await?;
         }
@@ -3238,7 +3288,7 @@ impl SessionService {
         params: AgentSpawnParams,
     ) -> Result<AgentSpawnResult, SessionError> {
         let lead_entry = self.authenticate(&params.token)?;
-        ensure_role_allows(lead_entry.role, tools::SPAWN_AGENT)?;
+        lead_entry.ensure_tool(tools::SPAWN_AGENT)?;
         if let Some(ref rid) = lead_entry.run_id {
             self.ensure_run_active(rid).await?;
         }
@@ -3251,14 +3301,12 @@ impl SessionService {
         } else {
             crate::runs::aplicar_config_protegida(atual, &lead_entry.config_protegida)
         };
-        let profile = params
-            .profile
-            .or_else(|| config.roles.worker.map(|r| r.profile))
-            .ok_or_else(|| {
-                SessionError::InvalidParams(
-                    "informe profile ou configure [roles.worker] profile em octryx.toml".into(),
-                )
-            })?;
+        let (profile, delegated) = crate::workflow::delegate(
+            &config,
+            lead_entry.function.as_deref(),
+            params.profile,
+            params.function,
+        )?;
         if !config.agents.contains_key(&profile) {
             return Err(SessionError::SpawnFailed(format!(
                 "perfil '{profile}' não encontrado em octryx.toml / padrões"
@@ -3280,6 +3328,9 @@ impl SessionService {
             let Some(task_state) = self.inner.bus.get_task_state(tid).await? else {
                 return Err(SessionError::Core(CoreServiceError::NotFound(tid.clone())));
             };
+            if delegated.is_some() && task_state.run_id != lead_entry.run_id {
+                return Err(SessionError::Forbidden("tarefa fora do fluxo".into()));
+            }
             base_ref = task_state
                 .contract
                 .as_ref()
@@ -3428,6 +3479,7 @@ impl SessionService {
                 lead_entry.run_id.clone(),
                 None,
                 base_commit.as_deref(),
+                delegated,
             )
             .await
         {
@@ -3525,7 +3577,7 @@ impl SessionService {
         params: TokenParams,
     ) -> Result<AgentStatusResult, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, tools::STATUS)?;
+        entry.ensure_tool(tools::STATUS)?;
 
         let run_lead_id = if entry.role == SessionRole::Lead {
             Some(entry.id.clone())
@@ -3576,6 +3628,12 @@ impl SessionService {
             )));
         }
 
+        if entry.function.is_some() {
+            entry.ensure_tool(match &params.signal {
+                TaskSignal::Submitted { .. } => tools::SUBMIT,
+                TaskSignal::Progress { .. } | TaskSignal::Blocked { .. } => tools::REPORT_PROGRESS,
+            })?;
+        }
         let task_id = {
             let guard = entry.info.lock().expect("session info mutex poisoned");
             guard.task_id.clone()
@@ -4262,22 +4320,29 @@ impl SessionService {
     /// Autentica o token e verifica se o papel da sessão tem permissão para `required_tool` (I1).
     pub fn authorize(&self, token: &str, required_tool: &str) -> Result<SessionInfo, SessionError> {
         let entry = self.authenticate(token)?;
-        ensure_role_allows(entry.role, required_tool)?;
+        entry.ensure_tool(required_tool)?;
         Ok(entry.snapshot_info())
     }
 
     /// `agent.whoami`: identidade, papel, lead da run e catálogo de tools permitidas (I1).
     pub fn whoami(&self, params: TokenParams) -> Result<WhoAmIResult, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        let tools = tools_for_role(entry.role)
-            .iter()
-            .map(|t| (*t).to_string())
-            .collect();
+        let tools = entry.effective_tools();
+        let allowed_actions = entry.function_config().map(|f| {
+            let mut actions: Vec<String> = Vec::new();
+            for action in f.allow.iter().chain(f.ask.iter()) {
+                if !actions.contains(action) {
+                    actions.push(action.clone());
+                }
+            }
+            actions
+        });
         Ok(WhoAmIResult {
             session_id: entry.id.clone(),
             role: entry.role,
             lead_session_id: entry.lead_session_id.clone(),
             tools,
+            allowed_actions,
         })
     }
 
@@ -4289,7 +4354,7 @@ impl SessionService {
             tools::SEND
         };
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, required_tool)?;
+        entry.ensure_tool(required_tool)?;
 
         let dest = self.resolve_msg_target(&entry, &params.to).await?;
         let now = self.inner.clock.now();
@@ -4375,7 +4440,7 @@ impl SessionService {
     /// `msg.reply`: responde a uma mensagem existente, propagando `correlation_id`, `causation_id` e `depth + 1` (I2, I6).
     pub async fn msg_reply(&self, params: MsgReplyParams) -> Result<MsgSendResult, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, tools::REPLY)?;
+        entry.ensure_tool(tools::REPLY)?;
 
         let Some(orig_seq) = self.inner.bus.get_event_by_id(&params.message_id).await? else {
             return Err(SessionError::InvalidParams(format!(
@@ -4473,7 +4538,7 @@ impl SessionService {
         params: InboxReadParams,
     ) -> Result<InboxReadResult, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, tools::READ_INBOX)?;
+        entry.ensure_tool(tools::READ_INBOX)?;
 
         let consumer = inbox_consumer_name(&entry.id);
         let max = params.max.map_or(DEFAULT_INBOX_READ_MAX, |m| {
@@ -4491,7 +4556,7 @@ impl SessionService {
     /// `inbox.ack`: confirma mensagens lidas no consumer durável `inbox-<sessão>` (I4).
     pub async fn inbox_ack(&self, params: InboxAckParams) -> Result<Value, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, tools::ACK)?;
+        entry.ensure_tool(tools::ACK)?;
 
         let consumer = inbox_consumer_name(&entry.id);
         let mut recent = entry.recent_acks.lock().await;
@@ -4547,7 +4612,7 @@ impl SessionService {
         params: EventsWaitParams,
     ) -> Result<InboxReadResult, SessionError> {
         let entry = self.authenticate(&params.token)?;
-        ensure_role_allows(entry.role, tools::WAIT_FOR_EVENTS)?;
+        entry.ensure_tool(tools::WAIT_FOR_EVENTS)?;
 
         let consumer = inbox_consumer_name(&entry.id);
         let wait = Duration::from_millis(params.timeout_ms).min(entry.wait_for_events_timeout);
@@ -7568,6 +7633,7 @@ mod tests {
                     None,
                     Some(run),
                     Some("thread-1".to_string()),
+                    None,
                     None,
                 )
                 .await

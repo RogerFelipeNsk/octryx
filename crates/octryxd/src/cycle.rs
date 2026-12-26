@@ -104,9 +104,17 @@ async fn cycle_runtime(
         },
         params.config.policy.worker_sandbox != WorkerSandboxMode::None,
         role == SessionRole::Worker
-            && params.config.policy.checks_network == ChecksNetworkMode::Deny,
+            && (params.config.workflow.is_some()
+                || params.config.policy.checks_network == ChecksNetworkMode::Deny),
     )
     .await
+}
+
+struct SandboxContext<'a> {
+    sessions: &'a SessionService,
+    config: &'a OctryxConfig,
+    workdir: &'a Path,
+    data_dir: &'a Path,
 }
 
 fn prepare_cycle_sandbox(
@@ -118,10 +126,97 @@ fn prepare_cycle_sandbox(
     extra_writable: &[String],
     configure_git: bool,
 ) -> Result<Option<CycleSandbox>, String> {
+    prepare_sandbox(
+        &SandboxContext {
+            sessions: &params.sessions,
+            config: &params.config,
+            workdir: &params.workdir,
+            data_dir: &params.data_dir,
+        },
+        runtime,
+        kind,
+        env,
+        adapter,
+        extra_writable,
+        configure_git,
+    )
+}
+
+/// Sandbox dos checks de um fluxo com funções, com rede negada.
+pub(crate) struct WorkflowChecksSandbox {
+    pub(crate) wrapper: CommandWrapper,
+    profile_path: PathBuf,
+    _runtime: crate::network::Runtime,
+}
+
+impl Drop for WorkflowChecksSandbox {
+    fn drop(&mut self) {
+        remove_profile(Some(&self.profile_path));
+    }
+}
+
+pub(crate) async fn workflow_checks_sandbox(
+    service: &crate::SessionService,
+    entry: &crate::sessions::SessionEntry,
+) -> Result<WorkflowChecksSandbox, String> {
+    let config = crate::sessions::config_da_sessao(&service.inner.data_dir, entry)
+        .map_err(|err| err.to_string())?;
+    if config.workflow.is_none() {
+        return Err("checks de fluxo exigem workflow ativo".to_string());
+    }
+    let runtime = crate::network::Runtime::start(
+        service,
+        &config,
+        crate::network::Owner {
+            session: entry.id.clone(),
+            task: None,
+            run: entry.run_id.clone(),
+            role: SessionRole::Worker,
+            workdir: entry.spec.workdir.clone(),
+        },
+        config.policy.worker_sandbox != WorkerSandboxMode::None,
+        true,
+    )
+    .await?;
+    let sandbox = prepare_sandbox(
+        &SandboxContext {
+            sessions: service,
+            config: &config,
+            workdir: &entry.spec.workdir,
+            data_dir: &service.inner.data_dir,
+        },
+        &runtime,
+        SandboxKind::Checks,
+        &entry.inherited_env,
+        None,
+        &[],
+        true,
+    )?
+    .ok_or_else(|| "checks de fluxo exigem sandbox de sistema ativo".to_string())?;
+    Ok(WorkflowChecksSandbox {
+        wrapper: sandbox.wrapper,
+        profile_path: sandbox.profile_path,
+        _runtime: runtime,
+    })
+}
+
+fn prepare_sandbox(
+    ctx: &SandboxContext<'_>,
+    runtime: &crate::network::Runtime,
+    kind: SandboxKind,
+    env: &BTreeMap<String, String>,
+    adapter: Option<&dyn Adapter>,
+    extra_writable: &[String],
+    configure_git: bool,
+) -> Result<Option<CycleSandbox>, String> {
+    let workflow = ctx.config.workflow.is_some();
     let deny_checks_network = kind == SandboxKind::Checks
-        && params.config.policy.checks_network == ChecksNetworkMode::Deny;
-    match params.config.policy.worker_sandbox {
+        && (workflow || ctx.config.policy.checks_network == ChecksNetworkMode::Deny);
+    match ctx.config.policy.worker_sandbox {
         WorkerSandboxMode::None => {
+            if workflow {
+                return Err("workflow exige sandbox de sistema ativo".to_string());
+            }
             if deny_checks_network {
                 return Err(
                     "policy.checks_network=deny exige sandbox de sistema ativo (desativado por policy.worker_sandbox=none)"
@@ -132,7 +227,7 @@ fn prepare_cycle_sandbox(
         }
         WorkerSandboxMode::Auto | WorkerSandboxMode::Os => {}
     }
-    let exec_path = params
+    let exec_path = ctx
         .sessions
         .inner
         .sandbox_exec_override
@@ -147,8 +242,11 @@ fn prepare_cycle_sandbox(
             }
         });
     let selected =
-        resolve_worker_sandbox(params.config.policy.worker_sandbox, platform(), &exec_path)?;
+        resolve_worker_sandbox(ctx.config.policy.worker_sandbox, platform(), &exec_path)?;
     let Some(exec_path) = selected.exec_path else {
+        if workflow {
+            return Err("workflow exige sandbox de sistema disponível".to_string());
+        }
         if deny_checks_network {
             let reason = selected
                 .info
@@ -172,26 +270,39 @@ fn prepare_cycle_sandbox(
 
     let mut effective_env: BTreeMap<String, String> = std::env::vars().collect();
     effective_env.extend(env.iter().map(|(key, value)| (key.clone(), value.clone())));
-    let home = effective_home(&effective_env, &params.workdir);
+    let home = effective_home(&effective_env, ctx.workdir);
     let tmpdir = effective_env
         .get("TMPDIR")
         .filter(|path| !path.is_empty())
         .map(Path::new);
     let mut spec = sandbox_spec_for_worker(WorkerSandboxSpecInput {
         kind,
-        workdir: &params.workdir,
+        workdir: ctx.workdir,
         git: None,
         lead_git: None,
         home: &home,
         tmpdir,
         adapter,
         extra_writable,
-        deny_read: &params.config.policy.sandbox_deny_read,
-        allow_read: &params.config.policy.sandbox_allow_read,
+        deny_read: &ctx.config.policy.sandbox_deny_read,
+        allow_read: &ctx.config.policy.sandbox_allow_read,
         deny_network: deny_checks_network,
-        data_dir: &params.data_dir,
+        data_dir: ctx.data_dir,
     });
-    runtime.apply_spec(&mut spec, &params.config);
+    runtime.apply_spec(&mut spec, ctx.config);
+    if workflow {
+        match kind {
+            SandboxKind::Reviewer => {
+                let (_, function) = ctx
+                    .config
+                    .reviewer_function()
+                    .ok_or_else(|| "workflow sem função de revisor".to_string())?;
+                crate::sandbox::scope_function(&mut spec, function, None)?;
+            }
+            SandboxKind::Checks => crate::sandbox::scope_checks(&mut spec)?,
+            SandboxKind::Lead | SandboxKind::Worker => {}
+        }
+    }
     let profile_tag = match kind {
         SandboxKind::Lead => "lead",
         SandboxKind::Worker => "worker",
@@ -200,9 +311,9 @@ fn prepare_cycle_sandbox(
     };
     let tag = format!("cycle-{profile_tag}-{}", Uuid::new_v4().simple());
     let profile_path = if selected.info.kind == SessionSandboxKind::LinuxLandlock {
-        write_rules(&params.data_dir, &tag, &spec)?
+        write_rules(ctx.data_dir, &tag, &spec)?
     } else {
-        write_profile(&params.data_dir, &tag, &spec)?
+        write_profile(ctx.data_dir, &tag, &spec)?
     };
 
     let mut sandbox_env = BTreeMap::new();

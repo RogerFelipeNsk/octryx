@@ -252,6 +252,7 @@ fn landlock_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_
         strict: false,
         proxy_port: None,
         cache_dir: None,
+        project_scope: None,
         strict_read: Vec::new(),
         data_dir: data.clone(),
     };
@@ -297,6 +298,7 @@ fn landlock_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_
     if octryxd::landlock::landlock_supports_tcp() {
         let strict = SandboxSpec {
             strict: true,
+            project_scope: None,
             strict_read: vec![neighbor.clone()],
             cache_dir: Some(scratch.clone()),
             ..worker_spec
@@ -327,6 +329,7 @@ fn landlock_denies_sensitive_and_other_harness_reads_but_allows_own_allowed_and_
         strict: false,
         proxy_port: None,
         cache_dir: None,
+        project_scope: None,
         strict_read: Vec::new(),
         data_dir: data,
     };
