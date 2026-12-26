@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-26
+
+### Added
+
+- Enable GitHub for a single lead session with `octryx github SESSION_ID OWNER/REPO`. Use `off` in place of the repository to revoke access.
+- Inspect pull requests, issues, CI results and failed steps. Watch a workflow run for a completion notice.
+- Request human approval for each branch push, pull request, merge, tag or release.
+
+### Changed
+
+- Check staged files for sensitive content and internal artifacts. CI also checks the full index on Linux.
+- Exclude internal plans, reports and experiments from the distributed source tree.
+
 ## [0.2.1] - 2026-12-25
 
 ### Added
@@ -232,7 +245,8 @@ This release includes the changes from the untagged 0.1.6 and 0.1.7 builds liste
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/RogerFelipeNsk/octryx/compare/v0.1.5...v0.1.8
