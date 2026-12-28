@@ -102,9 +102,12 @@ esac
                          (data / "octryxd.lock", "daemon ativo mesmo sem sessões")]:
         with path.open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if path.name == "octryxd.lock":
+                assert json.loads(invoke("update", "--check", "--json"))["daemon_lock"] is True
             invoke("update", failure=reason)
     with (root / "octryxd").open("rb") as daemon:
         fcntl.flock(daemon, fcntl.LOCK_SH)
+        assert json.loads(invoke("update", "--check", "--json"))["binary_lock"] is True
         invoke("update", failure="daemon ativo nesta instalação")
     package = root / f"octryx-v{future}-{info['target']}"
     package.mkdir()

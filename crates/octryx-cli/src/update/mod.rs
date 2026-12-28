@@ -259,6 +259,25 @@ async fn install(dir: &Path, work: &Path, source: &Path, tag: &str) -> Result<()
     Ok(())
 }
 
+// Sondagem informativa. A troca ainda precisa obter todos os locks de forma exclusiva.
+fn lock_busy(path: &Path) -> Option<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) if file.metadata().ok()?.is_file() => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        _ => return None,
+    };
+    match file.try_lock() {
+        Ok(()) => Some(false),
+        Err(std::fs::TryLockError::WouldBlock) => Some(true),
+        Err(_) => None,
+    }
+}
+
 fn lock(path: &Path, message: &str) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = File::options()
@@ -297,16 +316,25 @@ pub(super) async fn run(
         let available = version(tag)? > version(VERSION)?;
         if check || !available {
             let writable = tempfile::tempfile_in(dir).is_ok();
+            let daemon_lock = resolve_data_dir(data.clone())
+                .ok()
+                .and_then(|d| lock_busy(&d.join("octryxd.lock")));
+            let binary_lock = lock_busy(&dir.join("octryxd"));
             if json {
                 println!(
                     "{}",
-                    json!({"current":VERSION,"latest":tag,"available":available,"target":target,"origin":origin,"directory":dir,"writable":writable})
+                    json!({"current":VERSION,"latest":tag,"available":available,"target":target,"origin":origin,"directory":dir,"writable":writable,"daemon_lock":daemon_lock,"binary_lock":binary_lock})
                 );
             } else {
                 println!(
                     "CLI v{VERSION}, última v{tag}, {target}, origem {origin}, {} (gravável: {writable})",
                     dir.display()
                 );
+                if daemon_lock == Some(true) || binary_lock == Some(true) {
+                    eprintln!(
+                        "Troca bloqueada pelo daemon. Confira octryx sessions e octryx runs antes de atualizar."
+                    );
+                }
             }
             return Ok(());
         }

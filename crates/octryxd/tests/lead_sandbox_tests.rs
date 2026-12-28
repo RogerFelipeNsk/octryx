@@ -546,6 +546,7 @@ async fn lead_sandbox_resume_preserves_choice_both_ways_and_legacy_defaults() {
         .await;
     let message = duplicate["error"]["message"].as_str().unwrap();
     assert!(message.contains(&format!("octryx attach {new_lead}")));
+    assert!(message.contains("octryx attach --run run-lead-r-nosb"));
     assert!(message.contains("octryx pause run-lead-r-nosb"));
     let info = rpc
         .call(

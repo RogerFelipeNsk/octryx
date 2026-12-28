@@ -201,7 +201,10 @@ enum Commands {
     },
     /// Conecta este terminal ao PTY de uma sessão.
     Attach {
-        /// Id da sessão.
+        /// Resolve o lead atual pelo ID da run, sem criar outra sessão.
+        #[arg(long)]
+        run: bool,
+        /// Id da sessão ou, com --run, da run.
         id: String,
     },
     /// Imprime funções de shell que transformam `claude --octryx` em `octryx claude`.
@@ -936,13 +939,25 @@ async fn main() -> Result<()> {
                 }
             }
         },
-        Commands::Attach { id } => match crate::attach::run(client, id).await? {
-            crate::attach::AttachOutcome::Detached => {}
-            crate::attach::AttachOutcome::Exited(Some(code)) if code != 0 => {
-                std::process::exit(code);
+        Commands::Attach { id, run } => {
+            let id = if run {
+                let runs = list_runs(&mut client).await?;
+                let info = runs
+                    .iter()
+                    .find(|r| r.run_id.as_str() == id)
+                    .context("run não encontrada")?;
+                attach_target(info)?
+            } else {
+                id
+            };
+            match crate::attach::run(client, id).await? {
+                crate::attach::AttachOutcome::Detached => {}
+                crate::attach::AttachOutcome::Exited(Some(code)) if code != 0 => {
+                    std::process::exit(code);
+                }
+                crate::attach::AttachOutcome::Exited(_) => {}
             }
-            crate::attach::AttachOutcome::Exited(_) => {}
-        },
+        }
         Commands::Kill { id, grace_ms } => {
             let session_id = SessionId::new(id)?;
             let params = SessionKillParams {
@@ -1395,6 +1410,25 @@ fn format_run_line(info: &RunInfo) -> String {
     )
 }
 
+fn attach_target(info: &RunInfo) -> Result<String> {
+    let id = &info.run_id;
+    match info.status {
+        RunStatus::Active if info.sessions.contains(&info.lead_session_id) => {
+            Ok(info.lead_session_id.to_string())
+        }
+        RunStatus::Paused => {
+            anyhow::bail!("run {id} em PAUSED. Escolha o lead e use --resume {id}")
+        }
+        RunStatus::Ended | RunStatus::Ending => {
+            anyhow::bail!("run {id} encerrada ou em encerramento")
+        }
+        state => anyhow::bail!(
+            "run {id} em {} sem lead disponível. Confira octryx runs antes de repetir octryx attach --run {id}",
+            run_status_label(state)
+        ),
+    }
+}
+
 fn run_status_label(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Active => "ACTIVE",
@@ -1746,6 +1780,28 @@ fn format_event_line(ev: &Event, color: bool) -> String {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn attach_by_run_requires_current_live_lead() {
+        let mut info:RunInfo=serde_json::from_value(serde_json::json!({"run_id":"run-test","status":"ACTIVE","sessions":["worker","lead"],"lead_session_id":"lead","workdir":"."})).unwrap();
+        assert_eq!(attach_target(&info).unwrap(), "lead");
+        info.sessions.pop();
+        assert!(attach_target(&info).is_err());
+        info.status = RunStatus::Paused;
+        assert!(
+            attach_target(&info)
+                .unwrap_err()
+                .to_string()
+                .contains("--resume run-test")
+        );
+        info.status = RunStatus::Resuming;
+        assert!(
+            attach_target(&info)
+                .unwrap_err()
+                .to_string()
+                .contains("RESUMING")
+        );
+    }
 
     #[test]
     fn cli_definition_is_valid() {

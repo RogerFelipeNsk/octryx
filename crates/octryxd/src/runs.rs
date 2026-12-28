@@ -118,6 +118,27 @@ pub(crate) struct RunRuntimeState {
 }
 
 impl RunRuntimeState {
+    fn require_paused(&self) -> Result<(), SessionError> {
+        let id = &self.run_id;
+        let message = match self.status {
+            RunStatus::Paused => return Ok(()),
+            RunStatus::Active => format!(
+                "run '{id}' já está ACTIVE. Use octryx attach --run {id} ou octryx attach {}. Para trocar de lead, use octryx pause {id} e aguarde PAUSED.",
+                self.lead_session_id
+            ),
+            RunStatus::Pausing => format!(
+                "run '{id}' em PAUSING. Aguarde a conclusão do checkpoint em octryx runs. Repita --resume {id} somente em PAUSED."
+            ),
+            RunStatus::Resuming => format!(
+                "run '{id}' em RESUMING. Aguarde ACTIVE em octryx runs e use octryx attach --run {id}."
+            ),
+            status => {
+                format!("run '{id}' está no estado {status:?}, esperado PAUSED para retomada")
+            }
+        };
+        Err(SessionError::InvalidParams(message))
+    }
+
     pub(crate) fn push_worker(&mut self, sid: SessionId) {
         if !self.worker_sessions.contains(&sid) {
             self.worker_sessions.push(sid.clone());
@@ -2336,18 +2357,7 @@ impl SessionService {
             let Some(run) = runs.get(&params.run_id) else {
                 return Err(SessionError::RunNotFound(params.run_id.clone()));
             };
-            if run.status == RunStatus::Active {
-                return Err(SessionError::InvalidParams(format!(
-                    "run '{}' já está ACTIVE. Reconecte ao lead com octryx attach {}. Para trocar de lead, use octryx pause {} e aguarde PAUSED antes de retomar.",
-                    params.run_id, run.lead_session_id, params.run_id
-                )));
-            }
-            if run.status != RunStatus::Paused {
-                return Err(SessionError::InvalidParams(format!(
-                    "run '{}' está no estado {:?}, esperado PAUSED para retomada",
-                    params.run_id, run.status
-                )));
-            }
+            run.require_paused()?;
             let Some(ref m) = run.manifest else {
                 return Err(SessionError::InvalidParams(format!(
                     "run '{}' não possui manifesto de checkpoint",
@@ -2417,12 +2427,7 @@ impl SessionService {
         {
             let mut runs = self.inner.runs.write().expect("runs rwlock poisoned");
             if let Some(run) = runs.get_mut(&params.run_id) {
-                if run.status != RunStatus::Paused {
-                    return Err(SessionError::InvalidParams(format!(
-                        "run '{}' está no estado {:?}, esperado PAUSED para retomada",
-                        params.run_id, run.status
-                    )));
-                }
+                run.require_paused()?;
                 run.status = RunStatus::Resuming;
             }
         }
