@@ -31,6 +31,17 @@ impl Timing {
             .unwrap_or(u64::MAX)
     }
 
+    pub(super) fn silence_summary(&self) -> Value {
+        let now = self.elapsed();
+        let prior = self
+            .marks
+            .iter()
+            .rev()
+            .find(|(_, _, stage)| *stage != "no_signal");
+        serde_json::json!({"elapsed_ms":now,"pty_age_ms":self.last_pty_ms.map(|t|now.saturating_sub(t)),
+            "last_stage":prior.map(|m|m.2),"stage_age_ms":prior.map(|m|now.saturating_sub(m.0)),"retry_reason":null})
+    }
+
     pub(super) fn snapshot(&self) -> Value {
         serde_json::json!({"elapsed_ms":self.elapsed(),"last_pty_ms":self.last_pty_ms,
             "marks":self.marks, "retry_reason":null})

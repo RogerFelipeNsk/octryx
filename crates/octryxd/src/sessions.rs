@@ -3918,14 +3918,28 @@ impl SessionService {
                 .last_activity_at
                 .lock()
                 .expect("last_activity_at mutex poisoned");
-            if let Some(action) = evaluate_in_progress_time(
-                now,
-                last_act,
-                &history,
-                &task_state,
-                contract,
-                &config.guardrails,
-            ) {
+            let absolute = (entry.adapter.id() == "kiro").then(|| {
+                continuity::absolute_deadline(
+                    &history,
+                    contract
+                        .limits
+                        .max_total_minutes
+                        .min(config.guardrails.max_total_minutes),
+                )
+            });
+            if let Some(action) = absolute
+                .and_then(|deadline| continuity::expired(now, deadline, task_state.round))
+                .or_else(|| {
+                    evaluate_in_progress_time(
+                        now,
+                        last_act,
+                        &history,
+                        &task_state,
+                        contract,
+                        &config.guardrails,
+                    )
+                })
+            {
                 let reason = self
                     .apply_in_progress_guardrail(&entry, &task_id, &config, action)
                     .await?;
@@ -4134,14 +4148,28 @@ impl SessionService {
                     .lock()
                     .expect("last_activity_at mutex poisoned");
 
-                if let Some(action) = evaluate_in_progress_time(
-                    now,
-                    last_act,
-                    &history,
-                    &state,
-                    contract,
-                    &cfg.guardrails,
-                ) {
+                let absolute = (entry.adapter.id() == "kiro").then(|| {
+                    continuity::absolute_deadline(
+                        &history,
+                        contract
+                            .limits
+                            .max_total_minutes
+                            .min(cfg.guardrails.max_total_minutes),
+                    )
+                });
+                if let Some(action) = absolute
+                    .and_then(|deadline| continuity::expired(now, deadline, state.round))
+                    .or_else(|| {
+                        evaluate_in_progress_time(
+                            now,
+                            last_act,
+                            &history,
+                            &state,
+                            contract,
+                            &cfg.guardrails,
+                        )
+                    })
+                {
                     let _ = sessions
                         .apply_in_progress_guardrail(&entry, &tid, &cfg, action)
                         .await;
@@ -4219,6 +4247,9 @@ impl SessionService {
                     Duration::ZERO
                 };
 
+                let wait_dur = absolute.map_or(wait_dur, |limit| {
+                    wait_dur.min((limit - now).to_std().unwrap_or_default())
+                });
                 let deadline = Instant::now() + wait_dur + Duration::from_millis(1);
                 tokio::select! {
                     changed = cancel_rx.changed() => {
@@ -6010,6 +6041,10 @@ async fn run_session_supervisor(
                         quiet_reported=false;
                     } else if let Some(lead)=&entry.lead_session_id {
                         entry.mark("no_signal");
+                        let snapshot=entry.timing.lock().expect("timing").silence_summary();
+                        if publish_agent_event(&*svc.inner.bus,&entry.id,"kiro_silence",worker_task_id.as_ref(),svc.inner.clock.now(),&snapshot).await.is_err() {
+                            tracing::warn!("falha ao registrar ausência de sinal do Kiro");
+                        }
                         svc.publish_runtime_message(lead,worker_task_id.as_ref(),format!("Kiro {} em busy sem sinal do PTY ou hook há {} s. Sem confirmação de permissão, retry ou indisponibilidade do provedor. Consulte octryx sessions metrics {}. Aguarde decisão humana antes de trocar o worker.",entry.id,quiet_delay.as_secs(),entry.id)).await;
                     }
                 }

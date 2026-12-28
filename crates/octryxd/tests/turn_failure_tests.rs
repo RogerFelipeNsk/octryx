@@ -866,6 +866,20 @@ exit 0
         );
         assert_eq!(daemon.bus().list_sessions(false).await.unwrap().len(), 1);
     }
+    let signals = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse(&format!("agents.{sid}.kiro_silence")).unwrap(),
+            Some(1),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(signals.len(), 1);
+    let snapshot = &signals[0].event.payload;
+    assert!(snapshot["pty_age_ms"].is_number());
+    assert!(snapshot["retry_reason"].is_null());
+    assert_eq!(snapshot.as_object().unwrap().len(), 5);
     daemon.shutdown().await.unwrap();
     if commit {
         assert_eq!(submitted, 1);

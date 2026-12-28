@@ -1,6 +1,25 @@
 //! Continuidade de workers Kiro. Uma saída de processo nunca é um veredito.
 use super::*;
 
+// A época só é renovada por início de tarefa ou retomada humana da tarefa.
+// Recriar o PTY ou retomar a run não renova o prazo.
+pub(super) fn absolute_deadline(history: &TaskEpochHistory, total_minutes: u32) -> DateTime<Utc> {
+    history.epoch_started_at
+        + ChronoDuration::minutes(i64::from(total_minutes.max(1)))
+        + crate::approvals::APPROVAL_WAIT_MAX_DURATION
+}
+
+pub(super) fn expired(
+    now: DateTime<Utc>,
+    deadline: DateTime<Utc>,
+    round: u32,
+) -> Option<GuardrailAction> {
+    (now>=deadline).then(||GuardrailAction::Block(TaskGuardrailPayload{
+        guardrail:"absolute_timeout".into(),round,
+        reason:"prazo absoluto da tarefa Kiro esgotado. Confira a branch e retome a tarefa manualmente se necessário".into()
+    }))
+}
+
 #[derive(Default)]
 pub(super) struct TerminalWait {
     pub(super) deadline: Option<Instant>,
@@ -83,11 +102,20 @@ impl TerminalWait {
         let history = TaskEpochHistory::from_task_events(&events, state.created_at)
             .with_pause_intervals(&intervals, now);
         let limit = i64::from(task.limits.max_minutes.min(entry.guardrails.max_minutes)) * 60;
+        let absolute = (absolute_deadline(
+            &history,
+            task.limits
+                .max_total_minutes
+                .min(entry.guardrails.max_total_minutes),
+        ) - now)
+            .num_seconds()
+            .max(0);
+        let cap = cap.min(absolute as u64);
         let active = (now - history.round_started_at - history.paused_in_round)
             .num_seconds()
             .max(0);
         format!(
-            "{} s restantes de execução na rodada. Espera humana limitada a mais {cap} s nesta sessão.",
+            "{} s restantes de execução na rodada. Espera humana limitada a mais {cap} s nesta sessão. Prazo absoluto em {absolute} s.",
             (limit - active).max(0)
         )
     }
@@ -218,6 +246,27 @@ impl SessionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absolute_budget_survives_reconstruction_and_long_pause() {
+        let start = Utc::now();
+        let now = start + ChronoDuration::minutes(45);
+        let original = TaskEpochHistory::from_task_events(&[], start)
+            .with_pause_intervals(&[(start + ChronoDuration::seconds(318), Some(now))], now);
+        assert_eq!(
+            now - original.round_started_at - original.paused_in_round,
+            ChronoDuration::seconds(318)
+        );
+        let deadline = absolute_deadline(&original, 45);
+        assert_eq!(deadline - now, ChronoDuration::hours(24));
+        let restored = TaskEpochHistory::from_task_events(&[], start);
+        assert_eq!(absolute_deadline(&restored, 45), deadline);
+        assert!(expired(deadline - ChronoDuration::seconds(1), deadline, 1).is_none());
+        assert!(matches!(
+            expired(deadline, deadline, 1),
+            Some(GuardrailAction::Block(_))
+        ));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn repeated_terminal_wait_cannot_extend_the_cap() {
         let mut timer = TerminalWait {
