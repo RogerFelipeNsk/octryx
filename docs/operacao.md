@@ -18,7 +18,7 @@ octryx --json update --check
 Se o daemon estiver ativo, consulte `octryx status`, `octryx sessions` e `octryx runs`. O campo `version` de `status` identifica o processo em memória. Ele pode ser mais antigo que o executável no disco.
 
 1. Pause cada execução que precisa continuar com `octryx pause RUN_ID`. Confira o estado em `octryx runs --all`.
-2. Se o daemon continuar ativo, use `octryx stop --all` **somente quando for seguro encerrar todas as sessões restantes**. Se o atualizador informar que a troca foi adiada, aguarde o encerramento. Preserve os arquivos de bloqueio.
+2. Se o daemon continuar ativo, use `octryx stop --all` **somente quando for seguro encerrar todas as sessões restantes**. Mesmo sem sessões, o daemon segura o bloqueio até encerrar. Se a troca foi adiada, confira o encerramento do processo antes de repetir a operação. Preserve os arquivos de bloqueio.
 3. Execute `octryx update` com o mesmo diretório de dados do daemon. Para um diretório personalizado, use `octryx --data-dir "$DIR" update` e mantenha essa opção nos demais comandos.
 4. Confira as duas versões no disco e repita `octryx --json update --check`. Com a versão estável mais recente, o campo `available` será `false`. Depois de iniciar o próximo lead, confira `octryx status`.
 

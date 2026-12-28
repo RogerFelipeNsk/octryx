@@ -334,7 +334,7 @@ pub(super) async fn run(
     fs::create_dir_all(&data)?;
     let _daemon = lock(
         &data.join("octryxd.lock"),
-        "troca adiada: daemon ativo, aguarde o fim das sessões",
+        "troca adiada: daemon ativo mesmo sem sessões. Confira octryx sessions e octryx runs. Pause as execuções e, quando for seguro encerrar todas as sessões, use octryx stop --all e repita a operação",
     )?;
     // O daemon mantém um lock compartilhado no próprio binário, mesmo com outro --data-dir.
     let daemon_path = dir.join("octryxd");

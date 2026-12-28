@@ -99,7 +99,7 @@ esac
     invoke("update", MODE="same", CURRENT=current)
     invoke("update", MODE="offline", failure="rede")
     for path, reason in [(root / ".octryx-update.lock", "outra atualização"),
-                         (data / "octryxd.lock", "daemon ativo")]:
+                         (data / "octryxd.lock", "daemon ativo mesmo sem sessões")]:
         with path.open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             invoke("update", failure=reason)
