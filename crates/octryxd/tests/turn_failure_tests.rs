@@ -698,6 +698,7 @@ exit 0
         "\n[agents.kiro]\ncommand=\"{}\"\nadapter=\"kiro\"\nenv_allow=[\"HOME\",\"PATH\"]\n",
         fake.display()
     ));
+    toml.push_str("\n[pause]\ngrace_seconds = 1\n");
     fs::write(config, toml).unwrap();
     daemon
         .sessions()
@@ -880,6 +881,46 @@ exit 0
     assert!(snapshot["pty_age_ms"].is_number());
     assert!(snapshot["retry_reason"].is_null());
     assert_eq!(snapshot.as_object().unwrap().len(), 5);
+    if !commit && !expire {
+        // A tarefa foi retomada pelo humano, mas nenhum worker foi escolhido.
+        // Uma nova retomada da run deve reconciliar a atribuição antiga.
+        rpc.call(
+            "run.pause",
+            json!({"run_id":"run-lead-k","reason":"user_pause"}),
+        )
+        .await;
+        let resumed=rpc.call("run.resume",json!({"run_id":"run-lead-k","env":{"HOME":tmp.path(),"TOK_OUT":tok_out,"PATH":std::env::var("PATH").unwrap()},"cols":80,"rows":24})).await;
+        assert_eq!(
+            daemon
+                .bus()
+                .get_task_state(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Blocked
+        );
+        assert_eq!(resumed["sessions"].as_array().unwrap().len(), 1);
+        let lead = resumed["lead_session_id"].as_str().unwrap();
+        let notices = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse(&format!("msgs.{lead}")).unwrap(),
+                Some(1),
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|e| e.event.payload["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("sem worker na retomada")))
+                .count(),
+            1
+        );
+    }
     daemon.shutdown().await.unwrap();
     if commit {
         assert_eq!(submitted, 1);

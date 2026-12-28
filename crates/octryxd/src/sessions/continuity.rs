@@ -20,6 +20,27 @@ pub(super) fn expired(
     }))
 }
 
+fn current_branch(workdir: &std::path::Path) -> Option<String> {
+    // Não usar o repositório pai quando o worktree tiver desaparecido.
+    if !workdir.join(".git").exists() {
+        return None;
+    }
+    let output = git_cmd(workdir)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim()
+            .strip_prefix("refs/heads/")?
+            .to_owned(),
+    )
+}
+
 #[derive(Default)]
 pub(super) struct TerminalWait {
     pub(super) deadline: Option<Instant>,
@@ -122,6 +143,52 @@ impl TerminalWait {
 }
 
 impl SessionService {
+    /// A sessão pode ter saído antes da captura do manifesto. Não há SessionEntry
+    /// após reinício. Confira a projeção persistida e use a revisão do snapshot.
+    pub(crate) async fn reconcile_missing_kiro(
+        &self,
+        core: &CoreService,
+        task: &octryx_core::TaskState,
+        lead: &SessionId,
+    ) {
+        if task.status != TaskStatus::InProgress {
+            return;
+        }
+        let Some(Participant::Agent(owner)) = &task.assignee else {
+            return;
+        };
+        let Ok(owner) = SessionId::new(owner.clone()) else {
+            return;
+        };
+        let sid = self.resolve_latest_session_id(&owner);
+        let Ok(Some(info)) = self.inner.bus.get_session(&sid).await else {
+            return;
+        };
+        if info.adapter != "kiro"
+            || info.role != SessionRole::Worker
+            || !info.state.is_exited()
+            || info.task_id.as_ref() != Some(&task.task_id)
+        {
+            return;
+        }
+        if core
+            .block_exited_worker(task.clone(), "missing_worker_on_resume")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let tid = &task.task_id;
+        let branch = tokio::task::spawn_blocking(move || current_branch(&info.workdir))
+            .await
+            .ok()
+            .flatten();
+        let branch = branch
+            .as_deref()
+            .unwrap_or("indisponível, confira o worktree");
+        self.publish_runtime_message(lead,Some(tid),format!("Task {tid} bloqueada sem worker na retomada. Branch {branch}. Preserve o worktree. O humano pode usar octryx task resume {tid} e escolher o worker. O contexto nativo não é garantido.")).await;
+    }
+
     // A devolução de checks ou revisão pode ocorrer depois da saída, ou enquanto
     // o supervisor termina a entrega. Em ambos os casos a transição usa CAS.
     pub(crate) async fn reconcile_kiro_feedback(&self, id: &SessionId, tid: &TaskId) -> bool {
@@ -174,12 +241,13 @@ impl SessionService {
             return false;
         }
         let workdir = entry.spec.workdir.clone();
-        let id = entry.id.clone();
-        let branch =
-            tokio::task::spawn_blocking(move || resolve_managed_allowed_ref(&workdir, &id))
-                .await
-                .unwrap_or_default();
-        let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+        let branch = tokio::task::spawn_blocking(move || current_branch(&workdir))
+            .await
+            .ok()
+            .flatten();
+        let branch = branch
+            .as_deref()
+            .unwrap_or("indisponível, confira o worktree");
         let reason = match guardrail {
             "terminal_timeout" => "espera humana esgotada sem entrega",
             "feedback_without_worker" => "entrega devolvida para correção sem worker ativo",

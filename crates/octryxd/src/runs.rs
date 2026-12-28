@@ -2606,6 +2606,19 @@ impl SessionService {
             let worker_profile_cfg = &worker_cfg.agents[&ws.profile];
             let worker_adapter =
                 self.resolve_adapter_for_profile(&ws.profile, worker_profile_cfg)?;
+            // O manifesto preserva o worktree de quem já tinha saído. Não iniciar
+            // outro processo para assumir silenciosamente a tarefa interrompida.
+            if worker_adapter.id() == "kiro"
+                && ws.last_state.is_exited()
+                && ws.task_id.as_ref().is_some_and(|id| {
+                    run_tasks.iter().any(|t| {
+                        &t.task_id == id
+                            && matches!(t.status, TaskStatus::InProgress | TaskStatus::Blocked)
+                    })
+                })
+            {
+                continue;
+            }
             let (worker_extra_args, worker_native_override, worker_is_native) =
                 if let Some(ref native_id) = ws.native_session_id
                     && let Some(r_args) = worker_adapter.resume_args(native_id)
@@ -2729,6 +2742,12 @@ impl SessionService {
         }
         self.notify_run_close_approved_reevaluate(&params.run_id);
 
+        for task in &run_tasks {
+            if !task_to_worker.contains_key(&task.task_id) {
+                self.reconcile_missing_kiro(&core, task, &new_lead_sid)
+                    .await;
+            }
+        }
         // Retoma watchdogs e reexecuta checks/revisões cancelados durante a pausa.
         self.resume_pending_cycles_and_watchdogs(
             &core,
