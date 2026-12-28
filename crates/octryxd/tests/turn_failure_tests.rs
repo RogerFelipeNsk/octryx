@@ -705,7 +705,7 @@ exit 0
     let mut rpc = connect_rpc(daemon.socket_path()).await;
     rpc.call("session.spawn",json!({"profile":"claude","role":"lead","workdir":repo,"session_id":"lead-k","env":{"HOME":tmp.path(),"TOK_OUT":tok_out,"PATH":std::env::var("PATH").unwrap()},"cols":80,"rows":24})).await;
     let lead = wait_token(&tok_out).await;
-    rpc.call("agent.task_create",json!({"token":lead,"task":{"id":"TASK-K","goal":"test","acceptance":["ok"],"allowed_paths":["*"],"checks":["sleep 15"]}})).await;
+    rpc.call("agent.task_create",json!({"token":lead,"task":{"id":"TASK-K","goal":"test","acceptance":["ok"],"allowed_paths":["*"],"checks":["sleep 1 && exit 1"]}})).await;
     let spawned = rpc
         .call(
             "agent.spawn",
@@ -784,6 +784,45 @@ exit 0
         fs::write(work.join("answer"), "").unwrap();
         wait(octryx_core::SessionState::Exited { code: Some(0) }).await;
     }
+    if commit {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if daemon
+                    .bus()
+                    .get_task_state(&id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+                    == TaskStatus::Blocked
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("feedback não pode reabrir a rodada sem worker");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let msgs = daemon
+                    .bus()
+                    .list(&SubjectFilter::parse("msgs.lead-k").unwrap(), Some(1), 50)
+                    .await
+                    .unwrap();
+                if msgs.iter().any(|e| {
+                    e.event.payload["body"]
+                        .as_str()
+                        .is_some_and(|b| b.contains("sem worker ativo"))
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     let state = daemon.bus().get_task_state(&id).await.unwrap().unwrap();
     let messages = daemon
         .bus()
@@ -831,6 +870,7 @@ exit 0
     if commit {
         assert_eq!(submitted, 1);
         assert_eq!(count("sem entrega"), 0);
+        assert_eq!(count("sem worker ativo"), 1);
     } else {
         assert_eq!(state.status, TaskStatus::Blocked);
         assert_eq!(submitted, 0);

@@ -1281,7 +1281,7 @@ impl CoreService {
         current: TaskState,
         guardrail: &str,
     ) -> Result<TaskState, CoreServiceError> {
-        let payload = serde_json::json!({"guardrail":guardrail,"reason":"worker interrompido sem entrega","round":current.round});
+        let payload = serde_json::json!({"guardrail":guardrail,"reason":"rodada interrompida sem worker disponível","round":current.round});
         self.transition_snapshot(
             current,
             TaskStatus::Blocked,

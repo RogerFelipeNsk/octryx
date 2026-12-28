@@ -94,6 +94,25 @@ impl TerminalWait {
 }
 
 impl SessionService {
+    // A devolução de checks ou revisão pode ocorrer depois da saída, ou enquanto
+    // o supervisor termina a entrega. Em ambos os casos a transição usa CAS.
+    pub(crate) async fn reconcile_kiro_feedback(&self, id: &SessionId, tid: &TaskId) -> bool {
+        let Some(entry) = self.inner.entries.read().expect("entries").get(id).cloned() else {
+            return false;
+        };
+        if entry.adapter.id() != "kiro"
+            || !(entry.is_exited()
+                || entry
+                    .pty
+                    .get()
+                    .is_some_and(|p| matches!(p.try_wait(), Ok(Some(_)))))
+        {
+            return false;
+        }
+        self.block_if_owned(&entry, tid, "feedback_without_worker")
+            .await
+    }
+
     async fn owns_active_task(
         &self,
         entry: &SessionEntry,
@@ -133,13 +152,13 @@ impl SessionService {
                 .await
                 .unwrap_or_default();
         let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
-        let reason = if guardrail == "terminal_timeout" {
-            "espera humana esgotada"
-        } else {
-            "saída do processo"
+        let reason = match guardrail {
+            "terminal_timeout" => "espera humana esgotada sem entrega",
+            "feedback_without_worker" => "entrega devolvida para correção sem worker ativo",
+            _ => "saída do processo sem entrega",
         };
         let body = format!(
-            "Task {tid} bloqueada sem entrega ({reason}). Branch {branch}. O humano pode usar octryx task resume {tid}. Preserve o worktree. Uma nova sessão não garante o contexto nativo. Aguarde autorização humana para trocar o worker."
+            "Task {tid} bloqueada por {reason}. Branch {branch}. O humano pode usar octryx task resume {tid}. Preserve o worktree. Uma nova sessão não garante o contexto nativo. Aguarde autorização humana para trocar o worker."
         );
         if let Some(lead) = &entry.lead_session_id {
             self.publish_runtime_message(lead, Some(tid), body.clone())
