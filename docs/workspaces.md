@@ -67,6 +67,12 @@ implementacao = ["contract.write"]
 
 Restrictions accumulate across global policy, project configuration, workspace, repository, function and task. A denial wins. The worker sandbox makes writable paths readable, so contract writes must also fall within the effective read roots. Checks refer to registered command names. Network hosts and individual external credential files require explicit project lists matching global strict settings. Both default to empty. Credentials must be regular files outside the workspace without links. Never put tokens in the manifest. Start a new run after changing access rules.
 
+## Resuming a project
+
+Use `octryx runs --all` to identify the paused run, then resume from the selected project directory with `octryx codex --resume RUN_ID` or the corresponding lead profile. Restore the saved project layout first if it changed. GitHub grants belong to the session. Enable access again for the new session and check the remote state before retrying writes.
+
+When a run ends, review [worktree cleanup](../README.md#cleaning-old-worktrees). The worktree may be retained even after the PR was merged if the submitted commit cannot be verified as an ancestor of the main branch.
+
 ## Coordinating delivery
 
 1. Prepare each PR against its configured base, which must match the GitHub default branch for PR creation. In each project table record `pr` as a positive PR number and `head` as its full lowercase commit SHA before requesting a merge. Use the order from `workspace status`.

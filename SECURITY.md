@@ -2,7 +2,7 @@
 
 ## Release scope
 
-This document describes the [0.3.0 release](https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.3.0). Check both `octryx --version` and `octryxd --version` when reporting a problem. Use `octryx status` to identify the running daemon. See [upgrade instructions](README.md#upgrade-an-existing-installation) and the [changelog](CHANGELOG.md) for fixes in later releases.
+This document describes the [0.5.0 release](https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.5.0). Check both `octryx --version` and `octryxd --version` when reporting a problem. Use `octryx status` to identify the running daemon. See [upgrade instructions](README.md#upgrade-an-existing-installation) and the [changelog](CHANGELOG.md) for fixes in later releases.
 
 ## Reporting a Vulnerability
 
@@ -23,6 +23,18 @@ Octryx is a **local, same-user** orchestration runtime, not a container or multi
 Without a workflow, the lead can use GitHub after a human enables access for the specific session and repository. With a workflow, the configured function determines which actions an eligible session can request. Enabling GitHub does not grant all actions. Each remote write requires its own human decision.
 
 Review the global workflow definitions, executable paths, arguments, branch rules and strict sandbox grants before activating a workflow in a project. A registered deployment command runs outside the checkout with a cleared environment. Only register programs you control. A task verdict does not authorize a deployment. See the [workflow guide](docs/workflows.md#approvals).
+
+## Updates and recovery
+
+The installer checks SHA-256. The built-in updater also verifies the GitHub build attestation against the release workflow and tag. For manual verification against a specific commit, follow the [release guide](docs/releasing.md). Keep the installation directory writable only by trusted users. The updater waits for the daemon to exit. Rollback restores executables and leaves application data and credentials in place.
+
+The daemon accepts only `.octryx/handoff.md` for handoffs, including when reopening older manifests. Handoff and feedback inputs must be regular files of at most 32 KiB inside the worktree. The daemon rejects symbolic links and files with multiple hard links. The briefing includes up to 2 KiB of handoff text. Treat this text, task goals and feedback as untrusted data. Keep secrets out of these files.
+
+Pending approvals expire on pause or crash recovery. Restore GitHub access separately for each resumed session. A resumed review requires evidence tied to the submission and its inputs. Check external operations before replaying a message whose acknowledgment was lost.
+
+## Project boundaries
+
+In [managed workspaces](docs/workspaces.md#project-permissions), project and task rules narrow the global grants. Credentials and network destinations require explicit grants. Keep credentials outside the workspace. Use `octryx workspace permissions` to inspect effective access before applying restrictions. Usage reports contain client-declared counters. They can limit new delegations and cannot enforce a provider billing cap.
 
 ## Limits
 
