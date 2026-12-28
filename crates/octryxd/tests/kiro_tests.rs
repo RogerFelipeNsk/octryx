@@ -271,6 +271,63 @@ async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
     .await
     .unwrap();
     let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    // Mesmo corpo de turno nos dois controles. Sem daemon, apenas o transporte
+    // de hook é substituído por uma barreira local sem política real.
+    let child = |name: &str| {
+        let fake = FAKE_KIRO.replace("touch busy-sent", "echo working; touch busy-sent");
+        if name == "slow" {
+            fake.replace("git push origin main", "git branch -D old")
+        } else {
+            fake
+        }
+    };
+    let mut direct = Vec::new();
+    for name in ["slow", "fast"] {
+        let dir = path.join(format!("control-{name}"));
+        fs::create_dir(&dir).unwrap();
+        let script = child(name);
+        let body = &script[script.find("sid='").unwrap()..];
+        let shim = r#"hook() {
+  if [ "$1" = preToolUse ] && [ -f slow ] && [ ! -f deny.rc ]; then
+    touch pending
+    while [ ! -f release ]; do sleep 0.05; done
+  fi
+  touch "$1.err"
+  if [ "$1" = preToolUse ] && [ ! -f deny.rc ]; then echo 2 > "$1.rc"; else echo 0 > "$1.rc"; fi
+}
+"#;
+        if name == "slow" {
+            fs::write(dir.join("slow"), "").unwrap();
+        }
+        direct.push(
+            octryx_pty::PtySession::spawn(octryx_pty::SpawnSpec {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("{shim}{}", body.replace("sleep 30", "exit 0")),
+                ],
+                cwd: dir.clone(),
+                env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                cols: 80,
+                rows: 24,
+                raw_log: None,
+                ring_capacity: 8192,
+            })
+            .unwrap(),
+        );
+        wait_for(&dir.join("busy-sent")).await;
+    }
+    fs::write(path.join("control-slow/go-on"), "").unwrap();
+    wait_for(&path.join("control-slow/pending")).await;
+    let direct_start = std::time::Instant::now();
+    fs::write(path.join("control-fast/go-on"), "").unwrap();
+    wait_for(&path.join("control-fast/fake-done")).await;
+    let direct_ms = direct_start.elapsed().as_millis();
+    assert!(!path.join("control-slow/fake-done").exists());
+    fs::write(path.join("control-slow/release"), "").unwrap();
+    for pty in direct {
+        assert_eq!(pty.wait(), Some(0));
+    }
     for name in ["slow", "fast"] {
         let dir = path.join(name);
         fs::create_dir(&dir).unwrap();
@@ -283,16 +340,7 @@ async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
                 .success()
         );
         let script = dir.join("kiro-cli");
-        let fake = FAKE_KIRO.replace("touch busy-sent", "echo working; touch busy-sent");
-        fs::write(
-            &script,
-            if name == "slow" {
-                fake.replace("git push origin main", "git branch -D old")
-            } else {
-                fake
-            },
-        )
-        .unwrap();
+        fs::write(&script, child(name)).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(dir.join("octryx.toml"),format!("[notify]\ncommand=[]\n[agents.kiro]\ncommand=\"{}\"\nadapter=\"kiro\"\nenv_allow=[\"PATH\",\"HOME\"]\n",script.display())).unwrap();
         let result=rpc.call(METHOD_SESSION_SPAWN,json!({"profile":"kiro","session_id":name,"cols":80,"rows":24,"role":"worker","workdir":dir,"env":{"HOME":path,"PATH":std::env::var("PATH").unwrap()}})).await;
@@ -322,8 +370,13 @@ async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
     .await
     .unwrap();
     let silent = session_state(&mut rpc, "fast").await;
+    let managed_start = std::time::Instant::now();
     fs::write(path.join("fast/go-on"), "").unwrap();
     wait_for(&path.join("fast/fake-done")).await;
+    eprintln!(
+        "direct_ms={direct_ms} managed_ms={}",
+        managed_start.elapsed().as_millis()
+    );
     assert!(!path.join("slow/fake-done").exists());
     assert_eq!(
         fs::read_to_string(path.join("fast/allow.rc"))
