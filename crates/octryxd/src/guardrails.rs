@@ -446,15 +446,16 @@ fn item_key(item: &VerdictItem) -> (u32, Option<&str>) {
 
 // Ausência na revisão anterior não implica aceite. Só comparamos instruções
 // explícitas sobre o mesmo alvo, sem interpretar diferenças de redação como negação.
+fn normalize_instruction(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(['.', '!'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn opposite_instructions(left: &str, right: &str) -> bool {
-    fn normalize(s: &str) -> String {
-        s.trim()
-            .trim_end_matches(['.', '!'])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    }
     fn reversed(a: &str, b: &str) -> bool {
         if a.is_empty() {
             return false;
@@ -471,7 +472,14 @@ fn opposite_instructions(left: &str, right: &str) -> bool {
             ("manter", "remover"),
             ("permitir", "proibir"),
             ("ativar", "desativar"),
+            ("adicionar", "excluir"),
+            ("incluir", "remover"),
+            ("preservar", "remover"),
+            ("habilitar", "desabilitar"),
+            ("exigir", "dispensar"),
             ("add", "remove"),
+            ("include", "exclude"),
+            ("retain", "remove"),
             ("keep", "remove"),
             ("enable", "disable"),
             ("allow", "forbid"),
@@ -486,7 +494,7 @@ fn opposite_instructions(left: &str, right: &str) -> bool {
         }
         false
     }
-    let (a, b) = (normalize(left), normalize(right));
+    let (a, b) = (normalize_instruction(left), normalize_instruction(right));
     reversed(&a, &b) || reversed(&b, &a)
 }
 
@@ -495,38 +503,48 @@ fn detect_oscillation(
     current_verdict: &Verdict,
 ) -> Option<String> {
     let last = previous_verdicts.last()?;
-    for cur in &current_verdict.items {
-        for prev in last
+    for (ci, cur) in current_verdict.items.iter().enumerate() {
+        for (pi, prev) in last
             .verdict
             .items
             .iter()
-            .filter(|p| item_key(p) == item_key(cur))
+            .enumerate()
+            .filter(|(_, p)| item_key(p) == item_key(cur))
         {
             let (a, b) = (
                 prev.suggestion.as_deref().unwrap_or(&prev.issue),
                 cur.suggestion.as_deref().unwrap_or(&cur.issue),
             );
             // Uma troca explícita entre alternativas nomeadas na mesma decisão.
-            let choice = a
-                .strip_prefix("usar abordagem ")
-                .zip(b.strip_prefix("usar abordagem "))
-                .is_some_and(|(x, y)| {
-                    !x.is_empty()
-                        && !y.is_empty()
-                        && x != y
-                        && !x.contains(char::is_whitespace)
-                        && !y.contains(char::is_whitespace)
-                        && prev
-                            .issue
-                            .strip_suffix(a)
-                            .is_some_and(|prefix| cur.issue.strip_suffix(b) == Some(prefix))
+            let (na, nb) = (normalize_instruction(a), normalize_instruction(b));
+            let (ia, ib) = (
+                normalize_instruction(&prev.issue),
+                normalize_instruction(&cur.issue),
+            );
+            let choice = ["usar abordagem ", "usar estratégia ", "use approach "]
+                .iter()
+                .any(|prefix| {
+                    na.strip_prefix(prefix)
+                        .zip(nb.strip_prefix(prefix))
+                        .is_some_and(|(x, y)| {
+                            !x.is_empty()
+                                && !y.is_empty()
+                                && x != y
+                                && !x.contains(char::is_whitespace)
+                                && !y.contains(char::is_whitespace)
+                                && ia
+                                    .strip_suffix(&na)
+                                    .is_some_and(|prefix| ib.strip_suffix(&nb) == Some(prefix))
+                        })
                 });
             if opposite_instructions(a, b) || choice {
                 return Some(format!(
-                    "oscilação detectada em '{}' (critério {}): instruções opostas à rodada {}",
+                    "oscilação detectada em '{}' (critério {}): instruções opostas à rodada {} (item {} anterior, item {} atual)",
                     cur.file.as_deref().unwrap_or("<geral>"),
                     cur.acceptance_ref,
-                    last.round
+                    last.round,
+                    pi + 1,
+                    ci + 1
                 ));
             }
         }
@@ -684,6 +702,18 @@ mod oscillation_tests {
         assert!(
             detect_oscillation(&history, &review("store", "não adicionar teste do store"))
                 .is_some()
+        );
+        let mut multiple = review("other", "incluir teste HTTP");
+        multiple
+            .items
+            .extend(review("store", "EXCLUIR teste do store.").items);
+        assert!(
+            detect_oscillation(&history, &multiple)
+                .unwrap()
+                .contains("item 1 anterior, item 2 atual")
+        );
+        assert!(
+            detect_oscillation(&history, &review("http", "excluir teste do handler")).is_none()
         );
         let mut gap = history[0].clone();
         gap.verdict.items.clear();
