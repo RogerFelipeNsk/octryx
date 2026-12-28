@@ -78,6 +78,13 @@ impl Usage {
             if self.tokens.is_none() {
                 self.tokens = old.tokens.clone();
             }
+            if self
+                .credits_milli
+                .zip(old.credits_milli)
+                .is_some_and(|(current, previous)| current < previous)
+            {
+                return Err(bad());
+            }
             self.credits_milli = self.credits_milli.or(old.credits_milli);
             if self.account.is_none() {
                 self.account = old.account.clone();
@@ -231,6 +238,19 @@ impl SessionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cumulative_credits_reject_regressions_and_survive_partial_updates() {
+        let old: Usage = serde_json::from_value(json!({"credits_milli":8})).unwrap();
+        let mut report: Usage = serde_json::from_value(json!({"credits_milli":7})).unwrap();
+        assert!(report.update(Some(&old), 0).is_err());
+        let mut partial: Usage =
+            serde_json::from_value(json!({"account":{"remaining_percent":20,"resets_at":50}}))
+                .unwrap();
+        assert_eq!(partial.update(Some(&old), 0).unwrap(), Some(20));
+        assert_eq!(partial.credits_milli, Some(8));
+        let mut retry = partial.clone();
+        assert_eq!(retry.update(Some(&partial), 1).unwrap(), None);
+    }
     #[test]
     fn budget_excludes_cache_and_credits_and_saturates() {
         let usage: Usage = serde_json::from_value(

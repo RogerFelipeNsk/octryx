@@ -622,6 +622,17 @@ async fn events_wait_wakes_on_correlated_reply_and_respects_timeout_cap() {
         serde_json::from_value(timed_out_resp["result"].clone()).unwrap();
     assert!(timed_out.timed_out);
     assert!(timed_out.items.is_empty());
+    assert!(timed_out.intervention.is_none());
+    for expected in [false, true] {
+        let response = rpc
+            .call(
+                METHOD_EVENTS_WAIT,
+                serde_json::json!({"token":worker_tok,"timeout_ms":1}),
+            )
+            .await;
+        let result: InboxReadResult = serde_json::from_value(response["result"].clone()).unwrap();
+        assert_eq!(result.intervention.is_some(), expected);
+    }
     assert!(
         elapsed >= Duration::from_millis(850) && elapsed < Duration::from_secs(3),
         "esperava limite de ~1s, levou {elapsed:?}"

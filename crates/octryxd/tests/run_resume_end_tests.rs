@@ -13,9 +13,10 @@ use octryx_adapters::{
 use octryx_bus::{Clock, EventBus, SqliteBus};
 use octryx_core::api::{
     AgentSpawnResult, InboxReadResult, METHOD_AGENT_SPAWN, METHOD_AGENT_TASK_CREATE,
-    METHOD_HOOK_REPORT, METHOD_INBOX_READ, METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_GET,
-    METHOD_RUN_PAUSE, METHOD_RUN_RESUME, METHOD_SESSION_SPAWN, METHOD_TASK_SIGNAL, RunResumeParams,
-    RunResumeResult, RunStatus, SessionSpawnParams,
+    METHOD_EVENTS_WAIT, METHOD_HOOK_REPORT, METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY,
+    METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_GET, METHOD_RUN_PAUSE, METHOD_RUN_RESUME,
+    METHOD_SESSION_SPAWN, METHOD_TASK_SIGNAL, RunResumeParams, RunResumeResult, RunStatus,
+    SessionSpawnParams,
 };
 use octryx_core::{
     OscSequence, ScreenView, SessionId, SessionRole, SessionState, StartupDialog, StateChange,
@@ -806,6 +807,10 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
             }),
         )
         .await;
+        let ask=rpc.call(METHOD_MSG_SEND,serde_json::json!({
+            "token":lead_tok,"to":worker_spawned.session_id.as_str(),"kind":"question","body":"ready?","expects_reply":true
+        })).await;
+        let question=ask["result"]["message_id"].as_str().unwrap();
         send_claude_hook(&mut rpc, &worker_tok, "Stop", serde_json::json!({})).await;
 
         let pause_resp = rpc
@@ -897,8 +902,16 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
                 .clone(),
         )
         .unwrap();
-        assert_eq!(inbox.items.len(), 1);
+        assert_eq!(inbox.items.len(), 2);
         assert_eq!(inbox.items[0].body, "INSTRUCAO_PENDENTE_ANTES_PAUSA");
+        let delivered=inbox.items[1].message_id;
+        assert_ne!(delivered.to_string(),question);
+        let reply=rpc.call(METHOD_MSG_REPLY,serde_json::json!({"token":new_worker_tok,"message_id":delivered,"body":"yes"})).await;
+        assert!(reply.get("error").is_none(),"{reply:?}");
+        let ack=rpc.call(METHOD_INBOX_ACK,serde_json::json!({"token":new_worker_tok,"message_ids":[delivered]})).await;
+        assert!(ack.get("error").is_none(),"{ack:?}");
+        let waited=rpc.call(METHOD_EVENTS_WAIT,serde_json::json!({"token":new_lead_tok,"correlation_id":question,"timeout_ms":500})).await;
+        assert_eq!(waited["result"]["items"][0]["body"],"yes","{waited:?}");
 
         // Ao chegar a Idle, briefing é injetado no worker.
         send_claude_hook(
@@ -1080,6 +1093,25 @@ env_allow = ["PATH", "LEAD_TOK_OUT", "LEAD_ARGV_OUT", "LEAD_INPUT_LOG", "LEAD_AU
             )
             .await;
         assert!(p1.get("error").is_none(), "p1: {p1:?}");
+
+        // Uma falha de escrita não consome a pausa nem exige reiniciar o daemon.
+        let occupied = repo.join(".octryx/resume-briefing.md");
+        fs::create_dir_all(&occupied).unwrap();
+        let refused = rpc
+            .call(
+                METHOD_RUN_RESUME,
+                serde_json::json!({
+                    "run_id":"run-lead-nat","env":env_map,"cols":80,"rows":24,
+                }),
+            )
+            .await;
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("briefing")),
+            "{refused}"
+        );
+        fs::remove_dir(occupied).unwrap();
 
         // Retomada 1 com o MESMO perfil `native_lead` -> deve passar `resume_args` (`--resume-native nat-conv-999`).
         fs::write(&lead_tok_file, "").unwrap();

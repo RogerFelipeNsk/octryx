@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- Show check counts, blockers and missing history in lead summaries. Flag three consecutive empty waits for human attention.
+- Transfer pending messages and commit the resumed run in one transaction. Restore the paused state if preparing the new sessions fails.
+
+### Fixed
+
+- Require matching task inputs, commit, scope and policy before reusing checks on review resume. Older reviews without this evidence require revalidation.
+- Keep pending questions linked to their original request across resumes. Only accept handoff content from `.octryx/handoff.md`.
+- Keep briefing writes and bounded handoff reads inside the worktree. Ignore linked input files and inputs larger than 32 KiB.
+- Reject decreasing cumulative credit counters.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added
@@ -267,7 +281,8 @@ This release includes the changes from the untagged 0.1.6 and 0.1.7 builds liste
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/RogerFelipeNsk/octryx/compare/v0.2.1...v0.2.2

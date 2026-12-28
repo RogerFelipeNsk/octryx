@@ -175,6 +175,12 @@ pub trait Adapter {
             operation: "parse_oneshot_output".to_string(),
         })
     }
+    /// Solicita compactação pelo canal nativo da sessão, sem bloquear nem escrever no PTY.
+    /// Apenas adapters com um canal seguro devem implementar esta operação opcional.
+    fn request_compaction(&self, _native_session_id: &str) -> Option<Result<(), AdapterError>> {
+        None
+    }
+
     /// Argumentos que retomam a conversa nativa do harness (§13), acrescentados ao plano de
     /// `prepare` na retomada. `None` quando o harness não retoma por id; o daemon então abre
     /// uma sessão nova e entrega o briefing.

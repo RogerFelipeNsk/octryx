@@ -282,6 +282,8 @@ pub(crate) struct SessionEntry {
     pub(crate) recent_message_ts: Mutex<VecDeque<DateTime<Utc>>>,
     pub(crate) github: Mutex<Option<Arc<crate::github::Grant>>>,
     notified_unread: Mutex<HashSet<EventId>>,
+    pub(crate) summarized: Mutex<HashMap<TaskId, u64>>,
+    empty_waits: std::sync::atomic::AtomicUsize,
     recent_acks: tokio::sync::Mutex<VecDeque<EventId>>,
     pub(crate) active_waiters: Mutex<Vec<(u64, Option<EventId>)>>,
     pending_lead_questions: Mutex<Vec<EventId>>,
@@ -1686,6 +1688,8 @@ impl SessionService {
             active_waiters: Mutex::new(Vec::new()),
             github: Default::default(),
             notified_unread: Default::default(),
+            summarized: Default::default(),
+            empty_waits: Default::default(),
             recent_acks: Default::default(),
             pending_lead_questions: Mutex::new(Vec::new()),
             auto_submit_in_progress: Arc::new(AtomicU64::new(0)),
@@ -4644,9 +4648,13 @@ impl SessionService {
         self.check_depth_guardrail(&entry, new_depth, now).await?;
         self.check_and_record_rate_guardrail(&entry, now).await?;
 
-        let orig_refs = serde_json::from_value::<Message>(orig.payload.clone())
-            .ok()
-            .and_then(|m| m.refs);
+        let original = serde_json::from_value::<Message>(orig.payload.clone()).ok();
+        let correlation = if original.as_ref().is_some_and(|m| m.expects_reply) {
+            orig.correlation_id.unwrap_or(orig.id)
+        } else {
+            orig.id
+        };
+        let orig_refs = original.and_then(|m| m.refs);
         let sender_task_id = {
             let guard = entry.info.lock().expect("session info mutex poisoned");
             guard.task_id.clone()
@@ -4663,7 +4671,7 @@ impl SessionService {
         let subject = Subject::msg(&dest)
             .map_err(|err| SessionError::InvalidParams(format!("destino inválido: {err}")))?;
         let mut builder = EventBuilder::new(subject, "message")
-            .correlation_id(orig.id)
+            .correlation_id(correlation)
             .causation_id(orig.id)
             .depth(new_depth)
             .payload(payload);
@@ -4686,7 +4694,7 @@ impl SessionService {
                 .pending_lead_questions
                 .lock()
                 .expect("questions mutex poisoned")
-                .retain(|id| *id != orig.id);
+                .retain(|id| *id != orig.id && *id != correlation);
         }
         let unread = self
             .report_unread_with_piggyback(&entry, &inbox_consumer_name(&entry.id))

@@ -89,6 +89,22 @@ pub trait EventBus: Send + Sync {
         events: Vec<Event>,
     ) -> BoxFuture<'_, Result<TransactionResult, BusError>>;
 
+    /// Confirma a retomada e transfere as pendências na mesma transação.
+    fn commit_resume(
+        &self,
+        events: Vec<Event>,
+        pending: std::collections::BTreeMap<String, Vec<u64>>,
+    ) -> BoxFuture<'_, Result<TransactionResult, BusError>> {
+        if pending.is_empty() {
+            return self.transaction(vec![], events);
+        }
+        Box::pin(async {
+            Err(BusError::InvalidArgument(
+                "retomada atômica indisponível".into(),
+            ))
+        })
+    }
+
     /// Lê o estado atual projetado de uma task.
     fn get_task_state(&self, id: &TaskId) -> BoxFuture<'_, Result<Option<TaskState>, BusError>>;
 

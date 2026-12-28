@@ -959,9 +959,23 @@ impl CoreService {
         payload: &TaskChecksPayload,
         causation_id: Option<EventId>,
     ) -> Result<TaskState, CoreServiceError> {
+        self.record_verified_checks(task_id, payload, causation_id, None)
+            .await
+    }
+
+    pub(crate) async fn record_verified_checks(
+        &self,
+        task_id: TaskId,
+        payload: &TaskChecksPayload,
+        causation_id: Option<EventId>,
+        inputs: Option<String>,
+    ) -> Result<TaskState, CoreServiceError> {
         let diff_hash = payload.diff_hash.clone();
-        let val = serde_json::to_value(payload)
+        let mut val = serde_json::to_value(payload)
             .map_err(|err| CoreServiceError::Bus(octryx_bus::BusError::Serialization(err)))?;
+        if let Some(inputs) = inputs {
+            val["inputs_sha256"] = inputs.into();
+        }
         self.apply_core_transition(
             task_id,
             TaskStatus::Reviewing,

@@ -953,3 +953,52 @@ async fn remove_consumers_deletes_only_requested_and_preserves_events() {
     assert_eq!(bus.remove_consumers(&[]).await.unwrap(), 0);
     assert_eq!(*pending_rx.borrow(), v1);
 }
+
+#[tokio::test]
+async fn resume_rolls_back_all_inboxes_and_rejects_replay_after_lost_reply() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("resume.db");
+    let open =
+        || SqliteBus::open_with_clock(&path, Arc::new(ManualClock::new(base_time()))).unwrap();
+    let bus = open();
+    let mut pending = std::collections::BTreeMap::new();
+    for name in ["a", "b", "new"] {
+        let subject = format!("msgs.{name}");
+        bus.ensure_consumer(
+            name,
+            SubjectFilter::parse(&subject).unwrap(),
+            Duration::from_secs(30),
+            3,
+        )
+        .await
+        .unwrap();
+        if name != "new" {
+            let seq = bus
+                .publish(make_event(&subject, "message", 1))
+                .await
+                .unwrap()
+                .seq;
+            pending.insert(name.to_owned(), vec![seq]);
+        }
+    }
+    assert_eq!(bus.fetch("a", 1, Duration::ZERO).await.unwrap().len(), 1);
+    let batch = || {
+        vec![
+            make_event("msgs.new", "message", 1),
+            make_event("msgs.new", "message", 2),
+        ]
+    };
+    let mut stale = pending.clone();
+    stale.get_mut("b").unwrap().clear();
+    assert!(bus.commit_resume(batch(), stale).await.is_err());
+    assert_eq!(bus.pending_inbox_events("a").await.unwrap().len(), 1);
+    assert!(bus.pending_inbox_events("new").await.unwrap().is_empty());
+    bus.commit_resume(batch(), pending.clone()).await.unwrap();
+    drop(bus);
+    let bus = open();
+    assert!(bus.commit_resume(batch(), pending).await.is_err());
+    for name in ["a", "b"] {
+        assert!(bus.pending_inbox_events(name).await.unwrap().is_empty());
+    }
+    assert_eq!(bus.pending_inbox_events("new").await.unwrap().len(), 2);
+}

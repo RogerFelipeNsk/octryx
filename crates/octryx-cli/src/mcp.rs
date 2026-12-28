@@ -634,7 +634,7 @@ fn catalog_entry(name: &str) -> Option<Value> {
             }),
         ),
         tools::WAIT_FOR_EVENTS => (
-            "Espera mensagens por até 45s por padrão. Com correlation_id, só a resposta daquela pergunta. Processe items diretamente e confirme com ack. Repita enquanto houver trabalho pendente.",
+            "Espera mensagens por até 45s por padrão. Com correlation_id, só a resposta daquela pergunta. Processe items diretamente e confirme com ack. Ao receber intervention, pare de consultar e peça ajuda humana.",
             json!({
                 "type": "object",
                 "properties": {
@@ -768,11 +768,11 @@ fn catalog_entry(name: &str) -> Option<Value> {
             json!({ "type": "object", "properties": {}, "required": [] }),
         ),
         tools::HANDOFF_DONE => (
-            "Confirma que o handoff da pausa foi escrito (por exemplo .octryx/handoff.md).",
+            "Confirma que o handoff da pausa foi escrito em .octryx/handoff.md.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Caminho do handoff, relativo ao worktree." }
+                    "path": { "type": "string", "enum":[".octryx/handoff.md"],"description": "Arquivo de handoff no worktree." }
                 },
                 "required": ["path"]
             }),
