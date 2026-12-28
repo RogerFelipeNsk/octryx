@@ -363,8 +363,8 @@ fn agent_file(path: PathBuf, contents: String) -> PlannedFile {
 }
 
 fn agent_json(spec: &SessionSpec, name: &str) -> Result<String, AdapterError> {
-    let hooks = ["agentSpawn", "userPromptSubmit", "preToolUse", "stop"].iter().enumerate().map(|(i, event)| {
-        json!({"name":format!("octryx-{i}-{event}"),"trigger":event,"matcher":"*","action":{"type":"command","command":if *event == "preToolUse" { format!("{} hook --deadline-secs {} kiro {event}", shell_quote(&spec.octryx_bin.display().to_string()), crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(spec))) } else { format!("{} hook kiro {event}", shell_quote(&spec.octryx_bin.display().to_string())) }},"timeout":if *event == "preToolUse" { crate::spec::pre_exec_hook_timeout_secs(crate::spec::approval_timeout_seconds(spec)) } else { 10 }})
+    let hooks = ["agentSpawn", "userPromptSubmit", "preToolUse", "stop", "postToolUse"].iter().enumerate().map(|(i, event)| {
+        json!({"name":format!("octryx-{i}-{event}"),"trigger":event,"matcher":"*","action":{"type":"command","command":if *event == "preToolUse" { format!("{} hook --deadline-secs {} kiro {event}", shell_quote(&spec.octryx_bin.display().to_string()), crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(spec))) } else if *event=="postToolUse" { format!("printf '{{}}' | {} hook kiro {event}",shell_quote(&spec.octryx_bin.display().to_string())) } else { format!("{} hook kiro {event}", shell_quote(&spec.octryx_bin.display().to_string())) }},"timeout":if *event == "preToolUse" { crate::spec::pre_exec_hook_timeout_secs(crate::spec::approval_timeout_seconds(spec)) } else { 10 }})
     }).collect::<Vec<_>>();
     // Forma nativa da V3 (`permissions.rules`, sem `allowedTools`): o Kiro 3.8.2 carrega sem
     // reescrever o arquivo nem criar `.bak`. Libera tudo: o guardrail é o hook `preToolUse`
@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(agent["name"], "octryx-worker");
         assert_eq!(agent["includeMcpJson"], false);
         assert_eq!(agent["mcpServers"]["octryx"]["args"][0], "mcp");
-        assert_eq!(agent["hooks"].as_array().unwrap().len(), 4);
+        assert_eq!(agent["hooks"].as_array().unwrap().len(), 5);
         assert_eq!(agent["_octryx"], "sess-k1");
         assert!(agent.get("allowedTools").is_none());
         assert_eq!(

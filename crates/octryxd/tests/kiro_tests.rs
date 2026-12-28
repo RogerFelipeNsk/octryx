@@ -98,6 +98,7 @@ hook preToolUse "{$sid,\"hook_event_name\":\"PreToolUse\",\"cwd\":\"$PWD\",\"too
 mv preToolUse.rc deny.rc; mv preToolUse.err deny.err
 hook preToolUse "{$sid,\"hook_event_name\":\"PreToolUse\",\"cwd\":\"$PWD\",\"tool_use_id\":\"t2\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"echo hi\",\"description\":\"echo\"}}"
 mv preToolUse.rc allow.rc
+hook postToolUse '{}'
 hook stop "{$sid,\"hook_event_name\":\"Stop\",\"cwd\":\"$PWD\"}"
 touch fake-done
 sleep 30
@@ -335,6 +336,7 @@ async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
         .await;
     let trace = &metrics["result"]["timing"];
     let marks = trace["marks"].as_array().unwrap();
+    assert!(marks.iter().any(|m| m[2] == "post_tool"));
     let decision = marks.iter().find(|m| m[2] == "allow").unwrap();
     let stages: Vec<_> = marks
         .iter()
