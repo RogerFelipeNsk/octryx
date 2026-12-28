@@ -81,6 +81,8 @@ O daemon considera o menor saldo aplicável entre execução, perfil e conta do 
 
 ## Retomar uma execução
 
+Se a execução estiver `ACTIVE`, use `octryx runs --json` para localizar o `lead_session_id` atual e `octryx attach ID_DA_SESSAO` para reconectar. Esse ID pode mudar a cada retomada. Para trocar de lead, execute `octryx pause ID_DA_RUN`, aguarde `PAUSED` e então use `octryx codex --resume ID_DA_RUN`. A troca de cliente usa o briefing e não transfere a conversa nativa.
+
 1. Na pausa, o agente grava `.octryx/handoff.md` e chama `handoff_done` com esse caminho. Guarde decisões, trabalho pendente e testes. Exclua credenciais e transcrições.
 2. No diretório do projeto, consulte `octryx runs --all` e execute `octryx codex --resume RUN_ID`, substituindo o perfil e o identificador conforme necessário. Após uma queda, procure a execução pausada com motivo `daemon_crash`.
 3. O lead consulta a ferramenta MCP `status(summary=true, offset=0)`. Siga `next_offset` enquanto houver outra página. Confira tarefa, rodada, commit, resultado e contagem de checks, bloqueios e `next_action`. Se `incomplete_history` estiver ativo, peça validação humana antes de repetir ações.

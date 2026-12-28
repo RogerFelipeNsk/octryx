@@ -2336,6 +2336,12 @@ impl SessionService {
             let Some(run) = runs.get(&params.run_id) else {
                 return Err(SessionError::RunNotFound(params.run_id.clone()));
             };
+            if run.status == RunStatus::Active {
+                return Err(SessionError::InvalidParams(format!(
+                    "run '{}' já está ACTIVE. Reconecte ao lead com octryx attach {}. Para trocar de lead, use octryx pause {} e aguarde PAUSED antes de retomar.",
+                    params.run_id, run.lead_session_id, params.run_id
+                )));
+            }
             if run.status != RunStatus::Paused {
                 return Err(SessionError::InvalidParams(format!(
                     "run '{}' está no estado {:?}, esperado PAUSED para retomada",
