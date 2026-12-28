@@ -932,6 +932,8 @@ pub struct AgentMessageDeliveredPayload {
 pub const METHOD_TASK_SIGNAL: &str = "task.signal";
 /// `task.resume`: reabre uma task bloqueada por ação humana.
 pub const METHOD_TASK_RESUME: &str = "task.resume";
+/// Encerra o daemon somente se estiver ocioso, sem interromper sessões.
+pub const METHOD_SYSTEM_STOP_IDLE: &str = "system.stop_idle";
 /// `system.stop_all`: kill switch (encerra todas as sessões do daemon).
 pub const METHOD_SYSTEM_STOP_ALL: &str = "system.stop_all";
 

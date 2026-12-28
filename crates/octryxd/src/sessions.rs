@@ -2552,6 +2552,40 @@ impl SessionService {
         }
     }
 
+    pub(crate) fn idle_for_update(&self) -> bool {
+        if self
+            .inner
+            .runs
+            .read()
+            .expect("runs")
+            .values()
+            .any(|run| !matches!(run.status, RunStatus::Paused | RunStatus::Ended))
+        {
+            return false;
+        }
+        if self
+            .inner
+            .entries
+            .read()
+            .expect("entries")
+            .values()
+            .any(|e| !e.is_exited())
+        {
+            return false;
+        }
+        if self
+            .inner
+            .cycle_jobs
+            .lock()
+            .expect("jobs")
+            .iter()
+            .any(|job| !job.handle.is_finished())
+        {
+            return false;
+        }
+        !self.inner.approvals.has_pending_requests()
+    }
+
     /// Kill switch (`system.stop_all`): encerra todas as sessões e subprocessos sem órfãos,
     /// leva tasks em andamento para `BLOCKED` com `guardrail: "stop_all"` e notifica (TASK-A3).
     pub async fn stop_all(&self, reason: Option<String>) -> Result<Value, SessionError> {

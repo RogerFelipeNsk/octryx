@@ -89,6 +89,13 @@ impl DaemonHandle {
             .context("tarefa principal do daemon entrou em pânico")?
     }
 
+    /// Observa o fim da tarefa sem consumir o handle ao cancelar o select.
+    pub async fn finished(&mut self) -> Result<()> {
+        (&mut self.task)
+            .await
+            .context("tarefa principal do daemon entrou em pânico")?
+    }
+
     /// Aguarda o encerramento da tarefa principal do daemon sem enviar sinal de shutdown.
     pub async fn wait(self) -> Result<()> {
         self.task
@@ -296,6 +303,8 @@ async fn start_daemon_inner(
         );
     }
     let ctx = ControlContext {
+        admission: Arc::new(tokio::sync::RwLock::new(false)),
+        stop_idle: shutdown_tx.clone(),
         service: CoreService::with_clock(Arc::clone(&bus), Arc::clone(&clock)),
         sessions,
         started_at: Instant::now(),

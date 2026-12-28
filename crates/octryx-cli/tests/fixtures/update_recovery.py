@@ -75,7 +75,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         shutil.copy2(file, backup / file.name)
     (backup / "hashes").write_text(digest)
     previous = daemon.stat().st_ino
-    subprocess.run(rollback, check=True, timeout=60)
+    child = subprocess.Popen([daemon, "--data-dir", root / "two"], stdout=subprocess.DEVNULL)
+    try:
+        for _ in range(200):
+            if (root / "two/octryxd.sock").exists():
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("daemon ocioso indisponível")
+        subprocess.run(rollback, check=True, timeout=60)
+        assert child.wait(timeout=10) == 0
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)
     assert daemon.stat().st_ino != previous
 
     # O daemon falso impede a última renomeação da restauração neste diretório.

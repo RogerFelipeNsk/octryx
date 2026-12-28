@@ -291,6 +291,43 @@ fn lock(path: &Path, message: &str) -> Result<File> {
     Ok(file)
 }
 
+// Apenas um daemon da própria instalação pode liberar o lock. Não enviar
+// sinais a PIDs, não iniciar daemon e nunca recorrer ao kill switch.
+async fn release_idle_lock(data: &Path, dir: &Path) -> Result<()> {
+    let path = data.join("octryxd.lock");
+    if lock_busy(&path) != Some(true) {
+        return Ok(());
+    }
+    let Some(expected) = octryx_core::api::executable_identity(&dir.join("octryxd")) else {
+        return Ok(());
+    };
+    let request = async {
+        let mut client = ControlClient::connect(data).await?;
+        let ping: SystemPingResult =
+            serde_json::from_value(client.call("system.ping", Value::Null).await?)?;
+        if ping.exe_id.as_ref() != Some(&expected) {
+            return Ok(false);
+        }
+        let reply = client
+            .call(octryx_core::api::METHOD_SYSTEM_STOP_IDLE, json!({}))
+            .await?;
+        Ok::<_, anyhow::Error>(reply["stopping"] == true)
+    };
+    if matches!(
+        tokio::time::timeout(Duration::from_secs(2), request).await,
+        Ok(Ok(true))
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock_busy(&path) == Some(true) || lock_busy(&dir.join("octryxd")) == Some(true) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("troca adiada, aguardando liberação do daemon ocioso")?;
+    }
+    Ok(())
+}
+
 pub(super) async fn run(
     data: Option<PathBuf>,
     json: bool,
@@ -360,6 +397,7 @@ pub(super) async fn run(
         tempfile::tempdir_in(dir).context("sem espaço ou diretório sem permissão de escrita")?;
     let data = resolve_data_dir(data)?;
     fs::create_dir_all(&data)?;
+    release_idle_lock(&data, dir).await?;
     let _daemon = lock(
         &data.join("octryxd.lock"),
         "troca adiada: daemon ativo mesmo sem sessões. Confira octryx sessions e octryx runs. Pause as execuções e, quando for seguro encerrar todas as sessões, use octryx stop --all e repita a operação",

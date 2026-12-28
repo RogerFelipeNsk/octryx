@@ -17,10 +17,10 @@ use octryx_core::api::{
     METHOD_INBOX_ACK, METHOD_INBOX_READ, METHOD_MSG_REPLY, METHOD_MSG_SEND, METHOD_RUN_END,
     METHOD_RUN_GET, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME, METHOD_SESSION_ATTACH,
     METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_LIST, METHOD_SESSION_SPAWN,
-    METHOD_SYSTEM_STOP_ALL, METHOD_TASK_RESUME, METHOD_TASK_SIGNAL, MsgReplyParams, MsgSendParams,
-    RunEndParams, RunPauseParams, RunRef, RunResumeParams, SessionAttachParams, SessionKillParams,
-    SessionListParams, SessionRef, SessionSpawnParams, SystemPingResult, TaskResumeParams,
-    TaskSignalParams, TokenParams,
+    METHOD_SYSTEM_STOP_ALL, METHOD_SYSTEM_STOP_IDLE, METHOD_TASK_RESUME, METHOD_TASK_SIGNAL,
+    MsgReplyParams, MsgSendParams, RunEndParams, RunPauseParams, RunRef, RunResumeParams,
+    SessionAttachParams, SessionKillParams, SessionListParams, SessionRef, SessionSpawnParams,
+    SystemPingResult, TaskResumeParams, TaskSignalParams, TokenParams,
 };
 use octryx_core::{Participant, SessionState, SubjectFilter, Task, TaskId};
 use octryx_pty::AttachHandle;
@@ -146,6 +146,8 @@ const fn default_list_limit() -> usize {
 /// Contexto compartilhado pelos handlers da Control API.
 #[derive(Clone)]
 pub struct ControlContext {
+    pub(crate) admission: Arc<tokio::sync::RwLock<bool>>,
+    pub(crate) stop_idle: watch::Sender<bool>,
     pub service: CoreService,
     pub sessions: SessionService,
     pub started_at: Instant,
@@ -517,6 +519,23 @@ pub async fn handle_connection(
 
 async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
     let id = req.id;
+    // Uma atualização nunca espera atrás de uma RPC que possa iniciar trabalho.
+    // Após fechar a admissão, nenhuma conexão já aceita pode criar uma sessão.
+    if req.method == METHOD_SYSTEM_STOP_IDLE {
+        let Ok(mut closed) = ctx.admission.try_write() else {
+            return ok_response(id, serde_json::json!({"stopping":false}));
+        };
+        let idle = !*closed && ctx.sessions.idle_for_update();
+        if idle {
+            *closed = true;
+            ctx.stop_idle.send_replace(true);
+        }
+        return ok_response(id, serde_json::json!({"stopping":idle}));
+    }
+    let closed = ctx.admission.read().await;
+    if *closed {
+        return err_response(id, -32603, "daemon encerrando para atualização", None);
+    }
     match req.method.as_str() {
         "system.ping" => {
             let uptime_ms = u64::try_from(ctx.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1465,6 +1484,7 @@ mod tests {
             (METHOD_APPROVAL_DECIDE, MethodClass::HumanAction),
             (METHOD_CLEAN_LIST, MethodClass::HumanRead),
             (METHOD_CLEAN_APPLY, MethodClass::HumanAction),
+            (METHOD_SYSTEM_STOP_IDLE, MethodClass::HumanAction),
             (METHOD_SYSTEM_STOP_ALL, MethodClass::HumanAction),
         ];
 
@@ -1538,6 +1558,7 @@ mod tests {
                 "METHOD_APPROVAL_DECIDE" => Some(METHOD_APPROVAL_DECIDE),
                 "METHOD_CLEAN_LIST" => Some(METHOD_CLEAN_LIST),
                 "METHOD_CLEAN_APPLY" => Some(METHOD_CLEAN_APPLY),
+                "METHOD_SYSTEM_STOP_IDLE" => Some(METHOD_SYSTEM_STOP_IDLE),
                 "METHOD_SYSTEM_STOP_ALL" => Some(METHOD_SYSTEM_STOP_ALL),
                 _ => None,
             }

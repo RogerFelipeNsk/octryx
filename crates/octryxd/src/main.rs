@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
         None => default_data_dir()?,
     };
 
-    let handle = start_daemon(DaemonConfig {
+    let mut handle = start_daemon(DaemonConfig {
         data_dir: data_dir.clone(),
         rebuild_projections: cli.rebuild_projections,
     })
@@ -62,6 +62,7 @@ async fn main() -> Result<()> {
 
     let mut sigterm = signal(SignalKind::terminate())?;
     tokio::select! {
+        result=handle.finished()=>return result,
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("SIGINT recebido, encerrando octryxd");
         }

@@ -369,6 +369,10 @@ async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
     })
     .await
     .unwrap();
+    assert_eq!(
+        rpc.call("system.stop_idle", json!({})).await["result"]["stopping"],
+        false
+    );
     let silent = session_state(&mut rpc, "fast").await;
     let managed_start = std::time::Instant::now();
     fs::write(path.join("fast/go-on"), "").unwrap();
@@ -469,4 +473,27 @@ exit 0"#.into()],
     a.write(b"yes\n").unwrap();
     assert_eq!(ar.recv_timeout(timeout).unwrap().data, "state=working");
     assert_eq!(a.wait(), Some(0));
+}
+
+#[tokio::test]
+async fn idle_shutdown_acknowledges_and_closes_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    use serde_json::json;
+    let daemon = octryxd::start_daemon(DaemonConfig {
+        data_dir: tmp.path().to_owned(),
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    let socket = daemon.socket_path().to_owned();
+    let mut rpc = RpcClient::connect(&socket).await;
+    assert_eq!(
+        rpc.call("system.stop_idle", json!({})).await["result"]["stopping"],
+        true
+    );
+    tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!socket.exists());
 }
