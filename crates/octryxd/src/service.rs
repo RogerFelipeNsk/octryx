@@ -797,6 +797,37 @@ impl CoreService {
             .ok_or_else(|| CoreServiceError::NotFound(task_id.clone()))
     }
 
+    pub(crate) async fn permission_report(&self) -> Result<serde_json::Value, CoreServiceError> {
+        let tip = self.bus.latest_sequence().await?;
+        let mut next = tip.saturating_sub(1999).max(1);
+        let filter = SubjectFilter::parse(">").expect("filtro global");
+        let mut counts = std::collections::BTreeMap::new();
+        let mut scanned = 0;
+        while next <= tip {
+            let page = self.bus.list(&filter, Some(next), 64).await?;
+            if page.is_empty() {
+                break;
+            }
+            let start = next;
+            for item in page {
+                if item.seq > tip {
+                    break;
+                }
+                next = item.seq + 1;
+                scanned += 1;
+                if let Some(kind) =
+                    permission_signal(item.event.subject.as_str(), &item.event.payload)
+                {
+                    *counts.entry(kind).or_insert(0_u64) += 1;
+                }
+            }
+            if start == next {
+                break;
+            }
+        }
+        Ok(serde_json::json!({"events_scanned":scanned,"through_seq":tip,"signals":counts}))
+    }
+
     /// Lista eventos paginados por filtro de subject.
     pub async fn list_events(
         &self,
@@ -1297,4 +1328,224 @@ fn build_request_event(
         builder = builder.run_id(rid);
     }
     Ok(builder.build_with_source(requester, req_id, now))
+}
+
+// Só chaves fixas atravessam o RPC. Regras, comandos e saídas podem conter segredos.
+fn permission_signal(subject: &str, payload: &serde_json::Value) -> Option<&'static str> {
+    let (family, rest) = subject.split_once('.')?;
+    let (_, kind) = rest.split_once('.')?;
+    match (family, kind) {
+        ("approvals", "requested") => Some("requested"),
+        ("approvals", "expired") => Some("expired"),
+        ("approvals", "decided") => Some("decided"),
+        ("approvals", "cancelled") => Some("cancelled"),
+        ("agents", "turn_failed")
+            if octryx_core::api::AgentTurnFailedPayload::claude_keychain_failure(
+                payload["harness"].as_str()?,
+                payload["detail"].as_str()?,
+            ) =>
+        {
+            Some("claude_keychain")
+        }
+        ("agents", "hook_failure") => Some("hook_failure"),
+        ("agents", "state_changed") => match payload.pointer("/change/detail")?.as_str()? {
+            "Kiro aguarda permissão para uma ferramenta" => Some("kiro_prompt"),
+            "permissão OSC 7501" => Some("osc_prompt"),
+            _ => None,
+        },
+        ("agents", "command_decision") => match payload.pointer("/decision/action")?.as_str()? {
+            "ask" => Some("policy_ask"),
+            "deny" => Some(
+                match payload
+                    .pointer("/decision/rule")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                {
+                    "worker_write_scope" => "write_scope",
+                    "protected_paths" => "protected_path",
+                    rule if rule.contains("git") => "git_policy",
+                    _ => "policy_deny",
+                },
+            ),
+            _ => None,
+        },
+        ("tasks", "checks.failed") => {
+            let mut signal = None;
+            for result in payload["results"].as_array()? {
+                let Some(output) = result["output_tail"].as_str() else {
+                    continue;
+                };
+                for line in output.lines() {
+                    let text = line.to_ascii_lowercase();
+                    if text.contains("permission denied")
+                        || text.contains("operation not permitted")
+                    {
+                        if text.contains(".git/") {
+                            return Some("possible_git_access");
+                        }
+                        signal = Some("possible_os_access");
+                    }
+                }
+            }
+            signal
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::permission_signal;
+    use serde_json::json;
+
+    #[test]
+    fn classifies_evidence_without_echoing_input() {
+        for (subject, payload, signal) in [
+            (
+                "agents.a.command_decision",
+                json!({"decision":{"action":"deny","rule":"worker_write_scope"}}),
+                Some("write_scope"),
+            ),
+            (
+                "agents.a.command_decision",
+                json!({"decision":{"action":"deny","rule":"secret"}}),
+                Some("policy_deny"),
+            ),
+            (
+                "agents.a.state_changed",
+                json!({"change":{"detail":"Kiro aguarda permissão para uma ferramenta"}}),
+                Some("kiro_prompt"),
+            ),
+            (
+                "agents.a.state_changed",
+                json!({"change":{"detail":"secret"}}),
+                None,
+            ),
+            ("approvals.a.expired", json!({}), Some("expired")),
+            (
+                "tasks.t.checks.failed",
+                json!({"results":[{"output_tail":"secret/.git/index.lock Permission denied"}]}),
+                Some("possible_git_access"),
+            ),
+            (
+                "tasks.t.checks.failed",
+                json!({"results":[{"output_tail":"Operation not permitted"}]}),
+                Some("possible_os_access"),
+            ),
+        ] {
+            assert_eq!(permission_signal(subject, &payload), signal);
+        }
+    }
+
+    #[test]
+    fn ignores_irrelevant_events_and_keeps_metadata_private() {
+        let marker = "private fixture";
+
+        // Eventos irrelevantes ou sem os campos esperados não geram sinal.
+        for (subject, payload) in [
+            ("agents.a.output", json!({"data": marker})),
+            (
+                "agents.a.state_changed",
+                json!({"change": {"detail": marker}}),
+            ),
+            ("agents.a.state_changed", json!({})),
+            (
+                "agents.a.command_decision",
+                json!({"decision": {"action": "allow"}}),
+            ),
+            ("agents.a.command_decision", json!({"decision": {}})),
+            (
+                "agents.a.turn_failed",
+                json!({"harness": "codex", "detail": "can't save to the Keychain"}),
+            ),
+            ("agents.a.turn_failed", json!({"harness": "claude-code"})),
+            (
+                "tasks.t.checks.failed",
+                json!({"results": [{"output_tail": marker}]}),
+            ),
+            ("tasks.t.checks.failed", json!({"results": [{}]})),
+            ("tasks.t.checks.failed", json!({})),
+            ("tasks.t.created", json!({"title": marker})),
+            ("approvals.a.unknown", json!({"summary": marker})),
+            ("approvals", json!({})),
+            ("agents.a", json!({})),
+        ] {
+            assert_eq!(permission_signal(subject, &payload), None, "{subject}");
+        }
+
+        // Sinais relevantes devolvem apenas chaves fixas, sem repetir o conteúdo do payload.
+        let casos = [
+            (
+                "agents.a.turn_failed",
+                json!({"harness": "claude-code", "detail": format!("can't save to the Keychain {marker}")}),
+                "claude_keychain",
+            ),
+            (
+                "agents.a.command_decision",
+                json!({"decision": {"action": "ask", "rule": marker, "reason": marker}}),
+                "policy_ask",
+            ),
+            (
+                "agents.a.command_decision",
+                json!({"decision": {"action": "deny", "rule": "git_push", "reason": marker}}),
+                "git_policy",
+            ),
+            (
+                "agents.a.command_decision",
+                json!({"decision": {"action": "deny", "rule": "protected_paths"}}),
+                "protected_path",
+            ),
+            (
+                "agents.a.command_decision",
+                json!({"decision": {"action": "deny"}}),
+                "policy_deny",
+            ),
+            (
+                "agents.a.hook_failure",
+                json!({"error": marker}),
+                "hook_failure",
+            ),
+            (
+                "approvals.a.requested",
+                json!({"summary": marker}),
+                "requested",
+            ),
+            ("approvals.a.decided", json!({"summary": marker}), "decided"),
+            (
+                "approvals.a.cancelled",
+                json!({"summary": marker}),
+                "cancelled",
+            ),
+            (
+                "agents.a.state_changed",
+                json!({"change": {"detail": "permissão OSC 7501"}}),
+                "osc_prompt",
+            ),
+        ];
+        for (subject, payload, esperado) in casos {
+            let sinal = permission_signal(subject, &payload);
+            assert_eq!(sinal, Some(esperado), "{subject}");
+            let texto = sinal.unwrap();
+            assert!(!texto.contains(marker));
+        }
+    }
+
+    #[test]
+    fn git_evidence_must_share_a_line_with_the_error_and_takes_priority() {
+        let subject = "tasks.t.checks.failed";
+        let mut payload =
+            json!({"results":[{"output_tail":"listed .git/index\nother: permission denied"}]});
+        assert_eq!(
+            permission_signal(subject, &payload),
+            Some("possible_os_access")
+        );
+        payload["results"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"output_tail":".git/index.lock: Operation not permitted"}));
+        assert_eq!(
+            permission_signal(subject, &payload),
+            Some("possible_git_access")
+        );
+    }
 }

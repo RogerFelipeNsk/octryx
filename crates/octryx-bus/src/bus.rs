@@ -74,6 +74,11 @@ pub trait EventBus: Send + Sync {
         from_seq: Option<u64>,
     ) -> BoxFuture<'_, Result<BoxStream<'static, Result<SequencedEvent, BusError>>, BusError>>;
 
+    /// Última sequência persistida, ou zero quando o log está vazio.
+    fn latest_sequence(&self) -> BoxFuture<'_, Result<u64, BusError>> {
+        Box::pin(async { Err(BusError::InvalidArgument("sequência indisponível".into())) })
+    }
+
     /// Lê eventos paginados que casam com `filter` a partir de `from_seq`.
     fn list(
         &self,

@@ -66,6 +66,7 @@ impl Drop for Lease {
 pub(crate) struct Runtime {
     lease: Option<Lease>,
     cache: Option<tempfile::TempDir>,
+    worker_tmp: Option<tempfile::TempDir>,
     files: Vec<PathBuf>,
 }
 impl Runtime {
@@ -258,7 +259,29 @@ impl Runtime {
         spec.cache_dir = self.cache.as_ref().map(|d| d.path().to_owned());
         spec.proxy_port = self.lease.as_ref().map(|l| l.group.proxy.port());
     }
+    // O dono é o runtime da sessão. A saída do worker libera apenas a pasta criada aqui.
+    pub fn prepare_worker_tmp(&mut self) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(cache) = &self.cache {
+            std::fs::set_permissions(
+                cache.path().join("tmp"),
+                std::fs::Permissions::from_mode(0o700),
+            )?;
+        } else if self.worker_tmp.is_none() {
+            self.worker_tmp = Some(
+                tempfile::Builder::new()
+                    .prefix("octryx-worker-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir()?,
+            );
+        }
+        Ok(())
+    }
+
     pub fn apply_env(&self, env: &mut BTreeMap<String, String>) {
+        if let Some(tmp) = &self.worker_tmp {
+            env.insert("TMPDIR".into(), tmp.path().display().to_string());
+        }
         if let Some(cache) = &self.cache {
             for (name, dir) in [
                 ("TMPDIR", "tmp"),

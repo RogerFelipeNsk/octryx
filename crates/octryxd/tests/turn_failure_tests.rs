@@ -358,6 +358,18 @@ async fn lead_stop_failure_notifies_once_sets_warning_and_stop_clears() {
         .unwrap();
     assert_eq!(events.len(), 3);
     assert_eq!(read_notifications(&notified).len(), 3);
+    hook(&mut rpc, &lead,"StopFailure",json!({
+        "error":"invalid_request",
+        "last_assistant_message":"Could not refresh your login: can't save to the Keychain · untrusted-tail"
+    })).await;
+    let notices = wait_notifications(&notified, 4).await;
+    assert!(notices[3][1].contains("claude auth login"));
+    assert!(notices[3][1].contains("sandbox"));
+    assert!(notices[3][1].contains("claude doctor"));
+    assert!(!notices[3][1].contains("untrusted-tail"));
+    let report = rpc.call("doctor.permissions", json!({})).await;
+    assert_eq!(report["signals"]["claude_keychain"], 1);
+    assert!(!report.to_string().contains("untrusted-tail"));
 
     daemon.shutdown().await.unwrap();
 }
@@ -501,6 +513,37 @@ async fn worker_stop_failure_notifies_lead_and_suppresses_idle_warning() {
         .find(|s| s["session_id"] == worker_id.as_str())
         .unwrap();
     assert!(info.get("warning").is_none(), "{info:?}");
+
+    daemon
+        .sessions()
+        .set_approval_timeout_override(Duration::from_millis(150));
+    for _ in 0..2 {
+        hook(
+            &mut rpc,
+            &worker,
+            "PreToolUse",
+            json!({"tool_name":"Bash","tool_input":{"command":"git branch -D private-name"}}),
+        )
+        .await;
+    }
+    let alerts = wait_notifications(&notified, 2).await;
+    assert!(alerts[1][1].contains("octryx approvals"));
+    assert!(!alerts[1][1].contains("private-name"));
+    let msgs = daemon
+        .bus()
+        .list(&SubjectFilter::parse("msgs.lead-w").unwrap(), Some(1), 50)
+        .await
+        .unwrap();
+    let alerts: Vec<_> = msgs
+        .iter()
+        .filter_map(|e| e.event.payload["body"].as_str())
+        .filter(|body| body.contains("aguarda aprovação humana"))
+        .collect();
+    assert_eq!(alerts.len(), 1);
+    assert!(!alerts[0].contains("private-name"));
+    let report = rpc.call("doctor.permissions", json!({})).await;
+    assert_eq!(report["signals"]["requested"], 1);
+    assert_eq!(report["signals"]["expired"], 1);
 
     daemon.shutdown().await.unwrap();
 }

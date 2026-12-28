@@ -61,7 +61,7 @@ fn codex_policy_hook_is_injected_for_lead_and_worker_with_parseable_toml() {
             parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
                 .as_str()
                 .unwrap()
-                .contains("hook --deadline-secs 130 codex PreToolUse")
+                .contains("hook --deadline-secs 310 codex PreToolUse")
         );
         assert!(
             parsed["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"]

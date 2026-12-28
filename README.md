@@ -26,7 +26,7 @@ It is **vendor-agnostic**. Claude Code, Codex CLI, Antigravity (`agy`) and Kiro 
 > [!NOTE]
 > For teams that separate implementation, QA, Git operations and releases, see [role-based workflows](docs/workflows.md). The [example configuration](docs/workflows.example.toml) uses dry-run commands.
 >
-> See the [architecture overview](docs/architecture.md) in Portuguese for the main components and their responsibilities.
+> Em português, consulte o [guia de operação](docs/operacao.md) e a [arquitetura](docs/architecture.md).
 
 See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURITY.md) to report a vulnerability.
 
@@ -47,6 +47,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 - [Command policy and approvals](#command-policy-and-approvals)
 - [GitHub access by session](#github-access-by-session)
 - [Inspecting runs](#inspecting-runs)
+  - [Usage and budgets](#usage-and-budgets)
 - [Diagnosing the environment](#diagnosing-the-environment)
 - [Cleaning old worktrees](#cleaning-old-worktrees)
 - [Security model](#security-model)
@@ -76,7 +77,7 @@ Agents talk through typed events and MCP tools. The human can watch, take over, 
 | Claude Code (`claude`) | `claude-code` | ✅ | ✅ | ✅ | `claude --resume` | 2.1.353 |
 | Codex CLI (`codex`) | `codex` | ✅ | ✅ | ✅ | `codex resume` | 0.179.0 |
 | Antigravity (`agy`) | `antigravity` | ✅ | ✅ | ✅ | `agy --conversation` | 1.6.1 |
-| Kiro CLI (`kiro-cli`) | `kiro` | ✅ | ✅ | ✅ | `kiro-cli chat --resume-id` | 3.13.0 |
+| Kiro CLI (`kiro-cli`) | `kiro` | ✅ | ✅ | ✅ | `kiro-cli chat --resume-id` | 3.14.0 |
 | Cursor (`cursor-agent`) or any other CLI | `pty-generic` | — | ✅ | — | — | — |
 
 Guardrails differ per harness; see [Guardrails by harness and role](#guardrails-by-harness-and-role). Newer harness versions usually work, but these are the ones validated end to end. `octryx doctor` reports the installed versions.
@@ -99,7 +100,9 @@ The script picks your platform, downloads the latest release, checks its SHA-256
 
 ## Upgrade an existing installation
 
-For releases with the built-in updater, run `octryx update --check` to see the current version, latest stable version, platform, installation source and directory permissions. Set `OCTRYX_UPDATE_NOTIFY=1` to check for updates during `octryx status`. Version mismatches with a running daemon always produce a warning.
+Starting with 0.4.0, run `octryx update --check` to see the current version, latest stable version, platform, installation source and directory permissions. Set `OCTRYX_UPDATE_NOTIFY=1` to check for updates during `octryx status`. Version mismatches with a running daemon always produce a warning.
+
+Before updating, check `octryx sessions` and `octryx runs` if the daemon is running. Pause runs you intend to resume. Use `octryx stop --all` only when every live session can be closed. If the updater defers the swap, leave the locks in place and wait for the daemon to exit.
 
 Run `octryx update` after the daemon has stopped. Use the same `--data-dir` as the daemon. The updater defers changes while that directory is locked. It requires a writable release installation, hard links, curl, tar and an authenticated GitHub CLI with `gh attestation verify`. It checks the checksum, release workflow and tag, then tests the installed binaries with a temporary daemon. If the test fails, it restores the previous set. The next launch starts the daemon with your usual data.
 
@@ -141,13 +144,13 @@ cargo build --release --workspace
 
 The binaries land in `target/release/octryx` (CLI and launcher) and `target/release/octryxd` (daemon). Put that directory on `PATH`, or invoke them by path.
 
-Build and test the tree with `scripts/check.sh` (format, clippy, tests). From macOS, `scripts/linux/check.sh` runs the same checks in a Linux container (Docker, or `CONTAINER=podman`).
+Build and test the tree with `scripts/check.sh` (format, clippy, tests). From macOS, `scripts/linux/check.sh` runs the same checks in a Linux container. Set `CONTAINER=kiri` or `CONTAINER=podman` to select the engine.
 
 `cargo install --path crates/octryxd` installs `octryxd` and, on Linux, the `octryx-sandbox` launcher next to it. Keep them together: the daemon looks for the launcher in its own folder.
 
 ## Quick start
 
-For multiple repositories, run `octryx workspace list` in the parent folder, then `octryx workspace init` and `octryx workspace run <project> codex`. Review the generated bases first. See [workspaces and coordinated releases](docs/workspaces.md). An unconfigured parent still supports a plain-folder lead.
+For multiple repositories, run `octryx workspace list` in the parent folder, then `octryx workspace init`. Review the generated bases and [configure the workflow and permissions](docs/workspaces.md#project-permissions) before launching `octryx workspace run <project> codex`. See [workspaces and coordinated releases](docs/workspaces.md). An unconfigured parent still supports a plain-folder lead.
 
 From a git repository:
 
@@ -222,7 +225,7 @@ With a workflow enabled, the session’s function narrows the catalog and can gr
 
 Inside the lead harness, `/dispatch` is a slash command Octryx injects for the session. The lead fills in the task contract (`goal`, `acceptance`, `allowed_paths`, `checks`) and calls the MCP tools `create_task` and `spawn_agent`. The core validates the contract; an incomplete one is rejected with the reason.
 
-Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx/<session>`. The worktree starts from the lead's current `HEAD`, or from the contract's `base_ref` (commit, branch or tag) when the task sets one. Checks and review compare the delivery with that same starting commit. The reference must already exist locally: Octryx does not run `git fetch`. Reassigning or resuming a task keeps its existing worktree. The worktree stays after the session for a human merge.
+Workers run in a managed worktree (`<data_dir>/worktrees/…`) on branch `octryx/<session>`. An explicit `base_ref` selects a commit, branch or tag. Otherwise the worktree starts from the configured project base in a [managed workspace](docs/workspaces.md) or the lead’s current `HEAD` in a standalone repository. Checks and review compare the delivery with that same starting commit. The reference must already exist locally: Octryx does not run `git fetch`. Reassigning or resuming a task keeps its existing worktree. Ending the run can [remove eligible integrated worktrees](#cleaning-old-worktrees).
 
 ## Configuration
 
@@ -295,13 +298,16 @@ With a default worker, use `/dispatch <task>` or omit `profile` in the MCP tool 
 | `[roles.lead]`, `[roles.worker]` | Optional `profile` for interactive launch or dispatch |
 | `[roles.reviewer]` | `profile`: which harness reviews each delivery |
 | `[run]` | `max_concurrent` workers, `budget_minutes` for the whole run, `close_approved_after_minutes` (default 15, `0` = never) closes an idle worker after its task is approved |
+| `[run]` and `[run.agent_budgets]` | `token_budget` for the run and individual [profile budgets](#usage-and-budgets) |
+| `[run.routes.<function>]` | [Worker selection](docs/workflows.md#choosing-workers) with `standard`, `complex`, `pinned` or `disabled` |
+| `[mcp]` | `wait_for_events_timeout_seconds` caps a single wait |
 | `[guardrails]` | `max_rounds`, `max_minutes` per task, `max_total_minutes`, `same_failure_threshold`, `invalid_verdict_threshold`, `max_causal_depth`, `max_messages_per_minute` |
 | `[sandbox.strict]` | `read`, `write`, `domains` |
 | `[policy]` | `sandbox_profile`, `network_domains`, `isolate_caches`, `deny_patterns`, `ask_patterns`, `destructive_guard`, `undo_checkpoints`, `max_consecutive_denials`, `max_session_denials`, `approval_timeout_seconds`, `lead_sandbox`, `lead_writable`, `worker_sandbox`, `sandbox_deny_read`, `sandbox_allow_read`, `checks_network`, `codex_lead_sandbox` |
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
 | `[ui]` | `prefix_key` for launcher shortcuts |
-| `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`, `needs_attention`, `reviewer_unavailable`); `command = []` turns notifications off. The text can come from agents: pass the placeholders as separate arguments, never inside a shell script |
+| `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`, `needs_attention`, `reviewer_unavailable`, `approval.requested`). `command = []` turns notifications off. The text can come from agents: pass the placeholders as separate arguments, never inside a shell script |
 | `workflow` and `[workflows.<name>]` | Active workflow name at the top level, with `lead`, `roles` and `default` in the named table |
 | `[functions.<name>]` | Role, profile, grants, project paths, delegation, checks, branch limits and approval requirements |
 
@@ -347,7 +353,9 @@ In the default workflow a worker delivers by committing. In the [separate GitFlo
 3. Checks pass → a **oneshot reviewer** (read-only tools) writes a verdict.
 4. `approved` → the task is done. `changes_requested` → another round. Too many rounds, no progress, oscillation or a time budget → **escalated** to the human.
 
-`octryx task show TASK-101` prints the projected state plus the last checks and verdict. `octryx task status TASK-101` is the short form. `octryx task create -f example/task.json`, `octryx task assign`, `octryx task cancel` and `octryx task resume TASK-101 --reason "retry after fixing the blocker"` are the human-side commands. Resume is limited to `ESCALATED` and `BLOCKED` tasks; it starts a new guardrail epoch. If only the review failed and the delivered commit is unchanged, resume repeats just the review.
+`octryx task show TASK-101` prints the projected state plus the last checks and verdict. `octryx task status TASK-101` is the short form. `octryx task create -f crates/octryx-cli/examples/task.json` (adapt the [example](crates/octryx-cli/examples/task.json) to your run), `octryx task assign`, `octryx task cancel` and `octryx task resume TASK-101 --reason "retry after fixing the blocker"` are the human-side commands. Resuming an `ESCALATED` or `BLOCKED` task starts a new guardrail epoch.
+
+Repeating just the review requires a clean worktree at the submitted commit and matching evidence for the contract, resolved base, round, submission and check policy. If the runtime reports `stale_checks`, inspect the task and obtain fresh validation. Older histories can lack this evidence.
 
 ## Pause, resume and end
 
@@ -360,6 +368,10 @@ A run can stop in the middle of a round without losing the worktree or pending i
 | End | `octryx end run-sess-lead`, lead slash `/end`, or MCP `end_run` |
 
 Pause asks each agent for a handoff, snapshots worktrees onto `refs/octryx/checkpoints/…` without touching the working tree, and records a manifest. Resume prefers native harness resume (`claude --resume`, `codex resume`, `agy --conversation`, `kiro-cli chat --resume-id`) and falls back to a briefing file. You can resume with a different lead harness than the one that paused (`octryx codex --resume`). After a daemon crash the run is recovered as paused (`daemon_crash`) and can be resumed the same way.
+
+Write handoff notes to `.octryx/handoff.md` and use that exact path with `handoff_done`. The daemon ignores other paths in older manifests. If preparing the new sessions fails before the transfer commits, fix the reported problem and retry the paused run. Re-enable GitHub for each new session that needs it.
+
+Resume transfers pending messages and records the new sessions in one SQLite transaction. A missing acknowledgment can still cause redelivery. Check whether the action already happened before repeating it. For a pending question, the sender waits with the original `ask` ID as `correlation_id`. The recipient uses the newly delivered ID for `reply` and `ack`. After three consecutive empty waits, `wait_for_events` returns `intervention`. Stop polling and ask for help if blocked.
 
 `octryx runs` lists active runs; `octryx runs --all` includes ended ones. `octryx stop --all` is the kill switch: it ends every live session and then the daemon, which starts again on demand.
 
@@ -423,7 +435,13 @@ octryx deny appr-1 --note "stay on the task branch"
 
 or with `Ctrl-] a` in the launcher (`y` / `n`). Each request stores and displays (`approval.list`, `octryx approvals`, and `--json`) the full command with known secrets masked and control characters shown visibly (`\n`, `\x1b`) up to 16 KiB, along with the working directory, matching rule, resolved targets when identified by `destructive_guard` (up to 5), session, task, and timestamps. Commands above 16 KiB are truncated with a warning and can only be denied; system notifications stay short.
 
-With no decision before `approval_timeout_seconds` (default 120), the hook denies and tells the agent to wait for the runtime message without working around the denial, while the request stays open marked as waiting for a decision. Repeating the exact same command while a request is open denies with the same request ID without duplicating the request or notification. While a worker has an open approval request, its round and total task clocks pause for up to 24 hours.
+New worker tool requests notify the lead and, by default, the desktop. The notice includes the request ID. Inspect the command in `octryx approvals` before deciding. If your configuration lists events explicitly, add `approval.requested` to `[notify] on`. Existing runs keep their original policy.
+
+Run `octryx doctor permissions` with a matching daemon to summarize the last 2,000 event positions across all sessions. The report counts policy decisions, approval events, native prompts, Claude Keychain failures and possible access errors in failed checks. Use `--json` for counts without commands or paths. For Claude login refresh failures on macOS, run `claude doctor` in a trusted directory outside Octryx. Seatbelt can block writes to an unlocked Keychain. Renew the login outside the sandbox and test a message in Claude directly. If sandboxed refresh keeps failing, use another lead and follow the [Claude recovery guide](https://code.claude.com/docs/en/troubleshoot-install).
+
+Kiro workers should use the absolute directory returned by `printenv TMPDIR` for temporary files. The daemon removes the session directory on normal teardown. The standard OS sandbox still allows some shared temporary locations.
+
+With no decision before `approval_timeout_seconds` (default 300), the hook denies and tells the agent to wait for the runtime message without working around the denial, while the request stays open marked as waiting for a decision. Repeating the exact same command while a request is open denies with the same request ID without duplicating the request or notification. While a worker has an open approval request, its round and total task clocks pause for up to 24 hours.
 
 Deciding an expired request sends a structured runtime message to the agent (`decisão`, `pedido`, `escopo`, `instrução do humano`, `próximo passo`). A late approval creates a single-use grant valid for 30 minutes scoped to the exact session, tool, command bytes (by hash), and working directory; `deny` rules always take precedence. On approval, the human's note is delivered in the hook response when the harness supports it (`antigravity`), and otherwise by runtime message. Open requests are cancelled when the session or run ends, and on daemon restart open requests are marked cancelled with no grants surviving.
 
@@ -482,7 +500,11 @@ octryx runs [--all]
 
 `octryx sessions` includes `warning` when a harness reports an operational problem. A common cause is a global hook resolving an outdated binary earlier in `PATH` (for example, an old `rtk`); `octryx doctor` helps identify missing or duplicate hook commands.
 
-Session metrics include unique and repeated message bodies, retries, empty waits and payload sizes. A pending count or a terminal hint can refer to a message without repeating its body. The lead gets a short approval notice and can fetch details with `read_review`. Use `status(summary=true)` for a compact task summary.
+Session metrics include unique and repeated message bodies, retries, empty waits and payload sizes. A pending count or a terminal hint can refer to a message without repeating its body. The lead can fetch the full verdict with `read_review`.
+
+The lead receives a summary on completion or a blocker. Call the MCP tool `status(summary=true, offset=0)` and follow `next_offset` for more pages of up to four tasks each. Check the commit, round, check count and outcome, guardrail and next action. If `incomplete_history` is true, seek human validation before repeating work. Current adapters leave native client history intact.
+
+### Usage and budgets
 
 The installed CLI includes the monitor. Only this command requires Python 3. Run `octryx consumo onda --vigiar` from a Codex session, or supply the lead JSONL with `--sessao FILE`. Include separate sessions with `--worker FILE` and `--revisor FILE`. The monitor prints changes to the terminal at 30%, 20% and 10% remaining quota. Add `--continuo` to keep monitoring after 10%.
 
@@ -502,7 +524,7 @@ octryx sessions metrics "$WORKER_ID" > worker-metrics.json
 octryx consumo metricas lead-metrics.json worker-metrics.json
 ```
 
-Other clients can supply JSON on standard input, for example `{"tokens":{"input":120,"cached":80,"output":12},"credits_milli":25}`. Input includes cached tokens. Credits are client-declared thousandths of a credit. An optional `account` object takes `remaining_percent` and a Unix timestamp in seconds called `resets_at`. Missing counters stay unknown. Provide one cumulative stream per session, excluding child sessions and previous runs. Repeated snapshots replace prior counts. The summary rejects repeated session IDs and groups by adapter and function. Active time sums busy intervals, so overlapping agents contribute separately.
+Other clients can supply JSON on standard input, for example `{"tokens":{"input":120,"cached":80,"output":12},"credits_milli":25}`. Input includes cached tokens. Credits are client-declared thousandths of a credit. An optional `account` object takes `remaining_percent` and a Unix timestamp in seconds called `resets_at`. Missing counters stay unknown. Provide one cumulative stream per session, excluding child sessions and previous runs. Repeated snapshots replace prior counts. Cumulative token and credit counters must never decrease. The summary rejects repeated session IDs and groups by adapter and function. Active time sums busy intervals, so overlapping agents contribute separately.
 
 ```toml
 [run]
@@ -720,6 +742,8 @@ flowchart LR
 Code lives under [`crates/`](crates/): `octryx-core`, `octryx-bus`, `octryx-pty`, `octryx-adapters`, `octryx-checks`, `octryx-confinement`, `octryx-netproxy`, `octryxd`, `octryx-cli`. See the [crate map](crates/README.md) and [architecture guide](docs/architecture.md).
 
 ## Contributing
+
+Update the affected guides and the [unreleased changelog](CHANGELOG.md#unreleased) in the same PR as any user-facing change. Run `python3 -B -m unittest discover -s scripts/tests -p test_docs.py` to check release references and local Markdown links. See the [documentation checklist](docs/releasing.md#manutenção-da-documentação).
 
 For compact validation output, use `scripts/check-resumido.sh local`, `linux` or `dados`. Each check keeps a private local log and returns its original exit status. CI uses synthetic data.
 

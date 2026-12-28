@@ -216,9 +216,17 @@ pub struct AgentTurnFailedPayload {
 }
 
 impl AgentTurnFailedPayload {
+    /// Reconhece a falha de gravação reportada pelo Claude, inclusive como invalid_request.
+    pub fn claude_keychain_failure(harness: &str, detail: &str) -> bool {
+        harness == "claude-code" && detail.contains("can't save to the Keychain")
+    }
+
     /// Texto curto exibido em `SessionInfo.warning`.
     #[must_use]
     pub fn warning_text(&self) -> String {
+        if Self::claude_keychain_failure(&self.harness, &self.detail) {
+            return "Claude não conseguiu salvar o login no Chaves do macOS (Keychain). O sandbox pode bloquear a gravação mesmo com o chaveiro desbloqueado. Peça ao usuário para executar claude doctor e renovar o login com claude auth login fora do Octryx. Não repita /login na sessão bloqueada.".into();
+        }
         if self.detail.is_empty() {
             format!("erro de API ({})", self.error)
         } else {

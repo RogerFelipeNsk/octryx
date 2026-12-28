@@ -1,6 +1,6 @@
 # Octryx — Arquitetura
 
-Referência da v0.3.0 para macOS e Linux. Para instalar ou operar o Octryx, consulte o [README](../README.md). Para configurar delegação, veja o [guia de funções](workflows.md) e o [exemplo TOML](workflows.example.toml).
+Referência da v0.5.0 para macOS e Linux. Consulte o [guia de operação](operacao.md) e as [instruções de instalação](../README.md#install). Para configurar delegação, veja o [guia de funções](workflows.md) e o [exemplo TOML](workflows.example.toml).
 
 ## Sumário
 
@@ -43,6 +43,7 @@ A distribuição inclui `octryx` e `octryxd`. No Linux também inclui `octryx-sa
 
 | Conceito | Responsabilidade |
 | --- | --- |
+| Workspace de projetos | Define repositórios, bases, dependências e restrições no manifesto `octryx.workspace.toml`. Cada execução seleciona um projeto. |
 | Execução (run) | Agrupa sessões, tarefas e eventos. Mantém a configuração protegida da execução. |
 | Sessão | Processo de um cliente, com identificador próprio, papel, perfil e estado. |
 | Perfil | Seleciona executável, adaptador e opções do cliente, como modelo e esforço. |
@@ -83,6 +84,10 @@ O desenho representa clientes integrados. Um cliente PTY genérico tem menos rec
 | [Funções](../crates/octryxd/src/workflow.rs) e [configuração](../crates/octryx-core/src/functions.rs) | Delegação, catálogo efetivo, auditoria e limites globais. |
 | [Ciclo](../crates/octryxd/src/cycle.rs) e [revisão](../crates/octryxd/src/review.rs) | Verificação do commit, feedback, parecer e nova rodada. |
 | [GitFlow](../crates/octryxd/src/flow_git.rs), [comandos](../crates/octryxd/src/flow_commands.rs) e [GitHub](../crates/octryxd/src/github.rs) | Transferência de patches, checks cadastrados, deploy e operações remotas. |
+| [Atualizador](../crates/octryx-cli/src/update/mod.rs) | Verificação da release, troca de binários, teste de saúde e rollback. |
+| [Projetos](../crates/octryx-core/src/workspace.rs) e [acesso](../crates/octryx-core/src/access.rs) | Descoberta de repositórios, dependências e interseção de permissões. |
+| [Consumo](../crates/octryxd/src/usage.rs) e [roteamento](../crates/octryxd/src/routing.rs) | Contadores por sessão, orçamento e escolha de perfil. |
+| [Resumos](../crates/octryxd/src/wave.rs) e [limpeza](../crates/octryxd/src/clean.rs) | Projeção das decisões e verificação das worktrees após a entrega. |
 
 ## 6. Event bus embutido
 
@@ -95,7 +100,7 @@ Um consumidor durável guarda cursor e entregas pendentes. A falta de confirmaç
 Os [tipos de domínio](../crates/octryx-core/src/domain.rs), os [contratos da API](../crates/octryx-core/src/api.rs) e os [schemas gerados](../schemas/) são a referência para os campos aceitos.
 
 - **Tarefa.** `goal` descreve o resultado, `acceptance` define o aceite, `allowed_paths` delimita o diff, `checks` define verificações e `limits` controla as tentativas.
-- **Base.** Sem `base_ref` explícita, o worker gerenciado parte do HEAD do lead. Uma referência explícita precisa existir localmente. O sistema registra o commit de partida e o utiliza para comparar a entrega.
+- **Base.** Sem `base_ref` explícita, vale a base configurada no projeto de um workspace gerenciado ou o HEAD do lead em um repositório avulso. Uma referência explícita precisa existir localmente. O sistema registra o commit de partida e o utiliza para comparar a entrega.
 - **Evento.** A execução, a tarefa, a origem e a relação de causa permitem vincular a entrega aos seus checks e ao parecer. Um parecer antigo não autoriza um novo commit.
 - **Veredito.** `verdict` indica aprovação ou pedido de mudanças. `summary` resume a decisão e `items` contém os apontamentos.
 
@@ -163,6 +168,8 @@ Um fluxo ativo filtra o catálogo e as ações de `flow` e `github` conforme a f
 
 Uma contagem pendente ou um aviso no terminal pode representar uma mensagem ainda não consumida. Ao receber o conteúdo, processe a mensagem uma vez e confirme com `ack`. Para acompanhar uma onda, use `status(summary=true)` e abra o parecer completo com `read_review` apenas quando necessário.
 
+O lead recebe um resumo ao terminar uma onda ou encontrar um bloqueio. `status(summary=true, offset=0)` recupera páginas de quatro tarefas, incluindo revisão, commit e contagem de checks. Um histórico incompleto pede validação humana. O adapter pode solicitar compactação ao cliente pelo canal nativo apenas ao concluir a onda. Os adapters atuais não expõem esse canal e o daemon não envia comandos pelo terminal para compactar.
+
 ## 11. Ciclo de execução e revisão
 
 ```mermaid
@@ -204,11 +211,17 @@ A execução passa por `Active`, `Pausing`, `Paused` e `Resuming`. O encerrament
 3. Após retomar, habilite novamente o acesso ao GitHub para cada sessão que precisar dele. Confira o estado antes de repetir uma operação externa.
 4. Use `octryx end` para encerrar a execução. Reserve `octryx stop --all` para encerrar todas as sessões e o daemon. Consulte [pausa e retomada](../README.md#pause-resume-and-end).
 
+O daemon aceita apenas `.octryx/handoff.md` como handoff, inclusive ao ler manifestos antigos. Lê handoff e feedback de arquivos regulares de até 32 KiB dentro do worktree. Ignora links simbólicos e arquivos com mais de um vínculo físico. O trecho de handoff tem até 2 KiB. O briefing é substituído de forma atômica.
+
 ### Recuperação de falhas
 
-Uma queda do daemon interrompe os processos e pode impedir a coleta de contexto final. Na próxima inicialização, a recuperação consulta o histórico e marca execuções interrompidas para retomada. O [código de retomada](../crates/octryxd/src/resume.rs) trata os dados de sessão disponíveis. Para uma interrupção planejada, prefira pausar antes de parar o daemon.
+Uma queda do daemon interrompe os processos e pode impedir a coleta de contexto final. Na próxima inicialização, a recuperação consulta o histórico e marca execuções interrompidas para retomada. A [recuperação da execução](../crates/octryxd/src/runs.rs) restaura o manifesto e as mensagens. A [retomada de uma tarefa escalada](../crates/octryxd/src/resume.rs) avalia se é possível repetir apenas a revisão ou os checks. Para uma interrupção planejada, prefira pausar antes de parar o daemon.
+
+A retomada registra `resumed`, as mensagens redirecionadas e a baixa nas caixas antigas em uma transação SQLite. Se ela falhar, o manifesto anterior continua válido. A entrega ainda exige `ack` com o ID entregue. Para perguntas, o remetente continua aguardando a resposta pelo ID original de `ask`. Confirme o resultado da tarefa antes de repetir uma ação externa. Use `wait_for_events` para aguardar sem consultar o modelo em loop. Após três esperas vazias consecutivas, `intervention` orienta interromper consultas e pedir ajuda. Receber mensagens reinicia a contagem.
 
 ## 14. Guardrails
+
+A revisão retomada exige uma árvore limpa no commit entregue e um registro de checks ligado à entrega, contrato, base resolvida, rodada e política. A falta dessa evidência, inclusive em históricos antigos, gera `stale_checks` para intervenção humana. A fila descarta autorizações pendentes ao pausar ou recuperar o daemon.
 
 Os [limites do ciclo](../crates/octryxd/src/guardrails.rs) consideram rodadas, tempo e progresso. Falhas repetidas, entrega sem progresso ou indisponibilidade do revisor podem exigir intervenção humana. Consulte a causa antes de retomar uma tarefa bloqueada ou escalada.
 
@@ -240,21 +253,20 @@ O isolamento não separa contas do mesmo usuário do sistema. Não conceda acess
 | Houve repetição ou espera vazia? | `octryx sessions metrics SESSION_ID` |
 | O que ocorreu na execução? | `octryx events tail` |
 | Há decisões pendentes? | `octryx approvals` |
+| Quais sinais de permissão apareceram recentemente? | `octryx doctor permissions` consulta o RPC humano de leitura `doctor.permissions`. O daemon fixa a sequência final e agrega até 2.000 posições em páginas de 64, sem retornar comandos, caminhos ou mensagens. |
 | Há problema com clientes ou hooks? | `octryx doctor --no-harness-exec` |
 
-`octryx consumo onda` usa telemetria local compatível. Com `--vigiar`, acompanha as faixas de 30%, 20% e 10% de saldo. Registre clientes sem telemetria ao comparar sessões. Contagens locais e tamanho das mensagens não determinam o custo faturado. O lead recebe um resumo ao terminar uma onda ou encontrar um bloqueio. `status(summary=true, offset=0)` recupera páginas de quatro tarefas, incluindo revisão, commit e contagem de checks. Um histórico incompleto pede validação humana. O adapter pode solicitar compactação ao cliente pelo canal nativo apenas ao concluir a onda. Os adapters atuais não expõem esse canal e o daemon não envia comandos pelo terminal para compactar.
-
-O daemon aceita apenas `.octryx/handoff.md` como handoff, inclusive ao ler manifestos antigos. Lê handoff e feedback de arquivos regulares de até 32 KiB dentro do worktree. Ignora links simbólicos e arquivos com mais de um vínculo físico. O trecho de handoff tem até 2 KiB. O briefing é substituído de forma atômica.
-
-A retomada registra `resumed`, as mensagens redirecionadas e a baixa nas caixas antigas em uma transação SQLite. Se ela falhar, o manifesto anterior continua válido. A entrega ainda exige `ack` com o ID entregue. Para perguntas, o remetente continua aguardando a resposta pelo ID original de `ask`. Confirme o resultado da tarefa antes de repetir uma ação externa. Use `wait_for_events` para aguardar sem consultar o modelo em loop. Após três esperas vazias consecutivas, `intervention` orienta interromper consultas e pedir ajuda. Receber mensagens reinicia a contagem.
-
-A revisão retomada exige uma árvore limpa no commit entregue e um registro de checks ligado à entrega, contrato, base resolvida, rodada e política. A falta dessa evidência, inclusive em históricos antigos, gera `stale_checks` para intervenção humana. A fila descarta autorizações pendentes ao pausar ou recuperar o daemon.
+`octryx consumo onda` usa telemetria local compatível. Com `--vigiar`, acompanha as faixas de 30%, 20% e 10% de saldo. Registre clientes sem telemetria ao comparar sessões. Contagens locais e tamanho das mensagens não determinam o custo faturado.
 
 ## 17. Configuração
 
 Os padrões internos são combinados com `~/.config/octryx/config.toml` e `octryx.toml` do projeto. Use `octryx config show` para conferir as origens. Uma execução ativa preserva uma cópia das configurações protegidas.
 
 Para ativar um fluxo, revise o [exemplo](workflows.example.toml), adapte os perfis e as concessões do sandbox global e defina `workflow = "entrega"` no topo do arquivo do projeto. Os comandos do exemplo usam `/bin/echo`. Consulte as [regras de configuração](workflows.md#enable-a-workflow) antes de usar um comando real.
+
+Em um [workspace com vários repositórios](workspaces.md), o daemon vincula a execução ao projeto selecionado. A política global limita as permissões de cada projeto, função e tarefa. As dependências determinam a ordem de integração. A verificação usa referências locais e exige que os commits declarados estejam disponíveis.
+
+O [roteamento por função](workflows.md#choosing-workers) pertence à configuração global. A escolha considera disponibilidade, separação do revisor e [orçamento](operacao.md#distribuir-trabalho-e-acompanhar-consumo). Ao substituir um worker encerrado, o daemon preserva a worktree e fornece uma nova identidade de sessão.
 
 ## 18. Workspace Rust
 
