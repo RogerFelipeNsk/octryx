@@ -356,6 +356,18 @@ async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
         ]
     );
     assert!(trace["last_pty_ms"].is_number());
+    let stamps: Vec<u64> = marks
+        .iter()
+        .filter(|m| m[1] == decision[1])
+        .map(|m| m[0].as_u64().unwrap())
+        .collect();
+    assert!(stamps.is_sorted());
+    eprintln!(
+        "hook_ms={} decision_ms={} write_ms={}",
+        stamps[6] - stamps[0],
+        stamps[3] - stamps[0],
+        stamps[6] - stamps[5]
+    );
     for private in ["origin", "echo hi", "sess_", "session_id", "worker-tmp"] {
         assert!(!trace.to_string().contains(private));
     }

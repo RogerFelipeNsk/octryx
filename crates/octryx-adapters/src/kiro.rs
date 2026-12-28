@@ -363,8 +363,16 @@ fn agent_file(path: PathBuf, contents: String) -> PlannedFile {
 }
 
 fn agent_json(spec: &SessionSpec, name: &str) -> Result<String, AdapterError> {
-    let hooks = ["agentSpawn", "userPromptSubmit", "preToolUse", "stop", "postToolUse"].iter().enumerate().map(|(i, event)| {
-        json!({"name":format!("octryx-{i}-{event}"),"trigger":event,"matcher":"*","action":{"type":"command","command":if *event == "preToolUse" { format!("{} hook --deadline-secs {} kiro {event}", shell_quote(&spec.octryx_bin.display().to_string()), crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(spec))) } else if *event=="postToolUse" { format!("printf '{{}}' | {} hook kiro {event}",shell_quote(&spec.octryx_bin.display().to_string())) } else { format!("{} hook kiro {event}", shell_quote(&spec.octryx_bin.display().to_string())) }},"timeout":if *event == "preToolUse" { crate::spec::pre_exec_hook_timeout_secs(crate::spec::approval_timeout_seconds(spec)) } else { 10 }})
+    let bin = shell_quote(&spec.octryx_bin.display().to_string());
+    let approval = crate::spec::approval_timeout_seconds(spec);
+    let hooks = ["agentSpawn", "userPromptSubmit", "preToolUse", "stop", "postToolUse"].into_iter().enumerate().map(|(i, event)| {
+        let (command,timeout)=match event {
+            "preToolUse"=>(format!("{bin} hook --deadline-secs {} kiro {event}",crate::spec::cli_hook_deadline_secs(approval)),crate::spec::pre_exec_hook_timeout_secs(approval)),
+            // O marco de fim não precisa do resultado nem dos argumentos.
+            "postToolUse"=>(format!("printf '{{}}' | {bin} hook kiro {event}"),10),
+            _=>(format!("{bin} hook kiro {event}"),10),
+        };
+        json!({"name":format!("octryx-{i}-{event}"),"trigger":event,"matcher":"*","action":{"type":"command","command":command},"timeout":timeout})
     }).collect::<Vec<_>>();
     // Forma nativa da V3 (`permissions.rules`, sem `allowedTools`): o Kiro 3.8.2 carrega sem
     // reescrever o arquivo nem criar `.bak`. Libera tudo: o guardrail é o hook `preToolUse`
