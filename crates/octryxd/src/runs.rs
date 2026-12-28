@@ -1673,6 +1673,7 @@ impl SessionService {
                 .cloned()
                 .ok_or_else(|| SessionError::RunNotFound(run_id.clone()))?
         };
+        let phase_start = tokio::time::Instant::now();
         let pausing_at = self.inner.clock.now();
 
         let pausing_payload = RunPausingPayload {
@@ -1763,6 +1764,9 @@ impl SessionService {
             handoff_wait_entries.push(entry);
         }
 
+        let wait_start = tokio::time::Instant::now();
+        let reviews = pending_reviews.len();
+        let mut grace_expired = false;
         if !handoff_wait_entries.is_empty() || !pending_reviews.is_empty() {
             let wait_fut = async {
                 let handoff_futs = handoff_wait_entries
@@ -1774,8 +1778,9 @@ impl SessionService {
                 join_all(handoff_futs).await;
                 join_all(review_futs).await;
             };
-            let _ = tokio::time::timeout(grace, wait_fut).await;
+            grace_expired = tokio::time::timeout(grace, wait_fut).await.is_err();
         }
+        let stop_start = tokio::time::Instant::now();
 
         for job in pending_reviews {
             if !job.finished.load(Ordering::Acquire) {
@@ -1824,6 +1829,7 @@ impl SessionService {
         let mut worker_manifests: Vec<ManifestSession> = Vec::new();
         let mut session_tasks: Vec<TaskId> = Vec::new();
 
+        let checkpoint_start = tokio::time::Instant::now();
         for meta in captured {
             let entry_opt = self
                 .inner
@@ -1917,6 +1923,25 @@ impl SessionService {
         )
         .await?;
 
+        let timing = serde_json::json!({
+            "prepare_ms": (wait_start-phase_start).as_millis(),
+            "wait_ms": (stop_start-wait_start).as_millis(),
+            "stop_ms": (checkpoint_start-stop_start).as_millis(),
+            "checkpoint_ms":checkpoint_start.elapsed().as_millis(),
+            "handoffs":handoff_wait_entries.len(),"reviews":reviews,"grace_expired":grace_expired
+        });
+        if publish_run_event(
+            &*self.inner.bus,
+            &run_id,
+            "pause_timing",
+            paused_at,
+            &timing,
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("falha ao registrar tempos da pausa");
+        }
         let manifest = CheckpointManifest {
             run_id: run_id.clone(),
             paused_at,

@@ -889,6 +889,29 @@ exit 0
             json!({"run_id":"run-lead-k","reason":"user_pause"}),
         )
         .await;
+        let phases = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("runs.run-lead-k.pause_timing").unwrap(),
+                Some(1),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(phases.len(), 1);
+        let timing = &phases[0].event.payload;
+        for key in [
+            "prepare_ms",
+            "wait_ms",
+            "stop_ms",
+            "checkpoint_ms",
+            "handoffs",
+            "reviews",
+        ] {
+            assert!(timing[key].is_u64());
+        }
+        assert!(timing["grace_expired"].is_boolean());
+        assert_eq!(timing.as_object().unwrap().len(), 7);
         let resumed=rpc.call("run.resume",json!({"run_id":"run-lead-k","env":{"HOME":tmp.path(),"TOK_OUT":tok_out,"PATH":std::env::var("PATH").unwrap()},"cols":80,"rows":24})).await;
         assert_eq!(
             daemon
