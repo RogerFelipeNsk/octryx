@@ -2,7 +2,7 @@
 
 ## Release scope
 
-This document describes the [0.5.0 release](https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.5.0). Check both `octryx --version` and `octryxd --version` when reporting a problem. Use `octryx status` to identify the running daemon. See [upgrade instructions](README.md#upgrade-an-existing-installation) and the [changelog](CHANGELOG.md) for fixes in later releases.
+This document describes the [0.6.0 release](https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.6.0). Check both `octryx --version` and `octryxd --version` when reporting a problem. Use `octryx status` to identify the running daemon. See [upgrade instructions](README.md#upgrade-an-existing-installation) and the [changelog](CHANGELOG.md) for fixes in later releases.
 
 ## Reporting a Vulnerability
 
