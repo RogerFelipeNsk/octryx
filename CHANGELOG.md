@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep Kiro turns active across silence. Report missing signals separately from terminal permission waits. Track bounded, metadata-only timings in session metrics.
+- Preserve the execution budget during bounded terminal waits. Reconcile pending commits when Kiro exits normally and flag interrupted work for human recovery.
+- Require evidence of opposing review instructions before escalating for oscillation.
+- Release pending approvals before waiting for clients at shutdown. Explain how to reconnect to active runs and why an idle daemon can delay an update.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

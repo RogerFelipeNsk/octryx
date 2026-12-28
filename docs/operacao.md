@@ -55,6 +55,24 @@ Na versão 0.6.0, execute `octryx doctor permissions` ou `octryx --json doctor p
 - Para um menu nativo do Kiro, confira o terminal da sessão. Se a ferramenta recusar escrita fora do escopo, use o worktree ou o caminho absoluto fornecido por `printenv TMPDIR`. O daemon limpa a pasta temporária do worker no encerramento normal. Evite remoção recursiva manual.
 - Se o Claude informar que não conseguiu salvar o login no Chaves do macOS, execute `claude doctor` fora do Octryx em uma pasta confiável. O Seatbelt pode bloquear a gravação mesmo com o chaveiro desbloqueado. `claude auth status` confirma o login, mas não testa a gravação. Renove o login fora do sandbox com `claude auth login` e teste uma mensagem no Claude direto antes de repetir no Octryx. Se voltar a falhar apenas no lead protegido, evite repetir `/login` ali. Use outro lead ou continue no Claude direto. O comando `octryx claude --no-sandbox` inicia outro lead sem a proteção do sistema operacional e exige aceitar esse risco. Preserve as proteções do chaveiro e nunca envie credenciais ao agente. Veja o [guia de recuperação do Claude](https://code.claude.com/docs/en/troubleshoot-install) antes de sair da conta, pois o logout também remove segredos de plugins e logins MCP.
 
+## Continuidade do Kiro em desenvolvimento
+
+Uma pausa entre decisões de ferramentas pode incluir trabalho real. Enquanto há um turno em andamento, o silêncio e o redesenho de um prompt antigo não bastam para marcar o worker como ocioso. Após 120 segundos em `busy` sem saída do PTY ou hook, o lead recebe um aviso por período de silêncio, salvo se houver aprovação aberta no Octryx. O aviso não concede acesso nem transfere a tarefa.
+
+Quando o Kiro exibe o menu de permissão ou sinaliza a espera por OSC 7501, o lead recebe o saldo da rodada e o comando para anexar o terminal. Somente o humano responde. O runtime desconta essa espera dos relógios de execução e limita a espera humana acumulada a 24 horas por sessão. A expiração bloqueia a tarefa sem conceder permissão. Fechar o menu não comprova que o usuário autorizou a operação.
+
+Ao sair normalmente, o worker passa pela verificação de commits pendentes. O fluxo de submissão mantém os checks e a revisão. Se faltar uma entrega ou houver feedback para um worker encerrado, o lead recebe a branch e a orientação de recuperação. Confira a branch, o worktree e o feedback. Para autorizar a retomada, execute `octryx task resume ID_DA_TASK`. Reatribua somente com autorização. Reaproveitar arquivos não recupera por si só a conversa nativa.
+
+Para inspecionar as últimas 256 marcas de uma sessão Kiro, use o filtro abaixo. A janela é volátil e fica no daemon que acompanhou a sessão.
+
+```sh
+octryx --json sessions metrics ID_DA_SESSAO | jq '.timing'
+```
+
+Cada marca contém milissegundos desde a criação da sessão no relógio monotônico, um número local da chamada e a etapa. O número zero indica um sinal fora da chamada. Compare `hook_enter`, `supervisor_reply`, a decisão, `hook_exit`, `rpc_ready` e `response_sent` na mesma chamada. O envio confirma a escrita no socket. O cliente pode ainda não ter consumido a resposta. `pre_tool` e `post_tool` delimitam callbacks quando disponíveis. Não associe automaticamente ferramentas paralelas. `last_pty_ms` marca a última leitura do PTY. `events_wait` indica espera explícita. `retry_reason` nulo significa que o cliente não informou o motivo. A janela não contém argumentos, prompts, tela, resultados ou identificadores nativos.
+
+Veja a [investigação com PTYs simulados](kiro-continuity.md).
+
 ## Distribuir trabalho e acompanhar consumo
 
 O [exemplo de roteamento](routing.example.toml) complementa o [exemplo de workflow](workflows.example.toml). O lead delega por função. O daemon considera os perfis permitidos, a disponibilidade do executável, o orçamento e a separação entre autor e revisor. Use `octryx sessions show SESSION_ID` para conferir o perfil escolhido.
