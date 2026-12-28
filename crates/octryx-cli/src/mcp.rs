@@ -768,11 +768,11 @@ fn catalog_entry(name: &str) -> Option<Value> {
             json!({ "type": "object", "properties": {}, "required": [] }),
         ),
         tools::HANDOFF_DONE => (
-            "Confirma que o handoff da pausa foi escrito (por exemplo .octryx/handoff.md).",
+            "Confirma que o handoff da pausa foi escrito em .octryx/handoff.md.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Caminho do handoff, relativo ao worktree." }
+                    "path": { "type": "string", "enum":[".octryx/handoff.md"],"description": "Arquivo de handoff no worktree." }
                 },
                 "required": ["path"]
             }),

@@ -1215,38 +1215,15 @@ pub(crate) fn handoff_instruction_for(role: SessionRole) -> String {
     }
 }
 
-/// Valida que o caminho do handoff é relativo ao worktree e não escapa dele (`..`).
+const HANDOFF_PATH: &str = ".octryx/handoff.md";
+
 pub(crate) fn validate_handoff_path(raw: &str) -> Result<PathBuf, SessionError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(SessionError::InvalidParams(
-            "caminho do handoff não pode ser vazio".to_string(),
-        ));
+    if Path::new(raw.trim()) != Path::new(HANDOFF_PATH) {
+        return Err(SessionError::InvalidParams(format!(
+            "use apenas {HANDOFF_PATH} para o handoff"
+        )));
     }
-    let path = Path::new(trimmed);
-    if path.is_absolute() {
-        return Err(SessionError::InvalidParams(
-            "caminho do handoff deve ser relativo ao worktree".to_string(),
-        ));
-    }
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Normal(part) => normalized.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(SessionError::InvalidParams(format!(
-                    "caminho do handoff inválido: '{trimmed}'"
-                )));
-            }
-        }
-    }
-    if normalized.as_os_str().is_empty() {
-        return Err(SessionError::InvalidParams(
-            "caminho do handoff não pode ser vazio".to_string(),
-        ));
-    }
-    Ok(normalized)
+    Ok(PathBuf::from(HANDOFF_PATH))
 }
 
 struct CapturedSessionMeta {
@@ -2798,7 +2775,11 @@ impl SessionService {
                 if let Some(tid) = ev.task_id {
                     builder = builder.task_id(tid);
                 }
-                if let Some(cid) = ev.correlation_id {
+                // A entrega recebe outro ID para ack. A espera continua ligada ao ask original.
+                if let Some(cid) = ev
+                    .correlation_id
+                    .or_else(|| msg.expects_reply.then_some(ev.id))
+                {
                     builder = builder.correlation_id(cid);
                 }
                 if let Some(caus) = ev.causation_id {
@@ -3603,7 +3584,11 @@ fn read_resume_text(workdir: &Path, rel: &Path) -> Option<String> {
 }
 
 fn read_handoff_excerpt(workdir: &Path, handoff_rel: Option<&Path>) -> Option<String> {
-    let rel = handoff_rel.unwrap_or_else(|| Path::new(".octryx/handoff.md"));
+    // Manifestos antigos podem conter caminhos livres. Não os use como fonte para o briefing.
+    let rel = Path::new(HANDOFF_PATH);
+    if handoff_rel.is_some_and(|path| path != rel) {
+        return None;
+    }
     let raw = read_resume_text(workdir, rel)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4296,6 +4281,21 @@ mod resume_file_tests {
     use super::*;
     use std::os::unix::fs::symlink;
     #[test]
+    fn handoff_rejects_unrelated_files_even_in_old_manifests() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".octryx")).unwrap();
+        fs::write(root.path().join(HANDOFF_PATH), "expected").unwrap();
+        assert_eq!(
+            validate_handoff_path(HANDOFF_PATH).unwrap(),
+            Path::new(HANDOFF_PATH)
+        );
+        for name in [".env", "notes.md", ".octryx/feedback.md"] {
+            fs::write(root.path().join(name), "private fixture").unwrap();
+            assert!(validate_handoff_path(name).is_err());
+            assert!(read_handoff_excerpt(root.path(), Some(Path::new(name))).is_none());
+        }
+    }
+    #[test]
     fn resume_files_stay_inside_the_worktree() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -4325,7 +4325,8 @@ mod resume_file_tests {
     #[test]
     fn resume_input_is_bounded_and_terminal_controls_are_removed() {
         let root = tempfile::tempdir().unwrap();
-        let rel = Path::new("notes.md");
+        fs::create_dir(root.path().join(".octryx")).unwrap();
+        let rel = Path::new(HANDOFF_PATH);
         fs::write(root.path().join(rel), "é".repeat(2048)).unwrap();
         assert_eq!(
             read_handoff_excerpt(root.path(), Some(rel)).unwrap().len(),

@@ -1229,17 +1229,35 @@ where
 
 // O resultado só pode atravessar a pausa se pertencer à mesma entrega e política.
 fn check_inputs(params: &CycleRunParams, contract: &Task, round: u32) -> Option<String> {
-    use sha2::{Digest, Sha256};
     let base = resolve_commit_sha(&params.workdir, &contract.base_ref).ok()?;
-    let bytes = serde_json::to_vec(&(
+    inputs_digest(
         contract,
-        base,
+        &base,
         &params.commit,
         round,
         params.submitted_event_id,
-        &params.config.checks,
-        &params.config.sandbox,
-        &params.config.policy,
+        &params.config,
+    )
+}
+
+fn inputs_digest(
+    contract: &Task,
+    base: &str,
+    commit: &str,
+    round: u32,
+    submission: EventId,
+    config: &OctryxConfig,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&(
+        contract,
+        base,
+        commit,
+        round,
+        submission,
+        &config.checks,
+        &config.sandbox,
+        &config.policy,
     ))
     .ok()?;
     let mut hex = String::with_capacity(64);
@@ -1268,12 +1286,23 @@ async fn verified_checks(
         || event.task_id.as_ref() != Some(&params.task_id)
         || event.event_type != "checks.passed"
         || event.causation_id != Some(params.submitted_event_id)
-        || event.payload["inputs_sha256"] != inputs
     {
         return None;
     }
-    let checks: TaskChecksPayload = serde_json::from_value(event.payload.clone()).ok()?;
-    (checks.commit == params.commit
+    matching_checks(&event.payload, &inputs, &params.commit, round)
+}
+
+fn matching_checks(
+    payload: &serde_json::Value,
+    inputs: &str,
+    commit: &str,
+    round: u32,
+) -> Option<TaskChecksPayload> {
+    if payload["inputs_sha256"].as_str() != Some(inputs) {
+        return None;
+    }
+    let checks: TaskChecksPayload = serde_json::from_value(payload.clone()).ok()?;
+    (checks.commit == commit
         && checks.round == round
         && checks.results.iter().all(|r| r.ok && !r.timed_out)
         && checks.scope_violations.is_empty()
@@ -2800,6 +2829,23 @@ mod check_prompt_tests {
             failure_signature: None,
         }
     }
+    #[test]
+    fn stale_checks_require_original_contract_and_recorded_inputs() {
+        let mut contract = task(vec!["test".into()]);
+        let submission = EventId::new();
+        let config = OctryxConfig::default();
+        let digest =
+            |task: &Task| inputs_digest(task, "base", "abc", 1, submission, &config).unwrap();
+        let mut saved = serde_json::to_value(payload(&contract.checks, "ok")).unwrap();
+        let original = digest(&contract);
+        assert!(matching_checks(&saved, &original, "abc", 1).is_none());
+        saved["inputs_sha256"] = original.clone().into();
+        assert!(matching_checks(&saved, &original, "abc", 1).is_some());
+        assert!(matching_checks(&saved, &original, "other", 1).is_none());
+        contract.allowed_paths.push("src".into());
+        assert!(matching_checks(&saved, &digest(&contract), "abc", 1).is_none());
+    }
+
     #[test]
     fn feedback_sugere_dados_ficticios_so_quando_ha_achados() {
         let dir = tempfile::tempdir().unwrap();

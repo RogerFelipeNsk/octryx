@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-26
+## [0.5.0] - 2026-12-28
 
 ### Added
 
@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Require matching task inputs, commit, scope and policy before reusing checks on review resume. Older reviews without this evidence require revalidation.
+- Keep pending questions linked to their original request across resumes. Only accept handoff content from `.octryx/handoff.md`.
 - Keep briefing writes and bounded handoff reads inside the worktree. Ignore linked input files and inputs larger than 32 KiB.
 - Reject decreasing cumulative credit counters.
 
