@@ -673,8 +673,8 @@ async fn worker_stop_failure_still_auto_submits_existing_commit() {
     daemon.shutdown().await.unwrap();
 }
 
-async fn kiro_exit_case(commit: bool, expire: bool) {
-    let (tmp, repo, tok_out, _, daemon) = setup(false).await;
+async fn kiro_exit_case(commit: bool, expire: bool, restart: bool) {
+    let (tmp, repo, tok_out, _, mut daemon) = setup(false).await;
     let fake = repo.join("fake-kiro");
     write_exec(
         &fake,
@@ -912,6 +912,33 @@ exit 0
         }
         assert!(timing["grace_expired"].is_boolean());
         assert_eq!(timing.as_object().unwrap().len(), 7);
+        if restart {
+            assert_eq!(
+                rpc.call("system.stop_idle", json!({})).await["stopping"],
+                true
+            );
+            drop(rpc);
+            tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            daemon = start_daemon(DaemonConfig {
+                data_dir: tmp.path().join("data"),
+                rebuild_projections: true,
+            })
+            .await
+            .unwrap();
+            let fake = repo.join("fake.py");
+            daemon.sessions().set_profile_adapter_override(
+                "claude",
+                Arc::new(move || Box::new(FakeAdapter(fake.clone()))),
+            );
+            rpc = connect_rpc(daemon.socket_path()).await;
+            let checkpoint = rpc.call("run.get", json!({"run_id":"run-lead-k"})).await;
+            assert_eq!(checkpoint["status"], "PAUSED");
+            assert!(checkpoint["manifest"].is_object());
+            assert!(work.join("base").exists());
+        }
         let resumed=rpc.call("run.resume",json!({"run_id":"run-lead-k","env":{"HOME":tmp.path(),"TOK_OUT":tok_out,"PATH":std::env::var("PATH").unwrap()},"cols":80,"rows":24})).await;
         assert_eq!(
             daemon
@@ -961,14 +988,19 @@ exit 0
 
 #[tokio::test]
 async fn kiro_exit_without_delivery_blocks_once() {
-    kiro_exit_case(false, false).await
+    kiro_exit_case(false, false, false).await
 }
 #[tokio::test]
 async fn kiro_exit_racing_pending_submission_delivers_once() {
-    kiro_exit_case(true, false).await
+    kiro_exit_case(true, false, false).await
 }
 
 #[tokio::test]
 async fn kiro_exit_terminal_budget_expires_without_grant() {
-    kiro_exit_case(false, true).await
+    kiro_exit_case(false, true, false).await
+}
+
+#[tokio::test]
+async fn kiro_exit_recovery_after_idle_restart_rebuilds_checkpoint() {
+    kiro_exit_case(false, false, true).await
 }
