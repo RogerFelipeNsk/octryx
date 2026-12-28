@@ -490,8 +490,26 @@ pub async fn handle_connection(
             }
         }
 
-        let resp = dispatch_unary(&ctx, req).await;
-        if write_ndjson_line(&mut write_half, &resp).await.is_err() {
+        let stage = match req.method.as_str() {
+            METHOD_HOOK_REPORT => "hook_enter",
+            METHOD_EVENTS_WAIT => "events_wait",
+            _ => "agent_rpc",
+        };
+        let trace = req
+            .params
+            .get("token")
+            .and_then(Value::as_str)
+            .and_then(|t| ctx.sessions.trace_call(t));
+        let dispatch = dispatch_unary(&ctx, req);
+        let resp = match &trace {
+            Some(call) => call.run(stage, dispatch).await,
+            None => dispatch.await,
+        };
+        let sent = write_ndjson_line(&mut write_half, &resp).await;
+        if let Some(call) = trace {
+            call.sent(sent.is_ok()).await;
+        }
+        if sent.is_err() {
             break;
         }
     }

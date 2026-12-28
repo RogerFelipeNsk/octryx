@@ -298,6 +298,13 @@ async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
         assert!(result["error"].is_null(), "{result}");
         wait_for(&dir.join("busy-sent")).await;
     }
+    // Pausa apenas o relógio do executor, sem aguardar os intervalos reais do cliente.
+    tokio::time::pause();
+    for seconds in [306, 927, 306] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
     fs::write(path.join("slow/go-on"), "").unwrap();
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
@@ -313,7 +320,6 @@ async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(2300)).await;
     let silent = session_state(&mut rpc, "fast").await;
     fs::write(path.join("fast/go-on"), "").unwrap();
     wait_for(&path.join("fast/fake-done")).await;
@@ -324,6 +330,33 @@ async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
             .trim(),
         "0"
     );
+    let metrics = rpc
+        .call("session.metrics", json!({"session_id":"fast"}))
+        .await;
+    let trace = &metrics["result"]["timing"];
+    let marks = trace["marks"].as_array().unwrap();
+    let decision = marks.iter().find(|m| m[2] == "allow").unwrap();
+    let stages: Vec<_> = marks
+        .iter()
+        .filter(|m| m[1] == decision[1])
+        .map(|m| m[2].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "hook_enter",
+            "pre_tool",
+            "supervisor_reply",
+            "allow",
+            "hook_exit",
+            "rpc_ready",
+            "response_sent"
+        ]
+    );
+    assert!(trace["last_pty_ms"].is_number());
+    for private in ["origin", "echo hi", "sess_", "session_id", "worker-tmp"] {
+        assert!(!trace.to_string().contains(private));
+    }
     tokio::time::timeout(Duration::from_secs(8), daemon.shutdown())
         .await
         .expect("hook pendente prendeu shutdown")

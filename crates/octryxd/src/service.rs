@@ -1271,8 +1271,39 @@ impl CoreService {
         payload: serde_json::Value,
         mutate_state: impl FnOnce(&mut TaskState),
     ) -> Result<TaskState, CoreServiceError> {
-        let now = self.clock.now();
         let current = self.get_task(&task_id).await?;
+        self.transition_snapshot(current, to, event_type, causation_id, payload, mutate_state)
+            .await
+    }
+
+    pub(crate) async fn block_exited_worker(
+        &self,
+        current: TaskState,
+        guardrail: &str,
+    ) -> Result<TaskState, CoreServiceError> {
+        let payload = serde_json::json!({"guardrail":guardrail,"reason":"worker interrompido sem entrega","round":current.round});
+        self.transition_snapshot(
+            current,
+            TaskStatus::Blocked,
+            "blocked",
+            None,
+            payload,
+            |_| {},
+        )
+        .await
+    }
+
+    async fn transition_snapshot(
+        &self,
+        current: TaskState,
+        to: TaskStatus,
+        event_type: &str,
+        causation_id: Option<EventId>,
+        payload: serde_json::Value,
+        mutate_state: impl FnOnce(&mut TaskState),
+    ) -> Result<TaskState, CoreServiceError> {
+        let now = self.clock.now();
+        let task_id = current.task_id.clone();
         let mut next = transition(&current, to, &Participant::Core, now)?;
         mutate_state(&mut next);
 

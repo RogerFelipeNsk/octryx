@@ -672,3 +672,185 @@ async fn worker_stop_failure_still_auto_submits_existing_commit() {
 
     daemon.shutdown().await.unwrap();
 }
+
+async fn kiro_exit_case(commit: bool, expire: bool) {
+    let (tmp, repo, tok_out, _, daemon) = setup(false).await;
+    let fake = repo.join("fake-kiro");
+    write_exec(
+        &fake,
+        r#"#!/bin/sh
+printf 'working'
+while [ ! -f ready ]; do sleep 0.04; done
+printf '\033]7501;state=bloc'
+sleep 0.04
+printf 'ked:kind=permission\007'
+while [ ! -f answer ]; do sleep 0.04; done
+printf '\033]7501;state=working\007'
+sleep 0.1
+exit 0
+"#,
+    );
+    let config = repo.join("octryx.toml");
+    let mut toml = fs::read_to_string(&config)
+        .unwrap()
+        .replace("worker_sandbox = \"none\"", "worker_sandbox = \"os\"");
+    toml.push_str(&format!(
+        "\n[agents.kiro]\ncommand=\"{}\"\nadapter=\"kiro\"\nenv_allow=[\"HOME\",\"PATH\"]\n",
+        fake.display()
+    ));
+    fs::write(config, toml).unwrap();
+    daemon
+        .sessions()
+        .set_attention_notice_override(Duration::from_millis(100), Duration::from_millis(150));
+    let mut rpc = connect_rpc(daemon.socket_path()).await;
+    rpc.call("session.spawn",json!({"profile":"claude","role":"lead","workdir":repo,"session_id":"lead-k","env":{"HOME":tmp.path(),"TOK_OUT":tok_out,"PATH":std::env::var("PATH").unwrap()},"cols":80,"rows":24})).await;
+    let lead = wait_token(&tok_out).await;
+    rpc.call("agent.task_create",json!({"token":lead,"task":{"id":"TASK-K","goal":"test","acceptance":["ok"],"allowed_paths":["*"],"checks":["sleep 15"]}})).await;
+    let spawned = rpc
+        .call(
+            "agent.spawn",
+            json!({"token":lead,"profile":"kiro","task_id":"TASK-K"}),
+        )
+        .await;
+    let work = Path::new(spawned["worktree"].as_str().unwrap());
+    let id = TaskId::new("TASK-K").unwrap();
+    if commit {
+        fs::write(work.join("base"), "change").unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "-qam",
+                    "test"
+                ])
+                .current_dir(work)
+                .env("HOME", tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let sid = SessionId::new(spawned["session_id"].as_str().unwrap()).unwrap();
+    let wait = async |expected| {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if daemon
+                    .bus()
+                    .get_session(&sid)
+                    .await
+                    .unwrap()
+                    .is_some_and(|s| s.state == expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    wait(octryx_core::SessionState::Busy).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    fs::write(work.join("ready"), "").unwrap();
+    wait(octryx_core::SessionState::NeedsAttention).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    if expire {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(86401)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if daemon
+                    .bus()
+                    .get_session(&sid)
+                    .await
+                    .unwrap()
+                    .is_some_and(|info| info.end_reason.as_deref() == Some("terminal_timeout"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    } else {
+        fs::write(work.join("answer"), "").unwrap();
+        wait(octryx_core::SessionState::Exited { code: Some(0) }).await;
+    }
+    let state = daemon.bus().get_task_state(&id).await.unwrap().unwrap();
+    let messages = daemon
+        .bus()
+        .list(&SubjectFilter::parse("msgs.lead-k").unwrap(), Some(1), 50)
+        .await
+        .unwrap();
+    let count = |needle: &str| {
+        messages
+            .iter()
+            .filter(|e| {
+                e.event.payload["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains(needle))
+            })
+            .count()
+    };
+    let submitted = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.TASK-K.submitted").unwrap(),
+            Some(1),
+            10,
+        )
+        .await
+        .unwrap()
+        .len();
+    assert!(work.join("base").exists());
+    if !commit {
+        assert_eq!(count("Branch octryx/"), 1);
+        rpc.call("task.resume", json!({"task_id":"TASK-K","reason":"human"}))
+            .await;
+        assert_eq!(
+            daemon
+                .bus()
+                .get_task_state(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::InProgress
+        );
+        assert_eq!(daemon.bus().list_sessions(false).await.unwrap().len(), 1);
+    }
+    daemon.shutdown().await.unwrap();
+    if commit {
+        assert_eq!(submitted, 1);
+        assert_eq!(count("sem entrega"), 0);
+    } else {
+        assert_eq!(state.status, TaskStatus::Blocked);
+        assert_eq!(submitted, 0);
+        assert_eq!(count("sem entrega"), 1);
+        assert_eq!(count("octryx task resume TASK-K"), 1);
+    }
+    assert_eq!(count("sem sinal"), 1);
+    assert_eq!(count("restantes"), 1);
+}
+
+#[tokio::test]
+async fn kiro_exit_without_delivery_blocks_once() {
+    kiro_exit_case(false, false).await
+}
+#[tokio::test]
+async fn kiro_exit_racing_pending_submission_delivers_once() {
+    kiro_exit_case(true, false).await
+}
+
+#[tokio::test]
+async fn kiro_exit_terminal_budget_expires_without_grant() {
+    kiro_exit_case(false, true).await
+}

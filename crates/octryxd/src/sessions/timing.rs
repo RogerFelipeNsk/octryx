@@ -1,0 +1,95 @@
+//! Janela em memória do daemon. Nenhum dado de ferramenta, cliente ou terminal.
+use super::*;
+use std::future::Future;
+
+tokio::task_local! { static CALL: u64; }
+
+pub(crate) struct Timing {
+    origin: Instant,
+    next: u64,
+    last_pty_ms: Option<u64>,
+    marks: VecDeque<(u64, u64, &'static str)>,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            next: 0,
+            last_pty_ms: None,
+            marks: VecDeque::new(),
+        }
+    }
+}
+
+impl Timing {
+    fn elapsed(&self) -> u64 {
+        self.origin
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn snapshot(&self) -> Value {
+        serde_json::json!({"elapsed_ms":self.elapsed(),"last_pty_ms":self.last_pty_ms,
+            "marks":self.marks, "retry_reason":null})
+    }
+}
+
+impl SessionEntry {
+    pub(super) fn mark(&self, stage: &'static str) {
+        if self.adapter.id() != "kiro" {
+            return;
+        }
+        let mut trace = self.timing.lock().expect("timing");
+        let ms = trace.elapsed();
+        if stage == "pty" {
+            trace.last_pty_ms = Some(ms);
+            return;
+        }
+        if trace.marks.len() >= 256 {
+            trace.marks.pop_front();
+        }
+        trace
+            .marks
+            .push_back((ms, CALL.try_with(|v| *v).unwrap_or_default(), stage));
+    }
+}
+
+pub(crate) struct Call(Arc<SessionEntry>, u64);
+impl Call {
+    pub(crate) async fn run<F: Future>(&self, stage: &'static str, future: F) -> F::Output {
+        CALL.scope(self.1, async {
+            self.0.mark(stage);
+            let result = future.await;
+            self.0.mark("rpc_ready");
+            result
+        })
+        .await
+    }
+    pub(crate) async fn sent(self, success: bool) {
+        CALL.scope(self.1, async {
+            self.0.mark(if success {
+                "response_sent"
+            } else {
+                "write_failed"
+            })
+        })
+        .await;
+    }
+}
+impl SessionService {
+    pub(crate) fn trace_call(&self, token: &str) -> Option<Call> {
+        let entry = self.authenticate(token).ok()?;
+        if entry.adapter.id() != "kiro" {
+            return None;
+        }
+        let n = {
+            let mut trace = entry.timing.lock().expect("timing");
+            trace.next += 1;
+            trace.next
+        };
+        Some(Call(entry, n))
+    }
+}

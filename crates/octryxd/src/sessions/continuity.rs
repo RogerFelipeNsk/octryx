@@ -1,0 +1,216 @@
+//! Continuidade de workers Kiro. Uma saída de processo nunca é um veredito.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct TerminalWait {
+    pub(super) deadline: Option<Instant>,
+    started: Option<Instant>,
+    used: Duration,
+    expired: bool,
+    guard: Option<ReviewerWaitGuard>,
+}
+
+impl TerminalWait {
+    fn remaining(&self) -> Duration {
+        crate::approvals::APPROVAL_WAIT_MAX_DURATION
+            .to_std()
+            .expect("positive cap")
+            .saturating_sub(self.used)
+            .saturating_sub(self.started.map_or(Duration::ZERO, |t| t.elapsed()))
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        state: SessionState,
+        tid: Option<&TaskId>,
+        entry: &SessionEntry,
+        inner: &Weak<SessionServiceInner>,
+    ) {
+        if state != SessionState::NeedsAttention {
+            self.finish(entry);
+        } else if !self.expired
+            && self.started.is_none()
+            && let (Some(tid), Some(inner)) = (tid, inner.upgrade())
+        {
+            let svc = SessionService { inner };
+            self.deadline = Some(Instant::now() + self.remaining());
+            self.started = Some(Instant::now());
+            self.guard = Some(svc.approval_wait(tid));
+            entry.mark("terminal_wait");
+            entry.activity_notify.notify_one();
+        }
+    }
+
+    pub(super) fn expire(&mut self, entry: &SessionEntry) {
+        self.expired = true;
+        self.finish(entry);
+    }
+
+    pub(super) fn finish(&mut self, entry: &SessionEntry) {
+        if let Some(start) = self.started.take() {
+            self.used += start.elapsed();
+            self.guard.take();
+            self.deadline = None;
+            entry.mark("terminal_end");
+            entry.activity_notify.notify_one();
+        }
+    }
+
+    pub(super) async fn budget(
+        &self,
+        entry: &SessionEntry,
+        inner: &Weak<SessionServiceInner>,
+        tid: Option<&TaskId>,
+    ) -> String {
+        let cap = self.remaining().as_secs();
+        let fallback = format!("Até {cap} s restantes de espera humana.");
+        let (Some(inner), Some(tid)) = (inner.upgrade(), tid) else {
+            return fallback;
+        };
+        let svc = SessionService { inner };
+        let core = CoreService::with_clock(svc.inner.bus.clone(), svc.inner.clock.clone());
+        let Ok(state) = core.get_task(tid).await else {
+            return fallback;
+        };
+        let Some(task) = state.contract else {
+            return fallback;
+        };
+        let Ok(events) = core.list_task_events(tid).await else {
+            return fallback;
+        };
+        let now = svc.inner.clock.now();
+        let intervals = svc.guardrail_pause_intervals(entry.run_id.as_ref(), tid);
+        let history = TaskEpochHistory::from_task_events(&events, state.created_at)
+            .with_pause_intervals(&intervals, now);
+        let limit = i64::from(task.limits.max_minutes.min(entry.guardrails.max_minutes)) * 60;
+        let active = (now - history.round_started_at - history.paused_in_round)
+            .num_seconds()
+            .max(0);
+        format!(
+            "{} s restantes de execução na rodada. Espera humana limitada a mais {cap} s nesta sessão.",
+            (limit - active).max(0)
+        )
+    }
+}
+
+impl SessionService {
+    async fn owns_active_task(
+        &self,
+        entry: &SessionEntry,
+        tid: &TaskId,
+    ) -> Option<octryx_core::TaskState> {
+        if entry.is_pausing() || self.is_run_pausing_or_paused(entry.run_id.as_ref()) {
+            return None;
+        }
+        let task = self.inner.bus.get_task_state(tid).await.ok()??;
+        let Some(Participant::Agent(owner)) = &task.assignee else {
+            return None;
+        };
+        let owner = SessionId::new(owner.clone()).ok()?;
+        (task.status == TaskStatus::InProgress
+            && self.resolve_latest_session_id(&owner) == entry.id)
+            .then_some(task)
+    }
+
+    pub(super) async fn block_if_owned(
+        &self,
+        entry: &SessionEntry,
+        tid: &TaskId,
+        guardrail: &str,
+    ) -> bool {
+        let Some(state) = self.owns_active_task(entry, tid).await else {
+            return false;
+        };
+        let core = CoreService::with_clock(self.inner.bus.clone(), self.inner.clock.clone());
+        // A revisão do mesmo snapshot protege uma entrega ou reatribuição concorrente.
+        if core.block_exited_worker(state, guardrail).await.is_err() {
+            return false;
+        }
+        let workdir = entry.spec.workdir.clone();
+        let id = entry.id.clone();
+        let branch =
+            tokio::task::spawn_blocking(move || resolve_managed_allowed_ref(&workdir, &id))
+                .await
+                .unwrap_or_default();
+        let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+        let reason = if guardrail == "terminal_timeout" {
+            "espera humana esgotada"
+        } else {
+            "saída do processo"
+        };
+        let body = format!(
+            "Task {tid} bloqueada sem entrega ({reason}). Branch {branch}. O humano pode usar octryx task resume {tid}. Preserve o worktree. Uma nova sessão não garante o contexto nativo. Aguarde autorização humana para trocar o worker."
+        );
+        if let Some(lead) = &entry.lead_session_id {
+            self.publish_runtime_message(lead, Some(tid), body.clone())
+                .await;
+        }
+        dispatch_notification(
+            &entry.notify,
+            "blocked",
+            "Octryx: worker sem entrega",
+            &body,
+        );
+        true
+    }
+
+    pub(super) async fn reconcile_kiro_exit(
+        &self,
+        entry: &SessionEntry,
+        tid: &TaskId,
+        token: &str,
+        code: Option<i32>,
+    ) {
+        entry.mark(match code {
+            Some(0) => "exit_zero",
+            Some(_) => "exit_error",
+            None => "exit_no_code",
+        });
+        let reason = entry
+            .end_reason_override
+            .lock()
+            .expect("exit reason")
+            .clone();
+        if reason.as_deref().is_some_and(|r| r != "killed")
+            || self.owns_active_task(entry, tid).await.is_none()
+        {
+            return;
+        }
+        if reason.is_none()
+            && code == Some(0)
+            && let Ok(Some(commit)) = auto_submit_commit(self, tid, &entry.spec.workdir).await
+        {
+            let params = TaskSignalParams {
+                token: token.into(),
+                signal: TaskSignal::Submitted {
+                    commit,
+                    summary: Some("commit detectado ao encerrar o worker".into()),
+                },
+            };
+            if self.task_signal(params).await.is_ok() {
+                return;
+            }
+        }
+        let _submit = entry.submitting.lock().await;
+        self.block_if_owned(entry, tid, "worker_exited").await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn repeated_terminal_wait_cannot_extend_the_cap() {
+        let mut timer = TerminalWait {
+            started: Some(Instant::now()),
+            ..Default::default()
+        };
+        tokio::time::advance(Duration::from_secs(2382)).await;
+        assert_eq!(timer.remaining().as_secs(), 86400 - 2382);
+        timer.used = timer.started.take().unwrap().elapsed();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        timer.started = Some(Instant::now());
+        tokio::time::advance(Duration::from_secs(86400 - 2382)).await;
+        assert_eq!(timer.remaining(), Duration::ZERO);
+    }
+}
