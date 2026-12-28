@@ -46,8 +46,13 @@ O diagnóstico local de permissões encontrou, em uma janela móvel de 2.000 eve
 | 2. Continuidade e tempo | Um filtro de estado, conclusão OSC, teto absoluto por época da tarefa, resumo persistente do silêncio, controle direto comparável | O teste de novo turno falhava após o stop. O cálculo de tempo reproduz 318 s ativos e 2.382 s de espera. A política local usa o limite total mais 24 h, incluindo pausas da run. Continua faltando um sinal confiável de retry do cliente. |
 | 3. Revisão | A indicação de oscilação inclui os números dos dois itens, começando em 1. Mais verbos opostos e alternativas com caixa e pontuação normalizadas | Testes de múltiplos itens, ordens contrárias e alvos diferentes. A análise ainda é lexical. |
 | 4. Recuperação | A retomada distingue o registro do worktree de um worker Kiro já encerrado | O teste reproduziu o relançamento de processo para um worker encerrado. Agora a run volta com o lead, bloqueia a tarefa interrompida e envia um aviso. Essa simulação de pausa e retomada não cobre queda forçada em cada ponto de gravação. |
+| 5. Login, pausa e atualização | Login explícito do Claude em diretório temporário, espera pelo checkpoint, métricas por fase, parada segura do daemon ocioso | A troca com daemon real falhou quando o socket fechou mas o processo reteve o executável. Corrigido o encerramento do binário. A retomada após reconstrução das projeções preservou o checkpoint sem relançar um Kiro já encerrado. |
 
 Os comandos novos só passam a valer após instalar uma versão que inclua estas ondas. Os critérios abaixo servem também como roteiro para testes futuros.
+
+## Limites da quinta onda
+
+O login foi exercitado com cliente simulado para sucesso, interrupção e status negativo. A renovação real depende da conta e da interação do usuário. A proteção do Chaves continua valendo. A parada ociosa valida a identidade do executável e recusa outra instalação. Um daemon antigo requer a manutenção manual descrita no [guia de operação](operacao.md). A reconstrução foi testada após parada controlada. A queda abrupta em cada instrução da submissão e a causa dos intervalos históricos no serviço externo continuam sem comprovação.
 
 ## Critérios para prevenir repetição
 

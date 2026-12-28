@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Wait for an in-progress checkpoint when resuming by ID. Report pause phase timings and support explicit Claude authentication with `octryx claude --renew-login --resume RUN_ID`.
+- Allow the updater to request an idle shutdown from a matching daemon. Reject the request while work or competing calls are active.
+
 - Connect to the current lead with `octryx attach --run RUN_ID`. Inspect data and binary locks with `octryx --json update --check`.
 - Preserve a metadata-only silence summary and identify the review items involved in an oscillation.
 

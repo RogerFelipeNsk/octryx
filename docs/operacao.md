@@ -18,7 +18,7 @@ octryx --json update --check
 Se o daemon estiver ativo, consulte `octryx status`, `octryx sessions` e `octryx runs`. O campo `version` de `status` identifica o processo em memória. Ele pode ser mais antigo que o executável no disco.
 
 1. Pause cada execução que precisa continuar com `octryx pause RUN_ID`. Confira o estado em `octryx runs --all`.
-2. Se o daemon continuar ativo, use `octryx stop --all` **somente quando for seguro encerrar todas as sessões restantes**. Mesmo sem sessões, o daemon segura o bloqueio até encerrar. Se a troca foi adiada, confira o encerramento do processo antes de repetir a operação. Preserve os arquivos de bloqueio.
+2. Na versão 0.6.0, se o daemon continuar ativo, use `octryx stop --all` **somente quando for seguro encerrar todas as sessões restantes**. Mesmo sem sessões, o daemon segura o bloqueio até encerrar. Se a troca foi adiada, confira o encerramento do processo antes de repetir a operação. Preserve os arquivos de bloqueio.
 3. Execute `octryx update` com o mesmo diretório de dados do daemon. Para um diretório personalizado, use `octryx --data-dir "$DIR" update` e mantenha essa opção nos demais comandos.
 4. Confira as duas versões no disco e repita `octryx --json update --check`. Com a versão estável mais recente, o campo `available` será `false`. Depois de iniciar o próximo lead, confira `octryx status`.
 
@@ -60,6 +60,22 @@ Na versão 0.6.0, execute `octryx doctor permissions` ou `octryx --json doctor p
 Na branch posterior à 0.6.0, use `octryx attach --run ID_DA_RUN` para resolver o lead vivo de uma execução ativa. O comando falha se o lead já saiu. Não cria outra sessão. Em `PAUSING`, aguarde o checkpoint. Em `RESUMING`, aguarde `ACTIVE`. Somente `PAUSED` admite `--resume`. A conexão pelo ID de sessão continua disponível.
 
 Antes da troca de versão, consulte `octryx --json update --check`. A chave `daemon_lock` indica o bloqueio no diretório de dados e `binary_lock` indica o bloqueio do executável, inclusive por daemon com outro diretório de dados. Um valor nulo significa que a sondagem não foi conclusiva. Um valor falso vale apenas naquele instante. O instalador sempre adquire os locks exclusivos antes da troca. Não apague os arquivos de lock.
+
+Quando o CLI e o daemon já incluem a operação `system.stop_idle`, a troca solicita o encerramento do daemon ocioso dessa instalação no diretório de dados selecionado. A solicitação exige um chamador humano e é recusada durante outras chamadas em processamento, runs ativas ou em transição, sessões vivas, revisões, checks ou aprovações pendentes. O daemon fecha a admissão de novas chamadas antes de liberar os locks. Se outro daemon usar o mesmo executável, a troca continua bloqueada. A atualização não envia sinais a processos e não chama a parada global.
+
+### Recuperar o Claude após falha no Chaves
+
+Em um terminal humano, na pasta do projeto, consulte `octryx runs --all`. Com a run ativa e o lead acessível, use `octryx attach --run ID_DA_RUN`. Se uma sessão aberta precisar apenas de login, execute `claude auth login` em outro terminal e tente novamente na sessão protegida. Para renovar e retomar uma run já em pausa, use uma única vez o comando abaixo com o novo CLI.
+
+```sh
+octryx claude --renew-login --resume ID_DA_RUN
+```
+
+A retomada com ID aguarda a conclusão de `PAUSING` por até 180 segundos, informa o tempo de espera a cada 15 segundos e aceita interrupção com Ctrl-C. A espera é do cliente. Interrompê-la não cancela a pausa do daemon. Se a run mudar para `ACTIVE` ou `RESUMING`, o comando orienta a conexão existente. Sem ID, `--resume` continua escolhendo a run já pausada mais recente da pasta.
+
+A opção explícita `--renew-login` executa apenas `claude auth login` e `claude auth status --json` em diretório temporário fora do projeto. O usuário conclui o login diretamente no Claude. O Octryx verifica o campo `loggedIn` e não imprime a resposta de autenticação. Se falhar, a retomada não é enviada. Use o Claude do seu PATH habitual. A opção rejeita `--no-sandbox`, argumentos adicionais e chamadas com token de sessão do Octryx. A proteção do lead continua ativa. O status confirmado não garante que o Chaves aceitará a próxima renovação dentro do sandbox.
+
+O evento `runs.<run>.pause_timing` registra as durações monotônicas em milissegundos da preparação, espera por handoffs e revisões, encerramento e criação dos checkpoints. Também informa quantos handoffs e revisões foram aguardados e se o período de tolerância venceu. É emitido no fim da preparação do manifesto. Não contém o texto dos handoffs.
 
 ## Continuidade do Kiro em desenvolvimento
 
