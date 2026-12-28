@@ -112,17 +112,11 @@ impl Adapter for KiroAdapter {
         })
     }
 
-    fn detector(&self, spec: &SessionSpec) -> Box<dyn StateDetector> {
-        let fallback = crate::generic::GenericAdapter::new(
-            "kiro-cli",
-            KIRO_PROMPT.as_str(),
-            None,
-            Duration::from_secs(2),
-        )
-        .expect("static Kiro detector pattern")
-        .detector(spec);
+    fn detector(&self, _spec: &SessionSpec) -> Box<dyn StateDetector> {
+        // Uma única deduplicação para bytes, hooks e OSC. Um detector genérico
+        // aninhado desconhece o stop e suprime o Busy do próximo turno.
         Box::new(Deduping::new(KiroDetector {
-            fallback,
+            osc_working: false,
             turn_active: false,
             osc_wait: false,
             awaiting_permission: false,
@@ -247,14 +241,22 @@ struct KiroDetector {
     osc_wait: bool,
     awaiting_permission: bool,
     exited: bool,
-    fallback: Box<dyn StateDetector>,
+    osc_working: bool,
 }
 impl StateDetector for KiroDetector {
     fn on_output(&mut self, b: &[u8]) -> Option<StateChange> {
-        if self.awaiting_permission || self.osc_wait {
+        if self.exited
+            || self.awaiting_permission
+            || self.osc_wait
+            || b.iter().all(u8::is_ascii_whitespace)
+        {
             return None;
         }
-        self.fallback.on_output(b)
+        Some(StateChange {
+            state: SessionState::Busy,
+            source: StateSource::Screen,
+            detail: "saída do terminal".into(),
+        })
     }
     fn on_osc(&mut self, o: &OscSequence) -> Option<StateChange> {
         if self.exited || o.code != 7501 {
@@ -263,9 +265,12 @@ impl StateDetector for KiroDetector {
         let state = match crate::codex::osc_fields(&o.data) {
             ("blocked", Some("permission")) => SessionState::NeedsAttention,
             ("working", _) if self.osc_wait => SessionState::Busy,
-            ("idle" | "done" | "clear", _) if self.osc_wait => SessionState::Idle,
+            ("idle" | "done" | "clear", _) if self.osc_wait || self.osc_working => {
+                SessionState::Idle
+            }
             _ => return None,
         };
+        self.osc_working = state == SessionState::Busy;
         self.osc_wait = state == SessionState::NeedsAttention;
         self.awaiting_permission = false;
         self.turn_active = state != SessionState::Idle;
@@ -296,16 +301,21 @@ impl StateDetector for KiroDetector {
                 detail: "menu fechado durante o turno".into(),
             });
         }
-        self.fallback.on_screen(s).or_else(|| {
-            was_waiting.then(|| StateChange {
-                state: if KIRO_PROMPT.is_match(&s.text()) {
-                    SessionState::Idle
-                } else {
-                    SessionState::Busy
-                },
-                source: StateSource::Screen,
-                detail: "Pedido de permissão do Kiro fechado".into(),
-            })
+        let text = s.text();
+        let prompt = KIRO_PROMPT.is_match(&text);
+        (was_waiting || prompt || !text.trim().is_empty()).then(|| StateChange {
+            state: if prompt {
+                SessionState::Idle
+            } else {
+                SessionState::Busy
+            },
+            source: StateSource::Screen,
+            detail: if prompt {
+                "prompt do Kiro"
+            } else {
+                "tela sem prompt"
+            }
+            .into(),
         })
     }
     fn on_hook(&mut self, e: &crate::hook::HookEvent) -> Option<StateChange> {
@@ -321,6 +331,7 @@ impl StateDetector for KiroDetector {
         };
         self.awaiting_permission = false;
         self.osc_wait = false;
+        self.osc_working = false;
         self.turn_active = state == SessionState::Busy;
         Some(StateChange {
             state,
@@ -332,11 +343,19 @@ impl StateDetector for KiroDetector {
         if self.awaiting_permission || self.osc_wait || self.turn_active {
             return None;
         }
-        self.fallback.on_silence(d)
+        (!self.exited && d >= Duration::from_secs(2)).then(|| StateChange {
+            state: SessionState::Idle,
+            source: StateSource::Silence,
+            detail: "silêncio fora do turno".into(),
+        })
     }
     fn on_exit(&mut self, c: Option<i32>) -> Option<StateChange> {
         self.exited = true;
-        self.fallback.on_exit(c)
+        Some(StateChange {
+            state: SessionState::Exited { code: c },
+            source: StateSource::Process,
+            detail: "exit".into(),
+        })
     }
 }
 
@@ -644,6 +663,34 @@ mod tests {
         );
         detector.on_exit(Some(0));
         assert!(detector.on_screen(&menu).is_none());
+    }
+
+    #[test]
+    fn next_turn_after_stop_and_osc_completion() {
+        let mut d = KiroAdapter.detector(&spec(Path::new("/tmp/example")));
+        let stop = crate::hook::parse_hook("kiro", "stop", b"{}").unwrap();
+        assert_eq!(d.on_output(b"working").unwrap().state, SessionState::Busy);
+        assert_eq!(d.on_hook(&stop).unwrap().state, SessionState::Idle);
+        assert_eq!(d.on_output(b"next").unwrap().state, SessionState::Busy);
+        for (data, expected) in [
+            (
+                "state=blocked:kind=permission",
+                SessionState::NeedsAttention,
+            ),
+            ("state=working", SessionState::Busy),
+            ("state=done", SessionState::Idle),
+        ] {
+            assert_eq!(
+                d.on_osc(&OscSequence {
+                    code: 7501,
+                    data: data.into()
+                })
+                .unwrap()
+                .state,
+                expected
+            );
+        }
+        assert_eq!(d.on_output(b"another").unwrap().state, SessionState::Busy);
     }
 
     #[test]
