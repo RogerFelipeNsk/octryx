@@ -123,6 +123,8 @@ impl Adapter for KiroAdapter {
         .detector(spec);
         Box::new(Deduping::new(KiroDetector {
             fallback,
+            turn_active: false,
+            osc_wait: false,
             awaiting_permission: false,
             exited: false,
         }))
@@ -241,22 +243,40 @@ fn permission_menu(screen: &dyn ScreenView) -> bool {
 }
 
 struct KiroDetector {
+    turn_active: bool,
+    osc_wait: bool,
     awaiting_permission: bool,
     exited: bool,
     fallback: Box<dyn StateDetector>,
 }
 impl StateDetector for KiroDetector {
     fn on_output(&mut self, b: &[u8]) -> Option<StateChange> {
-        if self.awaiting_permission {
+        if self.awaiting_permission || self.osc_wait {
             return None;
         }
         self.fallback.on_output(b)
     }
     fn on_osc(&mut self, o: &OscSequence) -> Option<StateChange> {
-        self.fallback.on_osc(o)
+        if self.exited || o.code != 7501 {
+            return None;
+        }
+        let state = match crate::codex::osc_fields(&o.data) {
+            ("blocked", Some("permission")) => SessionState::NeedsAttention,
+            ("working", _) if self.osc_wait => SessionState::Busy,
+            ("idle" | "done" | "clear", _) if self.osc_wait => SessionState::Idle,
+            _ => return None,
+        };
+        self.osc_wait = state == SessionState::NeedsAttention;
+        self.awaiting_permission = false;
+        self.turn_active = state != SessionState::Idle;
+        Some(StateChange {
+            state,
+            source: StateSource::Osc,
+            detail: "permissão OSC 7501".into(),
+        })
     }
     fn on_screen(&mut self, s: &dyn ScreenView) -> Option<StateChange> {
-        if self.exited {
+        if self.exited || self.osc_wait {
             return None;
         }
         if permission_menu(s) {
@@ -268,6 +288,14 @@ impl StateDetector for KiroDetector {
             });
         }
         let was_waiting = std::mem::take(&mut self.awaiting_permission);
+        // Um prompt antigo pode continuar visível enquanto o turno trabalha.
+        if self.turn_active {
+            return was_waiting.then(|| StateChange {
+                state: SessionState::Busy,
+                source: StateSource::Screen,
+                detail: "menu fechado durante o turno".into(),
+            });
+        }
         self.fallback.on_screen(s).or_else(|| {
             was_waiting.then(|| StateChange {
                 state: if KIRO_PROMPT.is_match(&s.text()) {
@@ -288,10 +316,12 @@ impl StateDetector for KiroDetector {
             // `agentSpawn` chega no primeiro turno, depois do prompt (medido no 3.8.2): não
             // é sinal de ociosidade.
             "stop" => SessionState::Idle,
-            "userpromptsubmit" => SessionState::Busy,
+            "userpromptsubmit" | "pretooluse" => SessionState::Busy,
             _ => return None,
         };
         self.awaiting_permission = false;
+        self.osc_wait = false;
+        self.turn_active = state == SessionState::Busy;
         Some(StateChange {
             state,
             source: StateSource::Hook,
@@ -299,7 +329,7 @@ impl StateDetector for KiroDetector {
         })
     }
     fn on_silence(&mut self, d: Duration) -> Option<StateChange> {
-        if self.awaiting_permission {
+        if self.awaiting_permission || self.osc_wait || self.turn_active {
             return None;
         }
         self.fallback.on_silence(d)
@@ -606,6 +636,22 @@ mod tests {
         );
         detector.on_exit(Some(0));
         assert!(detector.on_screen(&menu).is_none());
+    }
+
+    #[test]
+    fn two_virtual_turns_keep_busy_during_provider_silence() {
+        let mut a = KiroAdapter.detector(&spec(Path::new("/tmp/example")));
+        let mut b = KiroAdapter.detector(&spec(Path::new("/tmp/example")));
+        let hook = crate::hook::parse_hook("kiro", "userPromptSubmit", b"{}").unwrap();
+        for d in [&mut a, &mut b] {
+            assert_eq!(d.on_hook(&hook).unwrap().state, SessionState::Busy);
+            d.on_output(b"working");
+        }
+        for seconds in [2, 306, 927] {
+            for d in [&mut a, &mut b] {
+                assert!(d.on_silence(Duration::from_secs(seconds)).is_none());
+            }
+        }
     }
 
     #[test]

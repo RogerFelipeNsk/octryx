@@ -251,3 +251,122 @@ sleep 30
         daemon.shutdown().await.unwrap();
     }).await.expect("codex fake daemon test timed out");
 }
+
+#[tokio::test]
+async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
+    use serde_json::json;
+    let root = tempfile::Builder::new()
+        .prefix("ox2")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let daemon = start_daemon_with_octryx_bin(
+        DaemonConfig {
+            data_dir: path.join("data"),
+            rebuild_projections: false,
+        },
+        workspace_octryx_binary(),
+    )
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    for name in ["slow", "fast"] {
+        let dir = path.join(name);
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["init", "-q", "-b", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let script = dir.join("kiro-cli");
+        let fake = FAKE_KIRO.replace("touch busy-sent", "echo working; touch busy-sent");
+        fs::write(
+            &script,
+            if name == "slow" {
+                fake.replace("git push origin main", "git branch -D old")
+            } else {
+                fake
+            },
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("octryx.toml"),format!("[notify]\ncommand=[]\n[agents.kiro]\ncommand=\"{}\"\nadapter=\"kiro\"\nenv_allow=[\"PATH\",\"HOME\"]\n",script.display())).unwrap();
+        let result=rpc.call(METHOD_SESSION_SPAWN,json!({"profile":"kiro","session_id":name,"cols":80,"rows":24,"role":"worker","workdir":dir,"env":{"HOME":path,"PATH":std::env::var("PATH").unwrap()}})).await;
+        assert!(result["error"].is_null(), "{result}");
+        wait_for(&dir.join("busy-sent")).await;
+    }
+    fs::write(path.join("slow/go-on"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let res = rpc.call("approval.list", json!({})).await;
+            if res["result"]["pending"]
+                .as_array()
+                .is_some_and(|v| v.len() == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let silent = session_state(&mut rpc, "fast").await;
+    fs::write(path.join("fast/go-on"), "").unwrap();
+    wait_for(&path.join("fast/fake-done")).await;
+    assert!(!path.join("slow/fake-done").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("fast/allow.rc"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    tokio::time::timeout(Duration::from_secs(8), daemon.shutdown())
+        .await
+        .expect("hook pendente prendeu shutdown")
+        .unwrap();
+    assert_eq!(silent["state"]["state"], "busy");
+}
+
+#[test]
+fn two_direct_ptys_fragmented_permission_detach_and_independent_progress() {
+    use octryx_pty::{PtySession, SpawnSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let spawn = || {
+        PtySession::spawn(SpawnSpec {
+        program:"/bin/sh".into(),args:vec!["-c".into(),r#"read start
+printf '\033]7501;state=bloc'
+sleep 0.05
+printf 'ked:kind=permission\007'
+read answer
+if test "$answer" = yes; then printf '\033]7501;state=working\007'; else printf '\033]7501;state=idle\007'; fi
+exit 0"#.into()],
+        cwd:dir.path().to_owned(),env:vec![("PATH".into(),"/usr/bin:/bin".into())],
+        cols:80,rows:24,raw_log:None,ring_capacity:8192,
+    }).unwrap()
+    };
+    let a = spawn();
+    let b = spawn();
+    let timeout = Duration::from_secs(5);
+    let ar = a.subscribe_osc();
+    let br = b.subscribe_osc();
+    for (pty, rx) in [(&a, &ar), (&b, &br)] {
+        let terminal = pty.attach((80, 24)).unwrap();
+        terminal.write(b"start\n").unwrap();
+        let signal = rx.recv_timeout(timeout).unwrap();
+        assert_eq!(signal.code, 7501);
+        assert_eq!(signal.data, "state=blocked:kind=permission");
+        terminal.detach();
+        assert_eq!(pty.try_wait().unwrap(), None);
+    }
+    b.write(b"no\n").unwrap();
+    assert_eq!(br.recv_timeout(timeout).unwrap().data, "state=idle");
+    assert_eq!(b.wait(), Some(0));
+    assert_eq!(a.try_wait().unwrap(), None);
+    a.write(b"yes\n").unwrap();
+    assert_eq!(ar.recv_timeout(timeout).unwrap().data, "state=working");
+    assert_eq!(a.wait(), Some(0));
+}

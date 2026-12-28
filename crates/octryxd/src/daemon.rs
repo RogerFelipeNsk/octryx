@@ -475,6 +475,8 @@ async fn run_accept_and_scheduler_loop(
         let _ = fs::remove_file(&socket_path);
     }
 
+    // Um cliente pode estar dentro do hook aguardando a fila que shutdown_all fecha.
+    ctx.sessions.deny_all_approvals("daemon encerrado").await;
     for handle in client_tasks {
         let _ = handle.await;
     }
