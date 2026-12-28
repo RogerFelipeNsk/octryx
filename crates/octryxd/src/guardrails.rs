@@ -444,41 +444,93 @@ fn item_key(item: &VerdictItem) -> (u32, Option<&str>) {
     (item.acceptance_ref, item.file.as_deref())
 }
 
+// Ausência na revisão anterior não implica aceite. Só comparamos instruções
+// explícitas sobre o mesmo alvo, sem interpretar diferenças de redação como negação.
+fn opposite_instructions(left: &str, right: &str) -> bool {
+    fn normalize(s: &str) -> String {
+        s.trim()
+            .trim_end_matches(['.', '!'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+    fn reversed(a: &str, b: &str) -> bool {
+        if a.is_empty() {
+            return false;
+        }
+        if ["não ", "nao ", "do not ", "don't "]
+            .iter()
+            .any(|prefix| b.strip_prefix(prefix) == Some(a))
+        {
+            return true;
+        }
+        for (positive, negative) in [
+            ("adicionar", "remover"),
+            ("incluir", "excluir"),
+            ("manter", "remover"),
+            ("permitir", "proibir"),
+            ("ativar", "desativar"),
+            ("add", "remove"),
+            ("keep", "remove"),
+            ("enable", "disable"),
+            ("allow", "forbid"),
+        ] {
+            if let Some((verb, target)) = a.split_once(' ')
+                && verb == positive
+                && !target.is_empty()
+                && b.split_once(' ') == Some((negative, target))
+            {
+                return true;
+            }
+        }
+        false
+    }
+    let (a, b) = (normalize(left), normalize(right));
+    reversed(&a, &b) || reversed(&b, &a)
+}
+
 fn detect_oscillation(
     previous_verdicts: &[TaskVerdictPayload],
     current_verdict: &Verdict,
 ) -> Option<String> {
-    let last_prev = previous_verdicts.last()?;
-
-    for cur_item in &current_verdict.items {
-        let key = item_key(cur_item);
-
-        // 1. Contradição direta com a rodada imediatamente anterior no mesmo (acceptance_ref, file).
-        if let Some(prev_item) = last_prev.verdict.items.iter().find(|p| item_key(p) == key)
-            && (prev_item.suggestion != cur_item.suggestion || prev_item.issue != cur_item.issue)
+    let last = previous_verdicts.last()?;
+    for cur in &current_verdict.items {
+        for prev in last
+            .verdict
+            .items
+            .iter()
+            .filter(|p| item_key(p) == item_key(cur))
         {
-            let file_label = cur_item.file.as_deref().unwrap_or("<geral>");
-            return Some(format!(
-                "oscilação detectada em '{file_label}' (critério {}): apontamento contradiz rodada {}",
-                cur_item.acceptance_ref, last_prev.round
-            ));
-        }
-
-        // 2. Vai-e-volta: apareceu numa rodada anterior, sumiu na última, e voltou agora.
-        let last_had_key = last_prev.verdict.items.iter().any(|p| item_key(p) == key);
-        if !last_had_key
-            && previous_verdicts[..previous_verdicts.len().saturating_sub(1)]
-                .iter()
-                .any(|v| v.verdict.items.iter().any(|p| item_key(p) == key))
-        {
-            let file_label = cur_item.file.as_deref().unwrap_or("<geral>");
-            return Some(format!(
-                "oscilação detectada em '{file_label}' (critério {}): problema voltou após ter sido aceito na rodada anterior",
-                cur_item.acceptance_ref
-            ));
+            let (a, b) = (
+                prev.suggestion.as_deref().unwrap_or(&prev.issue),
+                cur.suggestion.as_deref().unwrap_or(&cur.issue),
+            );
+            // Uma troca explícita entre alternativas nomeadas na mesma decisão.
+            let choice = a
+                .strip_prefix("usar abordagem ")
+                .zip(b.strip_prefix("usar abordagem "))
+                .is_some_and(|(x, y)| {
+                    !x.is_empty()
+                        && !y.is_empty()
+                        && x != y
+                        && !x.contains(char::is_whitespace)
+                        && !y.contains(char::is_whitespace)
+                        && prev
+                            .issue
+                            .strip_suffix(a)
+                            .is_some_and(|prefix| cur.issue.strip_suffix(b) == Some(prefix))
+                });
+            if opposite_instructions(a, b) || choice {
+                return Some(format!(
+                    "oscilação detectada em '{}' (critério {}): instruções opostas à rodada {}",
+                    cur.file.as_deref().unwrap_or("<geral>"),
+                    cur.acceptance_ref,
+                    last.round
+                ));
+            }
         }
     }
-
     None
 }
 
@@ -600,5 +652,44 @@ mod notify_tests {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), HOSTILE);
+    }
+}
+
+#[cfg(test)]
+mod oscillation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn review(issue: &str, suggestion: &str) -> Verdict {
+        serde_json::from_value(json!({"verdict":"changes_requested","summary":"review",
+            "items":[{"file":"tests.rs","acceptance_ref":1,"issue":issue,"severity":"medium","suggestion":suggestion}]})).unwrap()
+    }
+
+    #[test]
+    fn different_findings_are_not_reversals() {
+        let mut history = vec![TaskVerdictPayload {
+            round: 1,
+            verdict: review("store", "adicionar teste do store"),
+            reviewer_profile: "test".into(),
+            attempts: 1,
+        }];
+        for next in [
+            review("handler", "adicionar teste HTTP"),
+            review("concorrência", "adicionar cobertura concorrente"),
+            review("store", "adicionar teste do store com erro"),
+        ] {
+            assert!(detect_oscillation(&history, &next).is_none());
+        }
+        assert!(detect_oscillation(&history, &review("store", "remover teste do store")).is_some());
+        assert!(
+            detect_oscillation(&history, &review("store", "não adicionar teste do store"))
+                .is_some()
+        );
+        let mut gap = history[0].clone();
+        gap.verdict.items.clear();
+        history.push(gap);
+        assert!(
+            detect_oscillation(&history, &review("store", "adicionar teste do store")).is_none()
+        );
     }
 }
