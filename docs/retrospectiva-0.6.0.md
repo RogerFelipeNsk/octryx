@@ -24,7 +24,7 @@ A primeira retomada abriu o Codex em outra janela. Isso ocupou a run que o opera
 | PAUSING ou RESUMING | Acompanhar a transição. Consultar de novo o estado e o ID do lead antes de conectar. |
 | PAUSED | No terminal escolhido e na pasta do projeto, executar uma vez `octryx codex --resume ID_DA_RUN`. |
 
-## Avaliação por incidente
+## Avaliação por incidente antes das ondas corretivas
 
 | Objetivo | Resultado verificado | Risco que permanece |
 | --- | --- | --- |
@@ -37,6 +37,17 @@ A primeira retomada abriu o Codex em outra janela. Isso ocupou a run que o opera
 | Evitar escalada indevida | Na branch, cobertura nova e mudança de camada deixaram de bastar para escalada. Instruções contrárias no mesmo alvo continuam cobertas. | A comparação é lexical e adjacente. Pode perder paráfrases e confundir alternativas nomeadas. Não houve reprocessamento de todos os vereditos históricos. |
 
 O diagnóstico local de permissões encontrou, em uma janela móvel de 2.000 eventos, dois sinais do Chaves, dois sinais OSC e duas expirações. O recorte abrange várias runs. Contagens não representam incidentes únicos, taxas nem causalidade. Não há base comparável para declarar melhora percentual.
+
+## Ondas corretivas locais
+
+| Onda | Entrega | Evidência e limite |
+| --- | --- | --- |
+| 1. Reconexão e atualização | `attach --run`, mensagens distintas nas transições e diagnóstico de dois locks em `update --check` | Testes de lead vivo, ID ausente, pausa e lock de dados ou executável. A troca mantém o bloqueio obrigatório e não desliga o daemon automaticamente. |
+| 2. Continuidade e tempo | Um filtro de estado, conclusão OSC, teto absoluto por época da tarefa, resumo persistente do silêncio, controle direto comparável | O teste de novo turno falhava após o stop. O cálculo de tempo reproduz 318 s ativos e 2.382 s de espera. A política local usa o limite total mais 24 h, incluindo pausas da run. Continua faltando um sinal confiável de retry do cliente. |
+| 3. Revisão | A indicação de oscilação inclui os números dos dois itens, começando em 1. Mais verbos opostos e alternativas com caixa e pontuação normalizadas | Testes de múltiplos itens, ordens contrárias e alvos diferentes. A análise ainda é lexical. |
+| 4. Recuperação | A retomada distingue o registro do worktree de um worker Kiro já encerrado | O teste reproduziu o relançamento de processo para um worker encerrado. Agora a run volta com o lead, bloqueia a tarefa interrompida e envia um aviso. Essa simulação de pausa e retomada não cobre queda forçada em cada ponto de gravação. |
+
+Os comandos novos só passam a valer após instalar uma versão que inclua estas ondas. Os critérios abaixo servem também como roteiro para testes futuros.
 
 ## Critérios para prevenir repetição
 

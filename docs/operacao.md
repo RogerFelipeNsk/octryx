@@ -55,13 +55,25 @@ Na versão 0.6.0, execute `octryx doctor permissions` ou `octryx --json doctor p
 - Para um menu nativo do Kiro, confira o terminal da sessão. Se a ferramenta recusar escrita fora do escopo, use o worktree ou o caminho absoluto fornecido por `printenv TMPDIR`. O daemon limpa a pasta temporária do worker no encerramento normal. Evite remoção recursiva manual.
 - Se o Claude informar que não conseguiu salvar o login no Chaves do macOS, execute `claude doctor` fora do Octryx em uma pasta confiável. O Seatbelt pode bloquear a gravação mesmo com o chaveiro desbloqueado. `claude auth status` confirma o login, mas não testa a gravação. Renove o login fora do sandbox com `claude auth login` e teste uma mensagem no Claude direto antes de repetir no Octryx. Se voltar a falhar apenas no lead protegido, evite repetir `/login` ali. Use outro lead ou continue no Claude direto. O comando `octryx claude --no-sandbox` inicia outro lead sem a proteção do sistema operacional e exige aceitar esse risco. Preserve as proteções do chaveiro e nunca envie credenciais ao agente. Veja o [guia de recuperação do Claude](https://code.claude.com/docs/en/troubleshoot-install) antes de sair da conta, pois o logout também remove segredos de plugins e logins MCP.
 
+## Reconexão e atualização em desenvolvimento
+
+Na branch posterior à 0.6.0, use `octryx attach --run ID_DA_RUN` para resolver o lead vivo de uma execução ativa. O comando falha se o lead já saiu. Não cria outra sessão. Em `PAUSING`, aguarde o checkpoint. Em `RESUMING`, aguarde `ACTIVE`. Somente `PAUSED` admite `--resume`. A conexão pelo ID de sessão continua disponível.
+
+Antes da troca de versão, consulte `octryx --json update --check`. A chave `daemon_lock` indica o bloqueio no diretório de dados e `binary_lock` indica o bloqueio do executável, inclusive por daemon com outro diretório de dados. Um valor nulo significa que a sondagem não foi conclusiva. Um valor falso vale apenas naquele instante. O instalador sempre adquire os locks exclusivos antes da troca. Não apague os arquivos de lock.
+
 ## Continuidade do Kiro em desenvolvimento
 
 Uma pausa entre decisões de ferramentas pode incluir trabalho real. Enquanto há um turno em andamento, o silêncio e o redesenho de um prompt antigo não bastam para marcar o worker como ocioso. Após 120 segundos em `busy` sem saída do PTY ou hook, o lead recebe um aviso por período de silêncio, salvo se houver aprovação aberta no Octryx. O aviso não concede acesso nem transfere a tarefa.
 
 Quando o Kiro exibe o menu de permissão ou sinaliza a espera por OSC 7501, o lead recebe o saldo da rodada e o comando para anexar o terminal. Somente o humano responde. O runtime desconta essa espera dos relógios de execução e limita a espera humana acumulada a 24 horas por sessão. A expiração bloqueia a tarefa sem conceder permissão. Fechar o menu não comprova que o usuário autorizou a operação.
 
+O watchdog verifica também um prazo absoluto enquanto a tarefa Kiro está em andamento. Ele soma 24 horas ao menor limite total configurado em minutos na tarefa e nas regras do projeto. A contagem começa no início da tarefa ou na última retomada humana da tarefa. Pausas da run contam nesse teto, mesmo quando descontadas do tempo de execução. Uma run que atravessar o teto pausada pode ter a tarefa bloqueada ao retomar. Reiniciar uma sessão não renova o prazo. A verificação também ocorre ao processar progresso e submissão.
+
 Ao sair normalmente, o worker passa pela verificação de commits pendentes. O fluxo de submissão mantém os checks e a revisão. Se faltar uma entrega ou houver feedback para um worker encerrado, o lead recebe a branch e a orientação de recuperação. Confira a branch, o worktree e o feedback. Para autorizar a retomada, execute `octryx task resume ID_DA_TASK`. Reatribua somente com autorização. Reaproveitar arquivos não recupera por si só a conversa nativa.
+
+Ao retomar uma run, o manifesto pode incluir um Kiro que já havia saído com tarefa em andamento ou bloqueada. O Octryx preserva o worktree sem iniciar outro processo para essa tarefa. Quando a projeção confirma o dono encerrado e a tarefa continua em andamento, o runtime tenta bloqueá-la e avisar o lead atual. Se a branch não puder ser lida, o aviso informa essa lacuna.
+
+Cada alerta de silêncio ao lead também tenta registrar um evento `kiro_silence`. O resumo guarda tempo decorrido, idade da saída do PTY, última etapa registrada, idade da etapa e motivo de retry quando conhecido. Não há sinal confiável de retry no CLI atual. Confira o resumo antes de atribuir atraso ao provedor.
 
 Para inspecionar as últimas 256 marcas de uma sessão Kiro, use o filtro abaixo. A janela é volátil e fica no daemon que acompanhou a sessão.
 

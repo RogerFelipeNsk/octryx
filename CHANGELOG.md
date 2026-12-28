@@ -7,10 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Connect to the current lead with `octryx attach --run RUN_ID`. Inspect data and binary locks with `octryx --json update --check`.
+- Preserve a metadata-only silence summary and identify the review items involved in an oscillation.
+
 ### Fixed
 
 - Keep Kiro turns active across silence. Report missing signals separately from terminal permission waits. Track bounded, metadata-only timings in session metrics.
-- Preserve the execution budget during bounded terminal waits. Reconcile pending commits when Kiro exits normally and flag interrupted work for human recovery.
+- Preserve the execution budget during bounded terminal waits. Enforce an absolute Kiro deadline of the task epoch total limit plus 24 hours, including run pauses. Avoid relaunching a previously exited Kiro worker for interrupted work on resume. Reconcile pending commits when Kiro exits normally and flag interrupted work for human recovery.
 - Require evidence of opposing review instructions before escalating for oscillation.
 - Release pending approvals before waiting for clients at shutdown. Explain how to reconnect to active runs and why an idle daemon can delay an update.
 
