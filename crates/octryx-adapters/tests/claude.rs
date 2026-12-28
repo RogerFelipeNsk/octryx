@@ -116,7 +116,7 @@ fn spawn_plan_writes_only_session_dir() {
             .unwrap();
         assert!(
             command.contains(&if event == "PreToolUse" {
-                format!("hook --deadline-secs 130 claude-code {event}")
+                format!("hook --deadline-secs 310 claude-code {event}")
             } else {
                 format!("hook claude-code {event}")
             }),
@@ -146,7 +146,7 @@ fn spawn_plan_writes_only_session_dir() {
     }
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
-        140
+        320
     );
     assert!(
         settings["hooks"]["Stop"][0]["hooks"][0]
@@ -239,7 +239,7 @@ fn pretool_hook_timeout_follows_approval_timeout() {
     .unwrap();
     assert_eq!(
         settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
-        140
+        320
     );
 }
 

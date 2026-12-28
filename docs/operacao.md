@@ -1,0 +1,102 @@
+# Operação do Octryx
+
+Use este roteiro para atualizar uma instalação, distribuir tarefas e retomar uma execução. A [arquitetura](architecture.md) descreve os componentes internos. O [histórico de versões](../CHANGELOG.md) registra quando cada recurso entrou.
+
+## Atualizar sem interromper sessões
+
+Desde a versão 0.4.0, instalações feitas pelo instalador de releases incluem `update` e `rollback`. Para migrar da 0.3.0, siga as [instruções para instalações antigas](../README.md#older-releases). Para uma compilação local, siga o [guia de compilação](../README.md#install-from-source).
+
+Em um terminal humano, confira os binários e a atualização disponível.
+
+```sh
+command -v octryx
+octryx --version
+octryxd --version
+octryx --json update --check
+```
+
+Se o daemon estiver ativo, consulte `octryx status`, `octryx sessions` e `octryx runs`. O campo `version` de `status` identifica o processo em memória. Ele pode ser mais antigo que o executável no disco.
+
+1. Pause cada execução que precisa continuar com `octryx pause RUN_ID`. Confira o estado em `octryx runs --all`.
+2. Se o daemon continuar ativo, use `octryx stop --all` **somente quando for seguro encerrar todas as sessões restantes**. Se o atualizador informar que a troca foi adiada, aguarde o encerramento. Preserve os arquivos de bloqueio.
+3. Execute `octryx update` com o mesmo diretório de dados do daemon. Para um diretório personalizado, use `octryx --data-dir "$DIR" update` e mantenha essa opção nos demais comandos.
+4. Confira as duas versões no disco e repita `octryx --json update --check`. Com a versão estável mais recente, o campo `available` será `false`. Depois de iniciar o próximo lead, confira `octryx status`.
+
+A atualização requer uma pasta gravável com suporte a links físicos, `curl`, `tar` e GitHub CLI autenticada com `gh attestation verify`. O atualizador verifica o pacote e testa os binários com um daemon temporário. No Linux, inclui o lançador do sandbox. Se a verificação de saúde falhar, tenta restaurar o conjunto anterior.
+
+Para desfazer a troca ou recuperar uma interrupção, pare o daemon nas mesmas condições e use `octryx rollback`. O comando funciona sem rede e restaura os binários. Os dados, as configurações e as credenciais permanecem como estão. Preserve o marcador e o backup ocultos na pasta de instalação.
+
+## Escolher projeto e permissões
+
+Em uma pasta com os repositórios Git `api` e `web`, comece pela descoberta.
+
+```sh
+octryx workspace list --json
+octryx workspace init
+octryx workspace status --json
+```
+
+A listagem é somente leitura. A inicialização cria `octryx.workspace.toml` sem iniciar um Git na pasta pai ou sobrescrever um manifesto. Revise as bases e as dependências. Configure as [funções globais](workflows.md#enable-a-workflow) e ative o workflow no projeto antes de iniciar o lead. O exemplo abaixo usa a função `implementacao` do fluxo `entrega`.
+
+```sh
+octryx workspace permissions api implementacao --action contract.write --path src/lib.rs --task-path 'src/**' --json
+octryx workspace run api codex
+```
+
+A simulação permite conferir o acesso antes de alterar o manifesto. Para restringir permissões, revise a proposta e use `--apply` em um terminal humano. Uma negação prevalece sobre as concessões. Cada projeto tem sua própria execução. Mudanças de topologia ou permissões exigem uma nova execução.
+
+Para uma entrega coordenada, confira `pr`, `head` e `target` de cada projeto na ordem de dependências. Depois de uma interrupção, valide os remotos e atualize as referências locais antes de repetir uma operação. O [guia de workspaces](workspaces.md#coordinating-delivery) explica as condições para merge, tag e publicação.
+
+## Diagnosticar permissões
+
+Na versão 0.6.0, execute `octryx doctor permissions` ou `octryx --json doctor permissions` com o daemon correspondente ativo. O relatório conta sinais nas últimas 2.000 posições do log global. Um pedido pode aparecer em mais de uma etapa. Um erro nos checks pode indicar falta de acesso ao Git ou ao sistema de arquivos. Confirme a causa antes de alterar o sandbox.
+
+- Para pedidos do Octryx, abra `octryx approvals` ou use `Ctrl-] a`. O lead recebe o ID do pedido de ferramenta do worker. O prazo padrão passa de 120 para 300 segundos. Ao expirar, o hook recusa a ação e o pedido continua aberto para decisão humana. Em configurações explícitas, inclua `approval.requested` em `[notify] on`. Na 0.5.0, esses ajustes podem ser feitos manualmente para novas execuções.
+- Para um menu nativo do Kiro, confira o terminal da sessão. Se a ferramenta recusar escrita fora do escopo, use o worktree ou o caminho absoluto fornecido por `printenv TMPDIR`. O daemon limpa a pasta temporária do worker no encerramento normal. Evite remoção recursiva manual.
+- Se o Claude informar que não conseguiu salvar o login no Chaves do macOS, execute `claude doctor` fora do Octryx em uma pasta confiável. O Seatbelt pode bloquear a gravação mesmo com o chaveiro desbloqueado. `claude auth status` confirma o login, mas não testa a gravação. Renove o login fora do sandbox com `claude auth login` e teste uma mensagem no Claude direto antes de repetir no Octryx. Se voltar a falhar apenas no lead protegido, evite repetir `/login` ali. Use outro lead ou continue no Claude direto. O comando `octryx claude --no-sandbox` inicia outro lead sem a proteção do sistema operacional e exige aceitar esse risco. Preserve as proteções do chaveiro e nunca envie credenciais ao agente. Veja o [guia de recuperação do Claude](https://code.claude.com/docs/en/troubleshoot-install) antes de sair da conta, pois o logout também remove segredos de plugins e logins MCP.
+
+## Distribuir trabalho e acompanhar consumo
+
+O [exemplo de roteamento](routing.example.toml) complementa o [exemplo de workflow](workflows.example.toml). O lead delega por função. O daemon considera os perfis permitidos, a disponibilidade do executável, o orçamento e a separação entre autor e revisor. Use `octryx sessions show SESSION_ID` para conferir o perfil escolhido.
+
+Se o worker saiu e a tarefa continua em andamento, delegue novamente a mesma tarefa e função. O substituto recebe um token novo e reutiliza a worktree, a base e o contrato. Confira o trabalho existente antes de gerar outro commit. Consulte os [critérios de seleção](workflows.md#choosing-workers).
+
+Para importar contadores cumulativos de uma sessão compatível, substitua o arquivo e o identificador pelos da mesma sessão.
+
+```sh
+octryx consumo onda --sessao lead.jsonl --exportar | octryx sessions usage SESSION_ID
+octryx sessions metrics SESSION_ID
+```
+
+Repita a importação antes de delegar para atualizar a medição. A entrada inclui o cache. O orçamento soma a entrada sem cache e a saída. Créditos são informados em milésimos e ficam separados dessa soma. Contadores cumulativos regressivos são rejeitados. Registre lacunas com `--sem-telemetria ROLE CLIENT` no relatório de consumo.
+
+| Saldo efetivo | Efeito sobre novas delegações |
+| --- | --- |
+| Acima de 30% | Vale a concorrência configurada para perfis gerenciados |
+| Acima de 20% até 30% | No máximo um worker simultâneo |
+| Acima de 10% até 20% | Bloqueia novos workers e pede preparação para retomar |
+| Até 10% | Bloqueia novos workers e pede consolidação do contexto |
+
+O daemon considera o menor saldo aplicável entre execução, perfil e conta do cliente. Sem medição compatível, um perfil com roteamento ativo fica limitado a um worker por vez. Uma faixa mais baixa pode impor limites adicionais. Os limites preservam o trabalho em andamento. Consulte os [exemplos de orçamento](../README.md#usage-and-budgets).
+
+## Retomar uma execução
+
+1. Na pausa, o agente grava `.octryx/handoff.md` e chama `handoff_done` com esse caminho. Guarde decisões, trabalho pendente e testes. Exclua credenciais e transcrições.
+2. No diretório do projeto, consulte `octryx runs --all` e execute `octryx codex --resume RUN_ID`, substituindo o perfil e o identificador conforme necessário. Após uma queda, procure a execução pausada com motivo `daemon_crash`.
+3. O lead consulta a ferramenta MCP `status(summary=true, offset=0)`. Siga `next_offset` enquanto houver outra página. Confira tarefa, rodada, commit, resultado e contagem de checks, bloqueios e `next_action`. Se `incomplete_history` estiver ativo, peça validação humana antes de repetir ações.
+4. Leia a caixa de entrada e confira as ações já concluídas. Reautorize o acesso ao GitHub nas novas sessões que precisarem dele. Verifique os remotos antes de reenviar operações.
+
+O daemon registra a retomada e transfere as mensagens pendentes na mesma transação. Quando a preparação falha antes dessa confirmação, corrija o problema indicado e retome a execução pausada. Se o cliente não puder recuperar a conversa nativa, consulte `.octryx/resume-briefing.md`. O resumo funciona independentemente da compactação nativa, indisponível nos adaptadores atuais.
+
+| Situação | Como agir |
+| --- | --- |
+| Uma pergunta continua pendente após retomar | Quem perguntou usa `wait_for_events` com o `correlation_id` original de `ask`. Quem recebeu usa o ID da nova entrega em `reply` e `ack`. |
+| A confirmação se perdeu | Verifique se a ação já ocorreu antes de processar a reentrega. Confirme a mensagem com `ack`. |
+| Três esperas consecutivas retornaram vazias | Ao receber `intervention`, interrompa as consultas e peça ajuda se houver bloqueio. O recebimento de mensagens reinicia a contagem. |
+| A revisão foi escalada com `stale_checks` | Confira `octryx task show TASK_ID`, a árvore de trabalho e a base. Solicite nova validação humana. Históricos antigos podem não ter evidência suficiente para reaproveitar os checks. |
+
+## Encerrar e limpar
+
+Use `octryx end RUN_ID` quando o trabalho terminar. O encerramento avalia a remoção das worktrees da execução. A limpeza automática exige entrega aprovada, worker original encerrado e commit já integrado à base principal. Arquivos locais, inclusive artefatos ignorados, podem impedir a remoção.
+
+Antes de uma limpeza manual, atualize as referências Git do projeto e consulte `octryx clean --json`. Revise os motivos de retenção e execute `octryx clean --apply` para confirmar a remoção dos itens elegíveis. Um squash pode impedir a comprovação de ancestralidade. Consulte as [regras de limpeza](../README.md#cleaning-old-worktrees).

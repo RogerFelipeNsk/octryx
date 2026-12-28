@@ -1233,6 +1233,11 @@ impl SessionService {
         )
         .await
         .map_err(SessionError::SpawnFailed)?;
+        if params.role == SessionRole::Worker && adapter.id() == "kiro" {
+            runtime
+                .prepare_worker_tmp()
+                .map_err(|e| SessionError::SpawnFailed(format!("TMPDIR do worker: {e}")))?;
+        }
         if config.policy.sandbox_profile == octryx_core::SandboxProfile::Strict {
             let grants = &config.sandbox.strict;
             sandbox_plan.reason = Some(format!(
@@ -2912,7 +2917,9 @@ impl SessionService {
                 .unwrap_or_else(|| entry.spec.workdir.clone());
             let home = entry.inherited_env.get("HOME").map(PathBuf::from);
             let mut temp_dirs = Vec::new();
-            if let Some(t) = entry.inherited_env.get("TMPDIR").filter(|s| !s.is_empty()) {
+            if let Some(root) = &entry.session_tmp {
+                temp_dirs.push(root.clone());
+            } else if let Some(t) = entry.inherited_env.get("TMPDIR").filter(|s| !s.is_empty()) {
                 temp_dirs.push(PathBuf::from(t));
             }
             let std_tmp = std::env::temp_dir();
@@ -5289,7 +5296,13 @@ async fn handle_turn_failed(
         SessionRole::Worker => "worker",
         SessionRole::Reviewer => "revisor",
     };
-    let body = if detail.is_empty() {
+    let body = if AgentTurnFailedPayload::claude_keychain_failure(&event_payload.harness, &detail) {
+        format!(
+            "{role_label} {} — {}",
+            entry.id,
+            event_payload.warning_text()
+        )
+    } else if detail.is_empty() {
         format!(
             "o {role_label} {} parou por erro de API ({error})",
             entry.id
@@ -7421,7 +7434,7 @@ mod tests {
                 .unwrap()
                 .policy
                 .approval_timeout_seconds,
-            120
+            300
         );
         assert!(load_session_config(worker.path(), None).is_err());
     }

@@ -74,6 +74,7 @@ async fn wait_for(path: &Path) {
 /// Script falso: acha o agente pelo `--agent <nome>`, extrai o comando de cada gatilho e
 /// roda com o payload do Kiro no stdin, gravando o código de saída em `<gatilho>.rc`.
 const FAKE_KIRO: &str = r#"#!/bin/sh
+echo "$TMPDIR" > worker-tmp
 name=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--agent" ]; then name="$2"; fi
@@ -164,6 +165,12 @@ async fn kiro_worker_hooks_drive_state_and_policy_denies_with_exit_2() {
 
         wait_for(&workdir.join("busy-sent")).await;
         assert!(!workdir.join("fake-error").exists(), "{:?}", fs::read_to_string(workdir.join("fake-error")));
+        let tmp = PathBuf::from(fs::read_to_string(workdir.join("worker-tmp")).unwrap().trim());
+        assert!(tmp.file_name().unwrap().to_str().unwrap().starts_with("octryx-worker-"));
+        assert_eq!(fs::metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o700);
+        let sentinel = workdir.join("sentinel");
+        fs::write(&sentinel,"keep").unwrap();
+        std::os::unix::fs::symlink(&sentinel,tmp.join("link")).unwrap();
         let busy = session_state(&mut rpc, sid).await;
         assert_eq!(busy["state"]["state"], "busy", "{busy}");
         assert_eq!(
@@ -183,6 +190,10 @@ async fn kiro_worker_hooks_drive_state_and_policy_denies_with_exit_2() {
         let idle = session_state(&mut rpc, sid).await;
         assert_eq!(idle["state"]["state"], "idle", "{idle}");
 
+        let report = rpc.call("doctor.permissions",serde_json::json!({})).await;
+        let signals = &report["result"]["signals"];
+        assert_eq!(signals["git_policy"].as_u64().or_else(||signals["policy_deny"].as_u64()),Some(1),"{report}");
+        assert!(!report.to_string().contains("origin main"));
         let _ = rpc
             .call(
                 METHOD_SESSION_KILL,
@@ -190,6 +201,8 @@ async fn kiro_worker_hooks_drive_state_and_policy_denies_with_exit_2() {
             )
             .await;
         daemon.shutdown().await.unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(fs::read_to_string(sentinel).unwrap(),"keep");
     })
     .await
     .expect("kiro daemon test timed out");
@@ -230,7 +243,7 @@ sleep 30
         let spawned = rpc.call(METHOD_SESSION_SPAWN, serde_json::json!({"profile":"codex","role":"worker","workdir":work,"session_id":"codex-fake","cols":80,"rows":24})).await;
         assert!(spawned.get("error").is_none(), "{spawned:?}");
         wait_for(&work.join("allow.rc")).await;
-        assert!(fs::read_to_string(work.join("generated-hook")).unwrap().contains("hook --deadline-secs 130 codex PreToolUse"));
+        assert!(fs::read_to_string(work.join("generated-hook")).unwrap().contains("hook --deadline-secs 310 codex PreToolUse"));
         assert_eq!(fs::read_to_string(work.join("deny.rc")).unwrap().trim(), "2");
         assert!(fs::read_to_string(work.join("deny.err")).unwrap().contains("bloqueado pela política"));
         assert_eq!(fs::read_to_string(work.join("allow.rc")).unwrap().trim(), "0");

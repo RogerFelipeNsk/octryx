@@ -981,6 +981,10 @@ impl EventBus for SqliteBus {
         })
     }
 
+    fn latest_sequence(&self) -> BoxFuture<'_, Result<u64, BusError>> {
+        Box::pin(async move { self.send_cmd(|reply| DbCommand::MaxSeq { reply }).await })
+    }
+
     fn list(
         &self,
         filter: &SubjectFilter,

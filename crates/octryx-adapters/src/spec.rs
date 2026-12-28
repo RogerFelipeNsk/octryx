@@ -8,7 +8,7 @@ use octryx_core::{CodexSandboxMode, SessionId, SessionRole};
 pub const DEFAULT_MCP_TIMEOUT_SECS: u32 = 300;
 
 /// Padrão de `[policy] approval_timeout_seconds`.
-pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
+pub use octryx_core::config::DEFAULT_APPROVAL_TIMEOUT_SECS;
 
 /// Folga, em segundos, somada ao prazo de aprovação no timeout do hook de pré-execução.
 pub const PRE_EXEC_HOOK_TIMEOUT_SLACK_SECS: u64 = 20;
@@ -141,7 +141,7 @@ mod tests {
             "/opt/octryx",
             "OCTRYX_SESSION_TOKEN",
         );
-        assert_eq!(spec.approval_timeout_seconds, 120);
-        assert_eq!(approval_timeout_seconds(&spec), 120);
+        assert_eq!(spec.approval_timeout_seconds, 300);
+        assert_eq!(approval_timeout_seconds(&spec), 300);
     }
 }

@@ -634,6 +634,13 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
                 }
             }
         }
+        "doctor.permissions" => match ctx.service.permission_report().await {
+            Ok(report) => ok_response(id, report),
+            Err(err) => {
+                let (code, msg, data) = err.to_rpc();
+                err_response(id, code, msg, data)
+            }
+        },
         "events.list" => {
             let params: EventsListParams = match parse_params(req.params) {
                 Ok(p) => p,
@@ -1404,6 +1411,7 @@ mod tests {
             ("task.cancel", MethodClass::HumanAction),
             (METHOD_TASK_RESUME, MethodClass::HumanAction),
             ("task.get", MethodClass::HumanRead),
+            ("doctor.permissions", MethodClass::HumanRead),
             ("events.list", MethodClass::HumanRead),
             ("events.subscribe", MethodClass::HumanRead),
             (METHOD_SESSION_SPAWN, MethodClass::HumanAction),

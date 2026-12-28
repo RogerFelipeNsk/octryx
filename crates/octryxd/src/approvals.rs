@@ -489,7 +489,7 @@ impl SessionService {
         let approval_id = format!("apr-{}", Uuid::new_v4().simple());
         let requested_at = self.inner.clock.now();
         let timeout_chrono =
-            ChronoDuration::from_std(timeout).unwrap_or_else(|_| ChronoDuration::seconds(120));
+            ChronoDuration::from_std(timeout).unwrap_or_else(|_| ChronoDuration::seconds(300));
         let expires_at = requested_at + timeout_chrono;
 
         let key = ApprovalKey::new(
@@ -585,8 +585,18 @@ impl SessionService {
             &entry.notify,
             "approval.requested",
             format!("Octryx: aprovação pedida ({})", entry.id),
-            format!("{}: {}", ctx.tool, ctx.summary),
+            format!("Pedido {approval_id}. Confira octryx approvals ou Ctrl-] a."),
         );
+        if entry.role == SessionRole::Worker
+            && let Some(lead) = &entry.lead_session_id
+        {
+            let message = format!(
+                "Worker {} aguarda aprovação humana ({approval_id}). Avise o humano para consultar octryx approvals. Aguarde a decisão sem repetir a ação.",
+                entry.id
+            );
+            self.publish_runtime_message(lead, ctx.task_id.as_ref(), message)
+                .await;
+        }
 
         let outcome_res = tokio::select! {
             res = &mut rx => Some(res),

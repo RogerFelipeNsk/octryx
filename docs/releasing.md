@@ -13,12 +13,25 @@ Os binários saem do workflow [`release.yml`](../.github/workflows/release.yml),
 
 Cada alvo vira `octryx-v<versão>-<alvo>.tar.gz` com o `.sha256` ao lado, montado por [`scripts/release/package.sh`](../scripts/release/package.sh). O release também leva um `SHA256SUMS` com todos. As notas são geradas pelo GitHub a partir dos commits e PRs desde a tag anterior.
 
+## Manutenção da documentação
+
+Atualize a documentação na mesma PR que altera o comportamento. Registre as mudanças visíveis em `[Unreleased]` no [changelog](../CHANGELOG.md). Ao preparar a versão, confira os itens abaixo.
+
+| Mudança | Onde revisar |
+| --- | --- |
+| Comandos, instalação e recuperação | [README](../README.md), [operação](operacao.md) e exemplos de terminal |
+| Permissões, políticas e dados persistidos | [Segurança](../SECURITY.md), [workspaces](workspaces.md) e [workflows](workflows.md) |
+| Sessões, mensagens, contratos e limites | [Arquitetura](architecture.md), [mapa dos crates](../crates/README.md) e schemas gerados |
+| Versão de release | `Cargo.toml`, `Cargo.lock`, changelog, referência da arquitetura, escopo de segurança, versão fixada no README e exemplos deste guia |
+
+Execute `python3 -B -m unittest discover -s scripts/tests -p test_docs.py` na raiz. A suíte local e o CI também executam essa verificação. Ela compara as referências da versão com o manifesto e verifica os destinos dos links locais em Markdown. Confira os exemplos com o binário da versão e revise as permissões descritas manualmente. A existência de um link não garante que a explicação esteja correta.
+
 ## Passo a passo
 
 A branch `main` só recebe alterações por pull request.
 
 1. A partir da `main` atualizada, crie uma branch de release (`git switch -c release/vX.Y.Z`), suba a versão em `Cargo.toml` (`[workspace.package] version`), rode `cargo build` para atualizar o `Cargo.lock` e atualize o `CHANGELOG.md` (mova os itens de `[Unreleased]` para `[X.Y.Z] - YYYY-MM-DD` e ajuste os links de comparação no rodapé).
-2. Rode `scripts/check.sh`, `scripts/linux/check.sh` e `scripts/check-sensitive.sh --all`.
+2. Confira a [documentação](#manutenção-da-documentação). Rode `scripts/check.sh`, `scripts/linux/check.sh` e `scripts/check-sensitive.sh --all`. Para usar o Kiri no Linux, execute `CONTAINER=kiri scripts/check-resumido.sh linux`.
 3. Faça o commit (`release: vX.Y.Z`), envie a branch, abra o pull request para `main`, espere o CI ficar verde e faça o merge.
 4. Opcional, ensaio sem publicar: `gh workflow run release.yml --ref main` compila e empacota os quatro alvos; os pacotes ficam como artefatos do run (`gh run download <id>`).
 5. Com a `main` local atualizada no commit do merge, crie e envie a tag: `git tag -a vX.Y.Z -m "Octryx vX.Y.Z" && git push origin vX.Y.Z`.
@@ -29,13 +42,13 @@ Se um runner ficar indisponível, verifique a causa em Actions. Para repetir ape
 
 ## Verificar uma versão publicada
 
-Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa uma pasta temporária, o GitHub CLI autenticado e a versão 0.5.0. A troca de diretório acontece em um subshell.
+Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa uma pasta temporária, o GitHub CLI autenticado e a versão 0.6.0. A troca de diretório acontece em um subshell.
 
 ```sh
 (
   set -eu
   repo=RogerFelipeNsk/octryx
-  tag=v0.5.0
+  tag=v0.6.0
   sha=$(git rev-parse "$tag^{commit}")
   tmp=$(mktemp -d)
   gh release download "$tag" -R "$repo" --dir "$tmp"
@@ -70,6 +83,31 @@ Use o alvo nativo da máquina de teste. O script de empacotamento e o instalador
   "$bin/octryxd" --version
 )
 ```
+
+## Validar atualização e reversão publicadas
+
+Use uma instalação descartável da versão anterior com suporte a `update` e um diretório de dados vazio. O teste abaixo usa a release estável mais recente. Execute depois de verificar os pacotes e confirme que a versão publicada é a mais recente. Ele exige GitHub CLI autenticada e suporte a links físicos.
+
+```sh
+(
+  set -eu
+  tmp=$(mktemp -d)
+  previous=$(sed -n 's/^## \[\([0-9.]*\)\] - .*/\1/p' CHANGELOG.md | sed -n '2p')
+  test -n "$previous"
+  OCTRYX_VERSION="$previous" OCTRYX_INSTALL_DIR="$tmp/bin" sh scripts/install.sh
+  cli() { "$tmp/bin/octryx" --data-dir "$tmp/data" --json "$@"; }
+  cli update --check
+  cli update
+  "$tmp/bin/octryx" --version
+  "$tmp/bin/octryxd" --version
+  cli rollback
+  "$tmp/bin/octryx" --version
+  cli update
+  cli update --check
+)
+```
+
+Confira se o primeiro teste encontra a nova versão, se a reversão restaura a anterior e se o último teste retorna `available=false`. Mantenha a instalação principal intacta durante o ensaio. Uma sessão aberta no daemon principal impede a atualização dessa instalação.
 
 ## Limites
 

@@ -919,7 +919,7 @@ pub(crate) fn protected_write_denial(
     if matches!(lower.as_str(), "fs_write" | "str_replace") {
         let deny = Some(HookDecision {
             action: HookAction::Deny,
-            reason: "Use o worktree ou o TMPDIR da sessão. Evite o /tmp compartilhado.".into(),
+            reason: "Use o worktree ou o TMPDIR da sessão. Consulte printenv TMPDIR e passe o caminho absoluto. Evite o /tmp compartilhado. Corrija uma vez e, se persistir, avise o lead.".into(),
             rule: Some("worker_write_scope".into()),
         });
         let Some(path) = input
