@@ -225,7 +225,7 @@ impl AgentTurnFailedPayload {
     #[must_use]
     pub fn warning_text(&self) -> String {
         if Self::claude_keychain_failure(&self.harness, &self.detail) {
-            return "Claude não conseguiu salvar o login no Chaves do macOS (Keychain). O sandbox pode bloquear a gravação mesmo com o chaveiro desbloqueado. Peça ao usuário para executar claude doctor e renovar o login com claude auth login fora do Octryx. Não repita /login na sessão bloqueada.".into();
+            return "Claude não conseguiu salvar o login no Chaves do macOS (Keychain). O sandbox pode bloquear a gravação mesmo com o chaveiro desbloqueado. Peça ao usuário para executar claude doctor e renovar o login com claude auth login fora do Octryx. Não repita /login na sessão bloqueada. Para renovar antes de retomar o lead, use octryx claude --renew-login --resume ID_DA_RUN em terminal humano.".into();
         }
         if self.detail.is_empty() {
             format!("erro de API ({})", self.error)

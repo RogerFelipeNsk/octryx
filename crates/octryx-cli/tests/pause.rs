@@ -305,6 +305,7 @@ fn resume_without_id_picks_the_most_recent_paused_run() {
     let newer = run_json("run-new", "PAUSED", &workdir, Some("2026-11-20T15:00:00Z"));
     let daemon = FakeDaemon::start(move |method, params| match method {
         METHOD_RUN_LIST => json!([older.clone(), newer.clone()]),
+        "run.get" => json!({"status":"PAUSED"}),
         METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap_or("")),
         "session.attach" => sample_session("sess-lead-new"),
         "session.list" => json!([sample_session("sess-lead-new")]),
@@ -365,6 +366,7 @@ fn resume_with_explicit_id_skips_list() {
     let cwd = TempDir::new().unwrap();
     let daemon = FakeDaemon::start(|method, params| match method {
         METHOD_RUN_LIST => panic!("--resume com id não lista"),
+        "run.get" => json!({"status":"PAUSED"}),
         METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap_or("")),
         "session.attach" => sample_session("sess-lead-new"),
         "session.list" => json!([sample_session("sess-lead-new")]),
@@ -479,6 +481,7 @@ fn launcher_no_sandbox_both_positions_double_dash_and_resume_flag() {
 
     // `octryx claude --resume run-chosen --no-sandbox`
     let daemon = FakeDaemon::start(|method, params| match method {
+        "run.get" => json!({"status":"PAUSED"}),
         METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap_or("")),
         "session.attach" => sample_session("sess-lead-new"),
         _ => json!({}),
@@ -500,4 +503,47 @@ fn launcher_no_sandbox_both_positions_double_dash_and_resume_flag() {
         .expect("run.resume");
     assert_eq!(resume.1["run_id"], "run-chosen");
     assert_eq!(resume.1["no_sandbox"], true);
+}
+
+#[test]
+fn waits_for_paused_and_never_resumes_an_active_run() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for target in ["PAUSED", "ACTIVE", "RESUMING"] {
+        let cwd = TempDir::new().unwrap();
+        let first = AtomicBool::new(true);
+        let daemon = FakeDaemon::start(move |method, params| match method {
+            "run.get" => {
+                assert_eq!(params["run_id"], "run-chosen");
+                let state = if first.swap(false, Ordering::SeqCst) {
+                    "PAUSING"
+                } else {
+                    target
+                };
+                json!({"status":state})
+            }
+            METHOD_RUN_RESUME => resume_result("run-chosen"),
+            "session.attach" => sample_session("sess-lead-new"),
+            "session.list" => json!([sample_session("sess-lead-new")]),
+            _ => json!({}),
+        });
+        let out = run_octryx_in(
+            daemon.data_dir(),
+            &["claude", "--resume", "run-chosen"],
+            Some(cwd.path()),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("PAUSING"), "{err}");
+        assert_eq!(out.status.success(), target == "PAUSED", "{err}");
+        assert_eq!(
+            daemon
+                .calls()
+                .iter()
+                .filter(|(m, _)| m == METHOD_RUN_RESUME)
+                .count(),
+            usize::from(target == "PAUSED")
+        );
+        if target != "PAUSED" {
+            assert!(err.contains("attach --run run-chosen"), "{err}");
+        }
+    }
 }

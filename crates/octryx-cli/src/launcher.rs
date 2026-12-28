@@ -330,6 +330,11 @@ pub(crate) fn wants_launcher_help(extra_args: &[String]) -> bool {
 /// Texto da ajuda do launcher (`octryx <perfil> --help`).
 #[must_use]
 pub(crate) fn launcher_help(profile: &str) -> String {
+    let login = if profile == "claude" {
+        "  --renew-login                   com --resume, renova o login no Claude direto antes da retomada\n"
+    } else {
+        ""
+    };
     format!(
         "Abre um lead com o perfil `{profile}` e anexa o terminal.\n\
 \n\
@@ -337,7 +342,7 @@ Uso: octryx [--no-sandbox] {profile} [--resume [run]] [--no-sandbox] [-- args do
 \n\
 Opções do launcher:\n\
   --resume [run], --resume=<run>  retoma um run pausado (sem id, o mais recente desta pasta)\n\
-  --no-sandbox                    abre o lead sem o sandbox do sistema\n\
+{login}  --no-sandbox                    abre o lead sem o sandbox do sistema\n\
   -h, --help                      mostra esta ajuda e sai\n\
 \n\
 Argumentos que o launcher não conhece são repassados ao harness. Para repassar\n\
@@ -484,6 +489,79 @@ async fn list_runs(control: &mut ControlClient) -> Result<Vec<RunInfo>> {
     serde_json::from_value(res).context("resposta de run.list inválida")
 }
 
+fn take_login_flag(args: &mut Vec<String>) -> bool {
+    if let Some(index) = args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .position(|arg| arg == "--renew-login")
+    {
+        args.remove(index);
+        return true;
+    }
+    false
+}
+
+fn renew_claude_login(binary: &Path) -> Result<()> {
+    // Apenas autenticação. Nenhuma mensagem, arquivo de projeto ou configuração
+    // de agente é passada ao cliente fora do sandbox.
+    let dir = tempfile::tempdir()?;
+    let auth = |verb: &str| {
+        let mut cmd = Command::new(binary);
+        cmd.current_dir(dir.path()).args(["auth", verb]);
+        cmd
+    };
+    if !auth("login")
+        .status()
+        .context("falha ao iniciar claude auth login")?
+        .success()
+    {
+        bail!("login interrompido. A retomada não foi iniciada");
+    }
+    let status = auth("status").arg("--json").output()?;
+    if !status.status.success()
+        || !serde_json::from_slice::<serde_json::Value>(&status.stdout)
+            .is_ok_and(|v| v["loggedIn"] == true)
+    {
+        bail!("login do Claude não confirmado. A retomada não foi iniciada");
+    }
+    Ok(())
+}
+
+async fn await_checkpoint(control: &mut ControlClient, id: &RunId) -> Result<()> {
+    let start = tokio::time::Instant::now();
+    let mut next_notice = Duration::ZERO;
+    loop {
+        let state = control
+            .call(
+                octryx_core::api::METHOD_RUN_GET,
+                serde_json::json!({"run_id":id}),
+            )
+            .await?;
+        let status: RunStatus = serde_json::from_value(state["status"].clone())?;
+        match status {
+            RunStatus::Paused => return Ok(()),
+            RunStatus::Pausing => {
+                let elapsed = start.elapsed();
+                if elapsed >= next_notice {
+                    eprintln!(
+                        "Run {id} em PAUSING há pelo menos {} s. Aguardando checkpoint. Ctrl-C cancela apenas esta espera.",
+                        elapsed.as_secs()
+                    );
+                    next_notice = elapsed + Duration::from_secs(15);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            RunStatus::Active => bail!(
+                "run {id} já está ACTIVE. Use octryx attach --run {id}. Para trocar de lead, use octryx pause {id} e aguarde PAUSED"
+            ),
+            RunStatus::Resuming => {
+                bail!("run {id} em RESUMING. Aguarde ACTIVE e use octryx attach --run {id}")
+            }
+            _ => bail!("run {id} encerrada ou em encerramento"),
+        }
+    }
+}
+
 /// `octryx <perfil> [args…]`: spawn lead + attach multiplexado.
 pub async fn run(
     data_dir: Option<PathBuf>,
@@ -493,13 +571,27 @@ pub async fn run(
     let Some((profile, extra_args)) = args.split_first() else {
         bail!("informe um perfil (ex.: octryx claude)");
     };
-    let extra_args = extra_args.to_vec();
+    let mut extra_args = extra_args.to_vec();
     if wants_launcher_help(&extra_args) {
         print!("{}", launcher_help(profile));
         return Ok(());
     }
+    let renew = profile == "claude" && take_login_flag(&mut extra_args);
     let (resume, resume_run, no_sandbox_arg, extra_args) = take_launcher_flags(extra_args);
     let no_sandbox = no_sandbox_flag || no_sandbox_arg;
+    if renew {
+        use std::io::IsTerminal;
+        if !resume
+            || no_sandbox
+            || !extra_args.is_empty()
+            || std::env::var_os(octryx_core::api::SESSION_TOKEN_ENV).is_some()
+            || !std::io::stdin().is_terminal()
+        {
+            bail!(
+                "use octryx claude --renew-login --resume ID_DA_RUN em um terminal humano, mantendo o sandbox"
+            );
+        }
+    }
     let resume_run = resume_run
         .map(|id| validate_resume_id(profile, &id))
         .transpose()?;
@@ -533,6 +625,17 @@ pub async fn run(
                 pick_latest_paused(&runs, &workdir)?
             }
         };
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            await_checkpoint(&mut control, &run_id),
+        )
+        .await
+        .context(
+            "checkpoint ainda indisponível. Confira octryx runs antes de repetir a retomada",
+        )??;
+        if renew {
+            renew_claude_login(Path::new("claude"))?;
+        }
         let params = RunResumeParams {
             run_id,
             lead_profile: Some(profile.to_string()),
@@ -1050,6 +1153,40 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn renewal_is_explicit_and_stops_on_failed_auth() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut args = vec![
+            "--resume".into(),
+            "--renew-login".into(),
+            "id".into(),
+            "--".into(),
+            "--renew-login".into(),
+        ];
+        assert!(take_login_flag(&mut args));
+        assert!(!take_login_flag(&mut args));
+        assert_eq!(args, ["--resume", "id", "--", "--renew-login"]);
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude");
+        for (login, valid, ok) in [(1, true, false), (0, false, false), (0, true, true)] {
+            std::fs::write(
+                &script,
+                format!(
+                    r#"#!/bin/sh
+case "$*" in
+  "auth login") exit {login} ;;
+  "auth status --json") echo '{{"loggedIn":{valid}}}' ;;
+  *) exit 2 ;;
+esac
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(renew_claude_login(&script).is_ok(), ok);
+        }
     }
 
     #[test]
