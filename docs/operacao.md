@@ -47,6 +47,14 @@ A simulação permite conferir o acesso antes de alterar o manifesto. Para restr
 
 Para uma entrega coordenada, confira `pr`, `head` e `target` de cada projeto na ordem de dependências. Depois de uma interrupção, valide os remotos e atualize as referências locais antes de repetir uma operação. O [guia de workspaces](workspaces.md#coordinating-delivery) explica as condições para merge, tag e publicação.
 
+## Diagnosticar permissões
+
+Na versão em desenvolvimento, execute `octryx doctor permissions` ou `octryx --json doctor permissions` com o daemon correspondente ativo. O relatório conta sinais nas últimas 2.000 posições do log global. Um pedido pode aparecer em mais de uma etapa. Um erro nos checks pode indicar falta de acesso ao Git ou ao sistema de arquivos. Confirme a causa antes de alterar o sandbox.
+
+- Para pedidos do Octryx, abra `octryx approvals` ou use `Ctrl-] a`. O lead recebe o ID do pedido de ferramenta do worker. O prazo padrão passa de 120 para 300 segundos. Ao expirar, o hook recusa a ação e o pedido continua aberto para decisão humana. Em configurações explícitas, inclua `approval.requested` em `[notify] on`. Na 0.5.0, esses ajustes podem ser feitos manualmente para novas execuções.
+- Para um menu nativo do Kiro, confira o terminal da sessão. Se a ferramenta recusar escrita fora do escopo, use o worktree ou o caminho absoluto fornecido por `printenv TMPDIR`. O daemon limpa a pasta temporária do worker no encerramento normal. Evite remoção recursiva manual.
+- Se o Claude informar que não conseguiu salvar o login no Chaves do macOS, execute `claude doctor` fora do Octryx em uma pasta confiável. O Seatbelt pode bloquear a gravação mesmo com o chaveiro desbloqueado. `claude auth status` confirma o login, mas não testa a gravação. Renove o login fora do sandbox com `claude auth login` e teste uma mensagem no Claude direto antes de repetir no Octryx. Se voltar a falhar apenas no lead protegido, evite repetir `/login` ali. Use outro lead ou continue no Claude direto. O comando `octryx claude --no-sandbox` inicia outro lead sem a proteção do sistema operacional e exige aceitar esse risco. Preserve as proteções do chaveiro e nunca envie credenciais ao agente. Veja o [guia de recuperação do Claude](https://code.claude.com/docs/en/troubleshoot-install) antes de sair da conta, pois o logout também remove segredos de plugins e logins MCP.
+
 ## Distribuir trabalho e acompanhar consumo
 
 O [exemplo de roteamento](routing.example.toml) complementa o [exemplo de workflow](workflows.example.toml). O lead delega por função. O daemon considera os perfis permitidos, a disponibilidade do executável, o orçamento e a separação entre autor e revisor. Use `octryx sessions show SESSION_ID` para conferir o perfil escolhido.

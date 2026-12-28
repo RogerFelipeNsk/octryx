@@ -253,6 +253,7 @@ O isolamento não separa contas do mesmo usuário do sistema. Não conceda acess
 | Houve repetição ou espera vazia? | `octryx sessions metrics SESSION_ID` |
 | O que ocorreu na execução? | `octryx events tail` |
 | Há decisões pendentes? | `octryx approvals` |
+| Quais sinais de permissão apareceram recentemente? | `octryx doctor permissions` consulta o RPC humano de leitura `doctor.permissions`. O daemon fixa a sequência final e agrega até 2.000 posições em páginas de 64, sem retornar comandos, caminhos ou mensagens. |
 | Há problema com clientes ou hooks? | `octryx doctor --no-harness-exec` |
 
 `octryx consumo onda` usa telemetria local compatível. Com `--vigiar`, acompanha as faixas de 30%, 20% e 10% de saldo. Registre clientes sem telemetria ao comparar sessões. Contagens locais e tamanho das mensagens não determinam o custo faturado.

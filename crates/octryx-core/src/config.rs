@@ -758,8 +758,11 @@ pub const DEFAULT_SANDBOX_DENY_READ: &[&str] = &[
     ".cargo/credentials.toml",
 ];
 
+/// Prazo padrão em segundos para uma decisão humana sobre uma ferramenta.
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
+
 fn default_approval_timeout_seconds() -> u64 {
-    120
+    DEFAULT_APPROVAL_TIMEOUT_SECS
 }
 
 fn default_destructive_guard() -> bool {
@@ -1343,7 +1346,7 @@ pub struct NotifyConfig {
     /// Vazio desliga as notificações.
     pub command: Vec<String>,
     /// Eventos que notificam (`escalated`, `blocked`, `approved`, `hook_failure`,
-    /// `needs_attention`, `reviewer_unavailable`).
+    /// `needs_attention`, `reviewer_unavailable`, `approval.requested`).
     pub on: Vec<String>,
 }
 
@@ -1362,6 +1365,7 @@ impl Default for NotifyConfig {
                 "hook_failure".to_string(),
                 "needs_attention".to_string(),
                 "reviewer_unavailable".to_string(),
+                "approval.requested".to_string(),
             ],
         }
     }

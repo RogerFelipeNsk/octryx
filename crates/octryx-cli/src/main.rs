@@ -119,6 +119,8 @@ enum Commands {
     Status,
     /// Diagnostica harnesses, hooks, notificações e o daemon sem alterar configurações.
     Doctor {
+        #[command(subcommand)]
+        action: Option<DoctorAction>,
         /// Localiza os clientes no PATH sem executar seus binários para consultar versões.
         #[arg(long)]
         no_harness_exec: bool,
@@ -358,6 +360,12 @@ struct EventsCmd {
 }
 
 #[derive(Debug, Subcommand)]
+enum DoctorAction {
+    /// Resume sinais de permissão recentes sem expor comandos.
+    Permissions,
+}
+
+#[derive(Debug, Subcommand)]
 enum EventsSubcommand {
     /// Acompanha eventos ao vivo via assinatura (uma linha por evento).
     Tail {
@@ -484,6 +492,11 @@ async fn main() -> Result<()> {
         } => return crate::undo::run(target, paths, apply, here, cli.json),
         Commands::Mcp { .. } => return run_mcp(cli.data_dir).await,
         Commands::Doctor {
+            action: Some(DoctorAction::Permissions),
+            ..
+        } => return doctor::permissions(cli.data_dir, cli.json).await,
+        Commands::Doctor {
+            action: None,
             verbose,
             no_harness_exec,
         } => {

@@ -77,7 +77,7 @@ Agents talk through typed events and MCP tools. The human can watch, take over, 
 | Claude Code (`claude`) | `claude-code` | ✅ | ✅ | ✅ | `claude --resume` | 2.1.353 |
 | Codex CLI (`codex`) | `codex` | ✅ | ✅ | ✅ | `codex resume` | 0.179.0 |
 | Antigravity (`agy`) | `antigravity` | ✅ | ✅ | ✅ | `agy --conversation` | 1.6.1 |
-| Kiro CLI (`kiro-cli`) | `kiro` | ✅ | ✅ | ✅ | `kiro-cli chat --resume-id` | 3.13.0 |
+| Kiro CLI (`kiro-cli`) | `kiro` | ✅ | ✅ | ✅ | `kiro-cli chat --resume-id` | 3.14.0 |
 | Cursor (`cursor-agent`) or any other CLI | `pty-generic` | — | ✅ | — | — | — |
 
 Guardrails differ per harness; see [Guardrails by harness and role](#guardrails-by-harness-and-role). Newer harness versions usually work, but these are the ones validated end to end. `octryx doctor` reports the installed versions.
@@ -307,7 +307,7 @@ With a default worker, use `/dispatch <task>` or omit `profile` in the MCP tool 
 | `[checks]` | `timeout_seconds`, `sensitive_scan`, `output_tail_lines` |
 | `[pause]` | `grace_seconds` to wait for handoffs, `keep_checkpoints` |
 | `[ui]` | `prefix_key` for launcher shortcuts |
-| `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`, `needs_attention`, `reviewer_unavailable`); `command = []` turns notifications off. The text can come from agents: pass the placeholders as separate arguments, never inside a shell script |
+| `[notify]` | `command` (argv with `{title}` and `{message}`) and `on` (`escalated`, `blocked`, `approved`, `hook_failure`, `needs_attention`, `reviewer_unavailable`, `approval.requested`). `command = []` turns notifications off. The text can come from agents: pass the placeholders as separate arguments, never inside a shell script |
 | `workflow` and `[workflows.<name>]` | Active workflow name at the top level, with `lead`, `roles` and `default` in the named table |
 | `[functions.<name>]` | Role, profile, grants, project paths, delegation, checks, branch limits and approval requirements |
 
@@ -435,7 +435,13 @@ octryx deny appr-1 --note "stay on the task branch"
 
 or with `Ctrl-] a` in the launcher (`y` / `n`). Each request stores and displays (`approval.list`, `octryx approvals`, and `--json`) the full command with known secrets masked and control characters shown visibly (`\n`, `\x1b`) up to 16 KiB, along with the working directory, matching rule, resolved targets when identified by `destructive_guard` (up to 5), session, task, and timestamps. Commands above 16 KiB are truncated with a warning and can only be denied; system notifications stay short.
 
-With no decision before `approval_timeout_seconds` (default 120), the hook denies and tells the agent to wait for the runtime message without working around the denial, while the request stays open marked as waiting for a decision. Repeating the exact same command while a request is open denies with the same request ID without duplicating the request or notification. While a worker has an open approval request, its round and total task clocks pause for up to 24 hours.
+New worker tool requests notify the lead and, by default, the desktop. The notice includes the request ID. Inspect the command in `octryx approvals` before deciding. If your configuration lists events explicitly, add `approval.requested` to `[notify] on`. Existing runs keep their original policy.
+
+Run `octryx doctor permissions` with a matching daemon to summarize the last 2,000 event positions across all sessions. The report counts policy decisions, approval events, native prompts, Claude Keychain failures and possible access errors in failed checks. Use `--json` for counts without commands or paths. For Claude login refresh failures on macOS, run `claude doctor` in a trusted directory outside Octryx. Seatbelt can block writes to an unlocked Keychain. Renew the login outside the sandbox and test a message in Claude directly. If sandboxed refresh keeps failing, use another lead and follow the [Claude recovery guide](https://code.claude.com/docs/en/troubleshoot-install).
+
+Kiro workers should use the absolute directory returned by `printenv TMPDIR` for temporary files. The daemon removes the session directory on normal teardown. The standard OS sandbox still allows some shared temporary locations.
+
+With no decision before `approval_timeout_seconds` (default 300), the hook denies and tells the agent to wait for the runtime message without working around the denial, while the request stays open marked as waiting for a decision. Repeating the exact same command while a request is open denies with the same request ID without duplicating the request or notification. While a worker has an open approval request, its round and total task clocks pause for up to 24 hours.
 
 Deciding an expired request sends a structured runtime message to the agent (`decisão`, `pedido`, `escopo`, `instrução do humano`, `próximo passo`). A late approval creates a single-use grant valid for 30 minutes scoped to the exact session, tool, command bytes (by hash), and working directory; `deny` rules always take precedence. On approval, the human's note is delivered in the hook response when the harness supports it (`antigravity`), and otherwise by runtime message. Open requests are cancelled when the session or run ends, and on daemon restart open requests are marked cancelled with no grants surviving.
 

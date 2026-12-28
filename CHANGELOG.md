@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Summarize recent permission signals with `octryx doctor permissions` and give specific recovery guidance for Claude Keychain login failures on macOS.
+
+### Changed
+
+- Notify the lead about new worker tool requests. Enable desktop approval notifications by default, omit command text from tool notices and wait up to 300 seconds by default.
+- Give Kiro workers a session temporary directory with automatic cleanup. Validate the generated agent and resume flags against Kiro CLI 3.14.0.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

@@ -250,7 +250,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
         let notify_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let notify_raw = loop {
             let raw = fs::read_to_string(&notify_log).unwrap_or_default();
-            if raw.contains("rm -rf /nonexistent-octryx-outside/build")
+            if raw.contains(&req1.approval_id) && raw.contains(&req2.approval_id)
                 || tokio::time::Instant::now() >= notify_deadline
             {
                 break raw;
@@ -258,7 +258,9 @@ env_allow = ["PATH", "TOKEN_OUT"]
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         assert!(
-            notify_raw.contains("rm -rf /nonexistent-octryx-outside/build"),
+            notify_raw.contains(&req1.approval_id) && notify_raw.contains(&req2.approval_id)
+                && notify_raw.contains("octryx approvals")
+                && !notify_raw.contains(&req1.summary) && !notify_raw.contains(&req2.summary),
             "{notify_raw}"
         );
 

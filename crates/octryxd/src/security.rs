@@ -249,6 +249,7 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_HOOK_REPORT => Some(MethodClass::Agent),
 
         "task.get"
+        | "doctor.permissions"
         | "events.list"
         | "events.subscribe"
         | METHOD_SESSION_LIST

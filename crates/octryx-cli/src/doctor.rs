@@ -60,6 +60,64 @@ impl DoctorCheck {
     }
 }
 
+pub async fn permissions(data_dir: Option<PathBuf>, json: bool) -> Result<()> {
+    let mut client = ControlClient::connect(&resolve_data_dir(data_dir)?).await?;
+    let report = tokio::time::timeout(
+        COMMAND_TIMEOUT,
+        client.call("doctor.permissions", Value::Null),
+    )
+    .await
+    .context("tempo esgotado ao consultar permissões")??;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "Permissões em {} eventos recentes",
+        report["events_scanned"]
+    );
+    let signals = report["signals"]
+        .as_object()
+        .context("resposta inválida do daemon")?;
+    if signals.is_empty() {
+        println!("Nenhum sinal de permissão registrado nessa janela.");
+    }
+    for (key, label) in [
+        ("policy_ask", "Octryx pediu aprovação"),
+        ("requested", "Pedidos abertos no período"),
+        ("expired", "Prazo do hook esgotado"),
+        ("decided", "Decisões humanas"),
+        ("cancelled", "Pedidos cancelados"),
+        ("write_scope", "Escrita fora do escopo do worker"),
+        ("protected_path", "Caminho protegido"),
+        ("git_policy", "Git bloqueado por regra do Octryx"),
+        ("policy_deny", "Outras recusas do Octryx"),
+        ("hook_failure", "Falha no hook"),
+        (
+            "claude_keychain",
+            "Claude não conseguiu salvar o login no Chaves do macOS. O sandbox pode bloquear a gravação. Rode claude doctor e renove o login fora do Octryx",
+        ),
+        ("kiro_prompt", "Menu de permissão do Kiro"),
+        ("osc_prompt", "Permissão sinalizada pelo terminal"),
+        (
+            "possible_git_access",
+            "Possível erro de acesso a .git nos checks",
+        ),
+        (
+            "possible_os_access",
+            "Possível restrição do sistema ou sandbox nos checks",
+        ),
+    ] {
+        if let Some(n) = signals.get(key) {
+            println!("{n:>6}  {label}");
+        }
+    }
+    println!(
+        "Consulte a fila atual com octryx approvals. Erros nos checks são indícios e exigem confirmação."
+    );
+    Ok(())
+}
+
 /// Roda o diagnóstico e devolve o código de saída da CLI (0 ou 1).
 pub async fn run(
     data_dir: Option<PathBuf>,

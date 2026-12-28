@@ -18,7 +18,7 @@ use octryx_core::SessionRole;
 use octryx_core::api::{HookAction, HookDecision};
 use octryx_core::{OscSequence, ScreenView, SessionState, StateChange, StateSource};
 
-pub const KIRO_TESTED_VERSION: &str = "3.13.0";
+pub const KIRO_TESTED_VERSION: &str = "3.14.0";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct KiroAdapter;
@@ -341,7 +341,10 @@ fn agent_json(spec: &SessionSpec, name: &str) -> Result<String, AdapterError> {
     // + sandbox de SO, e o MCP do Octryx já restringe as tools pelo papel do token.
     let permissions = json!({"rules": [{"capability": "all", "effect": "allow"}]});
     let mut value = json!({"name":name,"description":format!("Octryx session {}", spec.session_id),"includeMcpJson":false,"tools":["*"],"permissions":permissions,"mcpServers":{"octryx":{"command":spec.octryx_bin.display().to_string(),"args":["mcp"]}},"hooks":hooks,"_octryx":spec.session_id});
-    if let Some(briefing) = crate::commands::role_briefing_for_spec(spec) {
+    if let Some(mut briefing) = crate::commands::role_briefing_for_spec(spec) {
+        if spec.role == SessionRole::Worker {
+            briefing.push_str("\nUse o TMPDIR privado da sessão para artefatos temporários. Consulte o caminho com printenv TMPDIR e use o caminho absoluto nas ferramentas de arquivo. O Octryx limpa a pasta ao encerrar a sessão. Não use /tmp compartilhado nem remova pastas recursivamente para limpar testes. Em caso de worker_write_scope, corrija o destino uma vez. Se persistir, relate o bloqueio ao lead. Para aprovação pendente, aguarde a decisão sem repetir o comando.");
+        }
         value["prompt"] = json!(briefing);
     }
     serde_json::to_string_pretty(&value).map_err(|e| AdapterError::InvalidAdapter {
@@ -408,7 +411,7 @@ mod tests {
             h["trigger"] == "preToolUse"
                 && h["action"]["command"]
                     .as_str()
-                    .is_some_and(|c| c.ends_with("hook --deadline-secs 130 kiro preToolUse"))
+                    .is_some_and(|c| c.ends_with("hook --deadline-secs 310 kiro preToolUse"))
         }));
         assert!(
             plan.git_exclude
@@ -475,10 +478,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requer kiro-cli instalado e autenticado"]
+    fn validate_native_kiro_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = KiroAdapter.prepare(&spec(dir.path())).unwrap();
+        let path = dir.path().join("octryx-worker.json");
+        std::fs::write(&path, &plan.files[0].contents).unwrap();
+        for args in [
+            vec!["agent", "validate", "--path", "octryx-worker.json"],
+            vec!["chat", "--help"],
+        ] {
+            let out = std::process::Command::new("kiro-cli")
+                .current_dir(dir.path())
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            if args[0] == "chat" {
+                let help = String::from_utf8_lossy(&out.stdout);
+                for flag in ["--resume-id", "--agent-engine", "--trust-workspace"] {
+                    assert!(help.contains(flag), "{flag}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn version_matches_measured_kiro() {
         assert!(
             KiroAdapter
-                .check_version("kiro-cli 3.13.0")
+                .check_version("kiro-cli 3.14.0")
                 .warning
                 .is_none()
         );
