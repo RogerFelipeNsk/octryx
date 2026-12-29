@@ -76,6 +76,15 @@ fn workspace_octryx_binary() -> PathBuf {
     octryx
 }
 
+// A existência de lead.tok indica prontidão. Publique só após fechar a escrita.
+const FAKE_LEAD: &str = r#"#!/bin/sh
+set -eu
+umask 077
+printf '%s' "${OCTRYX_SESSION_TOKEN:?}" > lead.tok.tmp
+mv lead.tok.tmp lead.tok
+sleep 30
+"#;
+
 async fn wait_for(path: &Path, failed: &Path) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !path.exists() {
@@ -297,10 +306,7 @@ async fn daemon_worker_and_check_enforce_deny_read_and_allow_read() {
     fs::write(home.join("vizinho.txt"), "example-ok").unwrap();
 
     let lead_script = root_path.join("fake-lead.sh");
-    write_exec(
-        &lead_script,
-        "#!/bin/sh\nprintf '%s' \"$OCTRYX_SESSION_TOKEN\" > lead.tok\nsleep 30\n",
-    );
+    write_exec(&lead_script, FAKE_LEAD);
 
     let mut worker_body = String::from("#!/bin/sh\nset -e\n");
     worker_body.push_str("fail() { echo \"$1\" > worker-read-failed; exit 1; }\n");
@@ -535,10 +541,7 @@ async fn daemon_checks_network_deny_refuses_check_when_worker_sandbox_none() {
     }
     let marker = root_path.join("check-ran");
     let lead_script = root_path.join("fake-lead.sh");
-    write_exec(
-        &lead_script,
-        "#!/bin/sh\nprintf '%s' \"$OCTRYX_SESSION_TOKEN\" > lead.tok\nsleep 30\n",
-    );
+    write_exec(&lead_script, FAKE_LEAD);
     let worker_script = root_path.join("fake-worker.sh");
     write_exec(
         &worker_script,
@@ -738,10 +741,7 @@ async fn daemon_checks_network_deny_blocks_tcp_without_affecting_worker() {
         fs::create_dir_all(path).unwrap();
     }
     let lead_script = root_path.join("fake-lead.sh");
-    write_exec(
-        &lead_script,
-        "#!/bin/sh\nprintf '%s' \"$OCTRYX_SESSION_TOKEN\" > lead.tok\nsleep 30\n",
-    );
+    write_exec(&lead_script, FAKE_LEAD);
     let worker_script = root_path.join("fake-worker.sh");
     write_exec(
         &worker_script,
