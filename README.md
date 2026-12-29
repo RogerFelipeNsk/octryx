@@ -128,7 +128,7 @@ octryx --version
 octryxd --version
 ```
 
-The example assumes `command -v octryx` points to the executable in a writable directory. Keep the binaries together. To pin a release, add `OCTRYX_VERSION=0.6.0` alongside `OCTRYX_INSTALL_DIR`. The next lead launch starts the daemon. Check its version with `octryx status`.
+The example assumes `command -v octryx` points to the executable in a writable directory. Keep the binaries together. To pin a release, add `OCTRYX_VERSION=0.7.0` alongside `OCTRYX_INSTALL_DIR`. The next lead launch starts the daemon. Check its version with `octryx status`.
 
 The installer checks the downloaded checksum. For GitHub build attestations and manual package verification, see the [release guide](docs/releasing.md). macOS packages are not notarized.
 
@@ -367,7 +367,19 @@ A run can stop in the middle of a round without losing the worktree or pending i
 | Resume | `octryx claude --resume` (latest paused run in this directory) or `octryx claude --resume run-sess-lead` |
 | End | `octryx end run-sess-lead`, lead slash `/end`, or MCP `end_run` |
 
-In the development branch, `octryx attach --run RUN_ID` connects to the active lead. An explicit `--resume RUN_ID` waits for a checkpoint in progress. For an open Claude session, press `Ctrl-]` then `r` and type `renovar` to sign in from the local terminal. For a paused run, use `octryx claude --renew-login --resume RUN_ID` from a human terminal. The authentication commands run outside the project before the sandboxed lead resumes. See the [operations guide](docs/operacao.md).
+From the project directory, run `octryx continue` to attach to the live lead or resume a paused run. Pick a run interactively if several match, or specify its ID before `--with`.
+
+```sh
+octryx continue
+octryx continue --with codex --yolo
+octryx continue RUN_ID --with agy --dangerously-skip-permissions
+octryx runs inspect RUN_ID
+octryx doctor runtime
+```
+
+Changing profiles or supplying flags pauses a live run and restarts its lead and workers from the checkpoint. Everything after the profile goes to the new lead for that launch only. Both example flags reduce native protections. Octryx preserves the run’s sandbox setting. A profile change uses the briefing and worktree without transferring the original harness conversation.
+
+`octryx attach --run RUN_ID` connects to the active lead. An explicit `--resume RUN_ID` waits for a checkpoint in progress. For an open Claude session, press `Ctrl-]` then `r` and type `renovar` to sign in from the local terminal. For a paused run, use `octryx claude --renew-login --resume RUN_ID` from a human terminal. The authentication commands run outside the project before the sandboxed lead resumes. See the [operations guide](docs/operacao.md).
 
 Pause asks each agent for a handoff, snapshots worktrees onto `refs/octryx/checkpoints/…` without touching the working tree, and records a manifest. Resume prefers native harness resume (`claude --resume`, `codex resume`, `agy --conversation`, `kiro-cli chat --resume-id`) and falls back to a briefing file. You can resume with a different lead harness than the one that paused (`octryx codex --resume`). After a daemon crash the run is recovered as paused (`daemon_crash`) and can be resumed the same way.
 

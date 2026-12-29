@@ -49,19 +49,42 @@ Para uma entrega coordenada, confira `pr`, `head` e `target` de cada projeto na 
 
 ## Diagnosticar permissões
 
-Na versão 0.6.0, execute `octryx doctor permissions` ou `octryx --json doctor permissions` com o daemon correspondente ativo. O relatório conta sinais nas últimas 2.000 posições do log global. Um pedido pode aparecer em mais de uma etapa. Um erro nos checks pode indicar falta de acesso ao Git ou ao sistema de arquivos. Confirme a causa antes de alterar o sandbox.
+Desde a versão 0.6.0, execute `octryx doctor permissions` ou `octryx --json doctor permissions` com o daemon correspondente ativo. O relatório conta sinais nas últimas 2.000 posições do log global. Um pedido pode aparecer em mais de uma etapa. Um erro nos checks pode indicar falta de acesso ao Git ou ao sistema de arquivos. Confirme a causa antes de alterar o sandbox.
 
 - Para pedidos do Octryx, abra `octryx approvals` ou use `Ctrl-] a`. O lead recebe o ID do pedido de ferramenta do worker. O prazo padrão passa de 120 para 300 segundos. Ao expirar, o hook recusa a ação e o pedido continua aberto para decisão humana. Em configurações explícitas, inclua `approval.requested` em `[notify] on`. Na 0.5.0, esses ajustes podem ser feitos manualmente para novas execuções.
 - Para um menu nativo do Kiro, confira o terminal da sessão. Se a ferramenta recusar escrita fora do escopo, use o worktree ou o caminho absoluto fornecido por `printenv TMPDIR`. O daemon limpa a pasta temporária do worker no encerramento normal. Evite remoção recursiva manual.
 - Se o Claude informar que não conseguiu salvar o login no Chaves do macOS, execute `claude doctor` fora do Octryx em uma pasta confiável. O Seatbelt pode bloquear a gravação mesmo com o chaveiro desbloqueado. `claude auth status` confirma o login, mas não testa a gravação. Renove o login fora do sandbox com `claude auth login` e teste uma mensagem no Claude direto antes de repetir no Octryx. Se voltar a falhar apenas no lead protegido, evite repetir `/login` ali. Use outro lead ou continue no Claude direto. O comando `octryx claude --no-sandbox` inicia outro lead sem a proteção do sistema operacional e exige aceitar esse risco. Preserve as proteções do chaveiro e nunca envie credenciais ao agente. Veja o [guia de recuperação do Claude](https://code.claude.com/docs/en/troubleshoot-install) antes de sair da conta, pois o logout também remove segredos de plugins e logins MCP.
 
-## Reconexão e atualização em desenvolvimento
+## Continuar uma execução
 
-Na branch posterior à 0.6.0, use `octryx attach --run ID_DA_RUN` para resolver o lead vivo de uma execução ativa. O comando falha se o lead já saiu. Não cria outra sessão. Em `PAUSING`, aguarde o checkpoint. Em `RESUMING`, aguarde `ACTIVE`. Somente `PAUSED` admite `--resume`. A conexão pelo ID de sessão continua disponível.
+Na pasta do projeto, escolha um dos comandos abaixo.
+
+```sh
+octryx continue
+octryx continue --with codex --yolo
+octryx continue ID_DA_RUN --with agy --dangerously-skip-permissions
+octryx runs inspect ID_DA_RUN
+octryx doctor runtime
+octryx --json doctor --no-harness-exec runtime
+```
+
+Se houver várias runs, escolha pelo número no terminal ou informe o ID antes de `--with`. Sem terminal, o ID é obrigatório nesse caso. Uma run ativa com o mesmo perfil e sem opções abre o lead existente. Durante a pausa ou retomada, o cliente acompanha a transição. Trocar de perfil ou fornecer opções em uma run ativa solicita uma pausa e reinicia a equipe pelo checkpoint. Se o novo cliente falhar, consulte o estado antes de repetir.
+
+As opções após o perfil valem só para a nova inicialização do lead. Os dois exemplos reduzem proteções nativas. O sandbox da run e a política dos workers permanecem como estavam. A troca de cliente recupera o worktree e o briefing. A conversa nativa só pode voltar com o perfil compatível e o identificador disponível.
+
+Use `--json runs inspect ID_DA_RUN` para conferir tempos, tarefas sem worker, revisões e falhas recentes. No Kiro, `terminal_wait` indica atenção no terminal, `approval_wait` indica aprovação pendente naquele instante e `no_signal` indica ausência de sinal. Compare a idade da última saída PTY e do último estágio. A causa de uma espera no provedor pode continuar desconhecida.
+
+O diagnóstico consulta versões e o estado do login Claude. A opção `--no-harness-exec` evita executar os clientes. O resultado nulo indica dado indisponível. Um login válido fora do sandbox não comprova que uma renovação dentro dele terá acesso ao Chaves.
+
+## Reconexão e atualização
+
+A partir da 0.7.0, use `octryx attach --run ID_DA_RUN` para resolver o lead vivo de uma execução ativa. O comando falha se o lead já saiu. Não cria outra sessão. Em `PAUSING`, aguarde o checkpoint. Em `RESUMING`, aguarde `ACTIVE`. Somente `PAUSED` admite `--resume`. A conexão pelo ID de sessão continua disponível.
 
 Antes da troca de versão, consulte `octryx --json update --check`. A chave `daemon_lock` indica o bloqueio no diretório de dados e `binary_lock` indica o bloqueio do executável, inclusive por daemon com outro diretório de dados. Um valor nulo significa que a sondagem não foi conclusiva. Um valor falso vale apenas naquele instante. O instalador sempre adquire os locks exclusivos antes da troca. Não apague os arquivos de lock.
 
 Quando o CLI e o daemon já incluem a operação `system.stop_idle`, a troca solicita o encerramento do daemon ocioso dessa instalação no diretório de dados selecionado. A solicitação exige um chamador humano e é recusada durante outras chamadas em processamento, runs ativas ou em transição, sessões vivas, revisões, checks ou aprovações pendentes. O daemon fecha a admissão de novas chamadas antes de liberar os locks. Se outro daemon usar o mesmo executável, a troca continua bloqueada. A atualização não envia sinais a processos e não chama a parada global.
+
+A partir do atualizador 0.7.0, a preparação do pacote antecede a parada ociosa. Após a troca, o próximo lançamento verifica a versão do daemon, os perfis e as referências Git de checkpoints pausados. Uma pendência gera aviso e nova tentativa no lançamento seguinte. A atualização feita pelo binário antigo segue as regras daquela versão.
 
 ### Recuperar o Claude após falha no Chaves
 
@@ -154,3 +177,16 @@ O daemon registra a retomada e transfere as mensagens pendentes na mesma transa�
 Use `octryx end RUN_ID` quando o trabalho terminar. O encerramento avalia a remoção das worktrees da execução. A limpeza automática exige entrega aprovada, worker original encerrado e commit já integrado à base principal. Arquivos locais, inclusive artefatos ignorados, podem impedir a remoção.
 
 Antes de uma limpeza manual, atualize as referências Git do projeto e consulte `octryx clean --json`. Revise os motivos de retenção e execute `octryx clean --apply` para confirmar a remoção dos itens elegíveis. Um squash pode impedir a comprovação de ancestralidade. Consulte as [regras de limpeza](../README.md#cleaning-old-worktrees).
+
+## Interrupções e notificações
+
+Consulte `octryx approvals` ou use Ctrl-] seguido de a para pedidos do daemon. Se a lista estiver vazia e uma sessão estiver em `needs_attention`, consulte `octryx sessions` e abra `octryx attach ID_DA_SESSÃO`. O cliente pode exigir uma resposta no próprio terminal. A expiração da espera do hook permite que o pedido continue pendente. Uma autorização posterior pode ser consumida na tentativa seguinte.
+
+Para receber apenas alertas que podem exigir intervenção, ajuste a seção existente no TOML do projeto antes de iniciar a equipe.
+
+```toml
+[notify]
+on = ["needs_attention", "approval.requested", "blocked", "escalated", "hook_failure", "reviewer_unavailable"]
+```
+
+Veja também a [proposta da central de execução](central.md).

@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
 ### Added
+
+- Attach or resume with `octryx continue [RUN_ID]`. Use `--with PROFILE FLAGS...` to restart with a different lead or pass native options for one launch.
+- Inspect run activity and task ownership with `octryx runs inspect RUN_ID`. Check runtime health with `octryx doctor runtime` and follow checkpoint progress in the terminal.
+- Stage updates before stopping an idle daemon. Check paused checkpoint refs and configured adapters on the next launcher start after updating from this version.
 
 - Renew Claude login from a live launcher or attach terminal with `Ctrl-] r` and explicit confirmation. Keep the PTY connected and the macOS sandbox unchanged.
 
@@ -18,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve a metadata-only silence summary and identify the review items involved in an oscillation.
 
 ### Fixed
+
+- Wait for task assignment before accepting an early worker commit or reconciling a Kiro exit. Isolate synthetic crash notifications from the desktop.
 
 - Keep Kiro turns active across silence. Report missing signals separately from terminal permission waits. Track bounded, metadata-only timings in session metrics.
 - Preserve the execution budget during bounded terminal waits. Enforce an absolute Kiro deadline of the task epoch total limit plus 24 hours, including run pauses. Avoid relaunching a previously exited Kiro worker for interrupted work on resume. Reconcile pending commits when Kiro exits normally and flag interrupted work for human recovery.
@@ -310,7 +318,8 @@ This release includes the changes from the untagged 0.1.6 and 0.1.7 builds liste
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.3.0...v0.4.0

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Octryx · Central de execução · Demonstração</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#151533;color:#f6efde;font:16px/1.5 system-ui}main{max-width:1140px;margin:auto;padding:3vw}header,footer,nav{display:flex;align-items:center;gap:16px;flex-wrap:wrap}header{border-bottom:2px solid #464873;padding-bottom:17px}header b{font:bold 25px monospace;color:#77edcf}header span{margin-right:auto;color:#ffd387}
+h1{font-size:clamp(26px,4vw,42px);letter-spacing:-.04em;margin:26px 0 12px}article{display:grid;grid-template-columns:1.8fr 1fr;gap:24px}section{background:#242449;border:2px solid #545680;box-shadow:0 6px #0b0b24;min-width:0}aside{padding:22px;background:#302951;border-top:5px solid #ffbd76}h2{margin:8px 0;font-size:24px}small,dt,footer{color:#c7c4e7}dt,dd{margin:0}dl{display:grid;grid-template-columns:auto 1fr;gap:7px 16px}button{cursor:pointer;font:bold 15px monospace;padding:10px 13px;background:#373761;color:#fff;border:1px solid #7275ac;box-shadow:0 3px #12132b}button:hover,button:focus-visible{outline:3px solid #ffe9a0}button.primary{background:#77edcf;color:#151533}nav{gap:10px}#room{display:grid;grid-template-columns:repeat(4,1fr);padding:15px 4px;gap:3px;background:linear-gradient(#221f4430,#221f4480),repeating-conic-gradient(#393862 0 25%,#41426c 0 50%) 0 0/40px 40px}#room button{background:transparent;border:0;box-shadow:none;font-size:14px;padding:9px 1px}#room button[aria-pressed=true]{background:#171635aa;outline:2px dashed #ffdb83}svg{display:block;width:100%}#queue button{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;text-align:left;padding:16px;border:0;border-top:1px solid #545680;box-shadow:none;background:none}#queue button[aria-pressed=true]{background:#383861}#queue span{color:#ffcf89}footer{margin-top:28px;font-size:14px}#result{color:#77edcf}#queue p{padding:0 20px}
+@media(max-width:800px){article{grid-template-columns:1fr}#room{grid-template-columns:1fr 1fr}#room svg{max-height:124px}header{gap:10px}}
+</style>
+<main>
+<header><b>▟ OCTRYX</b><span>Demonstração local · dados fictícios</span><button id="reset">Reiniciar</button></header>
+<h1>Estação Aurora</h1>
+<article>
+<section>
+<svg viewBox="0 0 320 68" aria-hidden="true" shape-rendering="crispEdges">
+<defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="#504694"/><stop offset="1" stop-color="#f08e95"/></linearGradient></defs>
+<path fill="url(#sky)" d="M0 0h320v68H0z"/>
+<path fill="#ffdb95" d="M251 7h14v3h5v5h3v14h-3v5h-5v3h-14v-3h-5v-5h-3V15h3v-5h5z"/>
+<path fill="#eeb6cc" d="M8 20h16v-4h18v4h9v2H8zm137-8h14V9h23v3h11v2h-48zm75 14h40v3h-40z"/>
+<g id="city"></g><path fill="#151533" d="M0 61h320v7H0zM70 0h4v62h-4zm169 0h4v62h-4z"/>
+</svg>
+<div id="room" aria-label="Equipe"></div>
+<div id="queue"></div>
+</section>
+<aside aria-live="polite" id="details"></aside>
+</article>
+<footer>Simulação sem conexão com o daemon. Nenhuma ação altera uma execução real.</footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+for(let i=0;i<25;i++){
+ const h=13+(i*23)%29;
+ let shape='<rect x="'+i*13+'" y="'+(62-h)+'" width="13" height="'+h+'" fill="'+(i%2?'#322c61':'#25244b')+'"/>';
+ for(let j=1;j*6<h;j++) shape+='<rect x="'+(i*13+3)+'" y="'+(61-j*6)+'" width="3" height="2" fill="'+(j%3?'#e7a882':'#918acb')+'"/>';
+ el('city').insertAdjacentHTML('beforeend',shape);
+}
+const team=[
+ ['Codex','Lead','Orquestrando','Global','Coordena três tarefas. Aguardando a validação dos testes.','#88cfff'],
+ ['Agy','Worker','Aprovação','Projeto','Baixar dependências do projeto com cargo fetch. Regra de rede do Octryx. A autorização vale para uma tentativa.','#ffbe77'],
+ ['Kiro','Worker','Terminal','Função','O cliente solicitou atenção por OSC. Confira a pergunta no terminal antes de responder.','#fa92ad'],
+ ['Claude','Revisor','Sem sinal','Global','Último PTY há 5 min. Último hook há 6 min. Sem confirmação de permissão ou falha de rede.','#77edcf']
+];
+let current=1,answer='',opened=false;
+function robot(color){
+ return '<svg aria-hidden="true" viewBox="0 0 64 62" shape-rendering="crispEdges"><path fill="#181732" d="M6 49h52v5H6zM14 12h36v25H14zM19 8h26v32H19zM30 4h4v6h-4z"/><path fill="'+color+'" d="M28 1h8v5h-8zM17 15h30v19H17zM22 11h20v27H22zM10 36h7v8h-7zm37 0h7v8h-7zM21 51h8v7h-8zm14 0h8v7h-8z"/><path fill="#151533" d="M20 18h24v12H20z"/><path fill="#fff" d="M24 21h4v6h-4zm12 0h4v6h-4z"/><path fill="#8274a6" d="M4 44h56v5H4z"/><path fill="#151533" d="M18 33h28v14H18z"/><path fill="#77edcf" d="M22 37h8v2h-8zm0 4h14v1H22z"/></svg>';
+}
+function draw(){
+ const pending=[1,2].filter(i=>i!==1||!answer);
+ el('room').innerHTML=team.map(([name,,,,,color],i)=>'<button data-i="'+i+'" aria-pressed="'+(current===i)+'">'+robot(color)+name+'</button>').join('');
+ el('queue').innerHTML='<p><b>Intervenções ('+pending.length+')</b></p>'+pending.map(i=>'<button data-i="'+i+'" aria-pressed="'+(current===i)+'">'+team[i][0]+' · '+team[i][2]+'<span>'+(i===1?'Restam 42 s':'Há 2 min')+'</span></button>').join('');
+ const [name,role,state,origin,description,color]=team[current];
+ el('details').innerHTML='<small>'+role+' / '+name+'</small><h2 style="color:'+color+'">'+(current===1&&answer?answer:state)+'</h2><p>'+description+'</p><dl><dt>Projeto</dt><dd>Aurora</dd><dt>Perfil</dt><dd>'+name.toLowerCase()+'</dd><dt>Origem</dt><dd>'+origin+'</dd><dt>Sandbox</dt><dd>Seatbelt</dd></dl><nav>'+(current===1&&!answer?'<button class="primary" id="yes">Aprovar uma vez</button><button id="no">Negar</button>':current===2?'<button class="primary" id="terminal">Ver terminal</button>':'')+'</nav><p id="result">'+(current===2&&opened?'Terminal simulado aberto. A decisão continua pendente.':current===1&&answer?'Decisão simulada registrada.':'')+'</p>';
+}
+document.onclick=e=>{
+ const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.i)current=Number(b.dataset.i);
+ if(b.id==='yes'||b.id==='no')answer=b.id==='yes'?'Aprovado uma vez':'Negado';
+ if(b.id==='terminal')opened=true;
+ if(b.id==='reset'){current=1;answer='';opened=false}
+ draw();
+ if(b.dataset.i)el('room').children[current].focus({preventScroll:true});
+};
+draw();
+</script>
+</html>
