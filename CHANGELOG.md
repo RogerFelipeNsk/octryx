@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Renew Claude login from a live launcher or attach terminal with `Ctrl-] r` and explicit confirmation. Keep the PTY connected and the macOS sandbox unchanged.
+
 - Wait for an in-progress checkpoint when resuming by ID. Report pause phase timings and support explicit Claude authentication with `octryx claude --renew-login --resume RUN_ID`.
 - Allow the updater to request an idle shutdown from a matching daemon. Reject the request while work or competing calls are active.
 

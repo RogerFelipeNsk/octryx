@@ -50,6 +50,10 @@ O diagnóstico local de permissões encontrou, em uma janela móvel de 2.000 eve
 
 Os comandos novos só passam a valer após instalar uma versão que inclua estas ondas. Os critérios abaixo servem também como roteiro para testes futuros.
 
+## Complemento da quinta onda sobre o Chaves
+
+O perfil do lead gerado para o Claude no macOS permitiu ler um item fictício e impediu sua atualização no chaveiro temporário. Uma tentativa separada de liberar só o arquivo do banco não resolveu a criação nesse experimento. O teste de gravação externa seguido de leitura protegida passou. A política do sandbox não foi ampliada. O launcher e o attach agora recebem o atalho local `Ctrl-] r`. Em ambos, o teste com PTY verificou cancelamento, confirmação, autenticação simulada e envio da próxima mensagem pela conexão original.
+
 ## Limites da quinta onda
 
 O login foi exercitado com cliente simulado para sucesso, interrupção e status negativo. A renovação real depende da conta e da interação do usuário. A proteção do Chaves continua valendo. A parada ociosa valida a identidade do executável e recusa outra instalação. Um daemon antigo requer a manutenção manual descrita no [guia de operação](operacao.md). A reconstrução foi testada após parada controlada. A queda abrupta em cada instrução da submissão e a causa dos intervalos históricos no serviço externo continuam sem comprovação.

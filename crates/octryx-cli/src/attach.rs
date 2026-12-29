@@ -31,7 +31,7 @@ pub async fn run(client: ControlClient, session_id: String) -> Result<AttachOutc
         rows,
     };
     let (result, mut conn) = client.session_attach(params).await?;
-    let _info: SessionInfo =
+    let info: SessionInfo =
         serde_json::from_value(result).context("resposta de session.attach inválida")?;
 
     let mut guard = RawGuard::enter();
@@ -95,6 +95,12 @@ pub async fn run(client: ControlClient, session_id: String) -> Result<AttachOutc
                     match action {
                         PrefixAction::Forward(bytes) if !bytes.is_empty() => {
                             send_frame(&mut conn.writer, &AttachFrame::Data(bytes)).await?;
+                        }
+                        PrefixAction::RenewClaude=>{
+                            stdout.flush().await?;
+                            crate::launcher::renew_from_terminal(&info.adapter,&mut guard);
+                            send_frame(&mut conn.writer,&AttachFrame::Focus).await?;
+                            break;
                         }
                         PrefixAction::Detach => {
                             send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();

@@ -367,7 +367,7 @@ A run can stop in the middle of a round without losing the worktree or pending i
 | Resume | `octryx claude --resume` (latest paused run in this directory) or `octryx claude --resume run-sess-lead` |
 | End | `octryx end run-sess-lead`, lead slash `/end`, or MCP `end_run` |
 
-In the development branch, `octryx attach --run RUN_ID` connects to the active lead. An explicit `--resume RUN_ID` waits for a checkpoint in progress. If Claude cannot refresh its macOS Keychain login, use `octryx claude --renew-login --resume RUN_ID` from a human terminal. The authentication commands run outside the project before the sandboxed lead resumes. See the [operations guide](docs/operacao.md).
+In the development branch, `octryx attach --run RUN_ID` connects to the active lead. An explicit `--resume RUN_ID` waits for a checkpoint in progress. For an open Claude session, press `Ctrl-]` then `r` and type `renovar` to sign in from the local terminal. For a paused run, use `octryx claude --renew-login --resume RUN_ID` from a human terminal. The authentication commands run outside the project before the sandboxed lead resumes. See the [operations guide](docs/operacao.md).
 
 Pause asks each agent for a handoff, snapshots worktrees onto `refs/octryx/checkpoints/…` without touching the working tree, and records a manifest. Resume prefers native harness resume (`claude --resume`, `codex resume`, `agy --conversation`, `kiro-cli chat --resume-id`) and falls back to a briefing file. You can resume with a different lead harness than the one that paused (`octryx codex --resume`). After a daemon crash the run is recovered as paused (`daemon_crash`) and can be resumed the same way.
 

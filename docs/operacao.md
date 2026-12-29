@@ -65,6 +65,12 @@ Quando o CLI e o daemon já incluem a operação `system.stop_idle`, a troca sol
 
 ### Recuperar o Claude após falha no Chaves
 
+Com o novo CLI, se o Claude ainda estiver aberto, use **Ctrl-]** seguido de **r** no launcher ou no `octryx attach`. Se configurou outro prefixo, use-o no lugar de Ctrl-]. Digite `renovar` e Enter para confirmar, ou apenas Enter para cancelar. O terminal local executa `claude auth login` em uma pasta temporária e verifica `claude auth status --json`. As respostas de autenticação ficam no terminal humano. A conexão com o PTY permanece aberta. Quando o login for confirmado, reenvie a mensagem. Não há reenvio automático de comandos. Se o cliente já tiver saído, aguarde a pausa e siga o procedimento abaixo.
+
+**Limite verificado no macOS.** Um teste com o perfil Seatbelt de lead Claude, HOME fictício e chaveiro descartável leu o item sintético, recebeu `Operation not permitted` na atualização e leu o novo valor depois da gravação externa. Isso comprova a restrição no teste. O aviso do cliente sozinho não identifica a causa de todas as ocorrências. A política permanece inalterada. Autorizar gravação na pasta de chaveiros compartilhada alcançaria outros itens e processos. A renovação assistida continua exigindo o operador.
+
+Para repetir em um Mac autenticado, em um checkout fora de diretórios temporários liberados, execute `cargo test -p octryx-adapters --lib claude_lead_keychain_read_and_refresh_are_distinct -- --ignored`. O teste cria e apaga o próprio chaveiro, sem consultar as credenciais do Claude.
+
 Em um terminal humano, na pasta do projeto, consulte `octryx runs --all`. Com a run ativa e o lead acessível, use `octryx attach --run ID_DA_RUN`. Se uma sessão aberta precisar apenas de login, execute `claude auth login` em outro terminal e tente novamente na sessão protegida. Para renovar e retomar uma run já em pausa, use uma única vez o comando abaixo com o novo CLI.
 
 ```sh

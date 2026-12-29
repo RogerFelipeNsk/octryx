@@ -527,6 +527,35 @@ fn renew_claude_login(binary: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Só uma ação do teclado do operador chama este fluxo. O login usa o TTY
+/// local em modo normal. Nenhum dado do PTY remoto vira entrada do comando.
+pub(crate) fn renew_from_terminal(adapter: &str, guard: &mut RawGuard) {
+    use std::io::IsTerminal;
+    if adapter != "claude-code"
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || std::env::var_os(octryx_core::api::SESSION_TOKEN_ENV).is_some()
+    {
+        eprintln!("\r\nRenovação disponível no terminal humano de uma sessão Claude.\r");
+        return;
+    }
+    guard.restore();
+    eprintln!(
+        "Octryx — digite renovar e Enter para abrir claude auth login fora do projeto. Enter cancela."
+    );
+    let mut answer = String::new();
+    let confirmed = std::io::stdin().read_line(&mut answer).is_ok() && answer.trim() == "renovar";
+    let message = if !confirmed {
+        "Login cancelado. Sessão preservada."
+    } else if renew_claude_login(Path::new("claude")).is_ok() {
+        "Login confirmado. Reenvie sua mensagem ao Claude."
+    } else {
+        "O login não foi confirmado. A sessão continua aberta."
+    };
+    *guard = RawGuard::enter();
+    eprintln!("\r\nOctryx — {message}\r");
+}
+
 async fn await_checkpoint(control: &mut ControlClient, id: &RunId) -> Result<()> {
     let start = tokio::time::Instant::now();
     let mut next_notice = Duration::ZERO;
@@ -712,7 +741,7 @@ async fn mux(
     loop {
         let attach_client = ControlClient::connect(data_dir).await?;
         let (cols, rows) = term::size();
-        let (_info, mut conn) = attach_client
+        let (info, mut conn) = attach_client
             .session_attach(SessionAttachParams {
                 session_id: current.clone(),
                 cols,
@@ -785,6 +814,12 @@ async fn mux(
                         match action {
                             PrefixAction::Forward(bytes) if !bytes.is_empty() && !overlay => {
                                 send_frame(&mut conn.writer, &AttachFrame::Data(bytes)).await?;
+                            }
+                            PrefixAction::RenewClaude=>{
+                                stdout.flush().await?;
+                                renew_from_terminal(info["adapter"].as_str().unwrap_or_default(),&mut guard);
+                                send_frame(&mut conn.writer,&AttachFrame::Focus).await?;
+                                break;
                             }
                             PrefixAction::Detach => {
                                 send_frame(&mut conn.writer, &AttachFrame::Detach).await.ok();

@@ -37,7 +37,7 @@ fn sample(id: &str, profile: &str, role: &str, started: &str) -> Value {
     json!({
         "session_id": id,
         "profile": profile,
-        "adapter": "pty-generic",
+        "adapter": if profile=="claude" {"claude-code"}else{"pty-generic"},
         "role": role,
         "state": {"state": "idle"},
         "pid": 7,
@@ -159,7 +159,13 @@ async fn handle_conn(
                     "sess-w2" => b"HELLO-W2".as_slice(),
                     _ => b"HELLO-LEAD".as_slice(),
                 };
-                let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":sessions[0]});
+                let info = sessions
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["session_id"] == id)
+                    .unwrap();
+                let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":info});
                 let mut packed = serde_json::to_vec(&resp).unwrap();
                 packed.push(b'\n');
                 packed.extend(AttachFrame::Data(hello.to_vec()).encode());
@@ -176,6 +182,15 @@ async fn handle_conn(
                             buf.extend_from_slice(&tmp[..n]);
                             while let Ok(Some((frame, used))) = AttachFrame::decode(&buf) {
                                 buf.drain(..used);
+                                if let AttachFrame::Data(ref bytes) = frame {
+                                    let reply = AttachFrame::Data(
+                                        [b"FORWARDED:".as_slice(), bytes].concat(),
+                                    )
+                                    .encode();
+                                    if writer.write_all(&reply).await.is_err() {
+                                        return;
+                                    }
+                                }
                                 if matches!(frame, AttachFrame::Detach) {
                                     return;
                                 }
@@ -615,4 +630,86 @@ fn launcher_help_is_not_shown_after_double_dash() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("perfil desconhecido"), "{args:?}: {stderr}");
     }
+}
+
+#[test]
+fn live_login_uses_local_terminal_then_returns_to_same_pty() {
+    exercise_login(false);
+}
+
+#[test]
+fn attached_claude_can_cancel_or_renew_login() {
+    exercise_login(true);
+}
+
+fn exercise_login(attach: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let daemon = FakeMux::start();
+    let dir = daemon.data_dir();
+    let fake = dir.join("claude");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+[ "$PWD" != "$HOME" ] || exit 3
+case "$*" in
+ "auth login") echo local-login; read answer; [ "$answer" = dummy-auth ] ;;
+ "auth status --json") echo '{"loggedIn":true,"private":"hidden-fixture"}' ;;
+ *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut args = vec!["--data-dir".into(), dir.display().to_string()];
+    if attach {
+        args.extend(["attach".into(), "sess-lead".into()]);
+    } else {
+        args.push("claude".into());
+    }
+    let session = PtySession::spawn(SpawnSpec {
+        program: octryx_bin().display().to_string(),
+        args,
+        cwd: dir.to_owned(),
+        env: vec![
+            ("PATH".into(), dir.display().to_string()),
+            ("HOME".into(), dir.display().to_string()),
+            ("TERM".into(), "xterm-256color".into()),
+        ],
+        cols: 100,
+        rows: 24,
+        raw_log: None,
+        ring_capacity: 65536,
+    })
+    .unwrap();
+    let seen = |text: &[u8]| {
+        assert!(
+            session.wait_for_ring(Duration::from_secs(5), |b| count_hay(b, text) > 0),
+            "missing {}",
+            String::from_utf8_lossy(text)
+        )
+    };
+    seen(b"HELLO-LEAD");
+    session.write(&[0x1d, b'r']).unwrap();
+    seen(b"digite renovar");
+    session.write(b"\r").unwrap();
+    seen(b"Login cancelado");
+    assert_eq!(count_hay(&session.ring_snapshot(), b"local-login"), 0);
+    session.write(&[0x1d, b'r']).unwrap();
+    assert!(
+        session.wait_for_ring(Duration::from_secs(5), |b| count_hay(b, b"digite renovar")
+            == 2)
+    );
+    session.write(b"renovar\r").unwrap();
+    seen(b"local-login");
+    session.write(b"dummy-auth\r").unwrap();
+    seen(b"Login confirmado");
+    session.write(b"continue").unwrap();
+    seen(b"FORWARDED:continue");
+    let bytes = session.ring_snapshot();
+    assert_eq!(count_hay(&bytes, b"HELLO-LEAD"), 1);
+    assert_eq!(count_hay(&bytes, b"FORWARDED:"), 1);
+    assert_eq!(count_hay(&bytes, b"hidden-fixture"), 0);
+    session.write(&[0x1d, b'd']).unwrap();
+    assert!(session.wait_eof(Duration::from_secs(5)));
+    assert_eq!(session.wait(), Some(0));
 }
