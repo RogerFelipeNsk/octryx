@@ -889,6 +889,22 @@ exit 0
             json!({"run_id":"run-lead-k","reason":"user_pause"}),
         )
         .await;
+        let status = rpc
+            .call("run.progress", json!({"run_id":"run-lead-k"}))
+            .await;
+        assert_eq!(status["status"], "PAUSED");
+        let report = rpc
+            .call("run.inspect", json!({"run_id":"run-lead-k"}))
+            .await;
+        assert_eq!(report["checkpoint"], true);
+        assert!(
+            report["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == "TASK-K" && t["orphan"] == false)
+        );
+        assert!(!report.to_string().contains("sleep 1"));
         let phases = daemon
             .bus()
             .list(

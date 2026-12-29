@@ -255,6 +255,7 @@ pub(crate) struct ActiveCycleJob {
 
 pub(crate) struct SessionEntry {
     timing: Mutex<timing::Timing>,
+    assignment: Option<tokio::sync::watch::Receiver<bool>>,
     submitting: tokio::sync::Mutex<()>,
     pub(crate) workspace: Option<octryx_core::workspace::Workspace>,
     pub(crate) function: Option<String>,
@@ -316,6 +317,18 @@ pub(crate) struct SessionEntry {
     pub(crate) handoff_notify: Arc<Notify>,
     pub(crate) exited: Mutex<bool>,
     pub(crate) completed: Arc<Notify>,
+}
+
+async fn wait_assignment(
+    ready: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(), SessionError> {
+    if let Some(mut ready) = ready {
+        ready
+            .wait_for(|assigned| *assigned)
+            .await
+            .map_err(|_| SessionError::Forbidden("atribuição do worker interrompida".into()))?;
+    }
+    Ok(())
 }
 
 impl SessionEntry {
@@ -557,6 +570,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) entries: Arc<RwLock<HashMap<SessionId, Arc<SessionEntry>>>>,
     pub(crate) token_index: Arc<RwLock<HashMap<String, SessionId>>>,
     pub(crate) run_workers: RwLock<HashMap<SessionId, Vec<SessionId>>>,
+    pub(crate) phases: Mutex<HashMap<RunId, (&'static str, Instant)>>,
     pub(crate) runs: RwLock<HashMap<RunId, RunRuntimeState>>,
     avisos_politica: Mutex<std::collections::HashSet<(RunId, u64)>>,
     pub(crate) session_redirects: RwLock<HashMap<SessionId, SessionId>>,
@@ -688,6 +702,7 @@ impl SessionService {
                 entries,
                 token_index: Arc::new(RwLock::new(HashMap::new())),
                 run_workers: RwLock::new(HashMap::new()),
+                phases: Mutex::default(),
                 runs: RwLock::new(HashMap::new()),
                 avisos_politica: Mutex::new(std::collections::HashSet::new()),
                 session_redirects: RwLock::new(HashMap::new()),
@@ -946,8 +961,10 @@ impl SessionService {
         &self,
         params: SessionSpawnParams,
     ) -> Result<SessionSpawnResult, SessionError> {
-        self.spawn_inner(params, None, None, None, None, None, None, None, None, None)
-            .await
+        self.spawn_inner(
+            None, params, None, None, None, None, None, None, None, None, None,
+        )
+        .await
     }
 
     /// Sobe uma sessão injetando um `StateDetector` customizado (usado em testes do daemon).
@@ -958,6 +975,7 @@ impl SessionService {
         detector: Box<dyn StateDetector>,
     ) -> Result<SessionSpawnResult, SessionError> {
         self.spawn_inner(
+            None,
             params,
             None,
             Some(detector),
@@ -981,6 +999,7 @@ impl SessionService {
         detector: Option<Box<dyn StateDetector>>,
     ) -> Result<SessionSpawnResult, SessionError> {
         self.spawn_inner(
+            None,
             params,
             None,
             detector,
@@ -1003,6 +1022,7 @@ impl SessionService {
         adapter: Box<dyn Adapter + Send + Sync>,
     ) -> Result<SessionSpawnResult, SessionError> {
         self.spawn_inner(
+            None,
             params,
             Some(adapter),
             None,
@@ -1020,6 +1040,7 @@ impl SessionService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_inner(
         &self,
+        assignment: Option<tokio::sync::watch::Receiver<bool>>,
         params: SessionSpawnParams,
         adapter_override: Option<Box<dyn Adapter + Send + Sync>>,
         detector_override: Option<Box<dyn StateDetector>>,
@@ -1705,6 +1726,7 @@ impl SessionService {
             recent_acks: Default::default(),
             pending_lead_questions: Mutex::new(Vec::new()),
             timing: Mutex::default(),
+            assignment,
             submitting: tokio::sync::Mutex::new(()),
             auto_submit_in_progress: Arc::new(AtomicU64::new(0)),
             next_waiter_id: AtomicU64::new(1),
@@ -3696,8 +3718,12 @@ impl SessionService {
             no_sandbox: false,
         };
 
+        // O PTY já pode executar o post-commit enquanto persistimos a atribuição.
+        // Esta barreira é exclusiva do worker. Desistir do spawn fecha o canal.
+        let (assigned, ready) = tokio::sync::watch::channel(params.task_id.is_none());
         if let Err(err) = self
             .spawn_inner(
+                Some(ready),
                 spawn_params,
                 None,
                 None,
@@ -3727,6 +3753,7 @@ impl SessionService {
                     .reassign_task_from(tid.clone(), from, assignee, requester, base_commit)
                     .await
                 {
+                    drop(assigned);
                     let _ = self.kill(&worker_session_id, Some(200)).await;
                     if let Some(repo_root) = created_worktree.as_deref() {
                         remove_failed_worktree(
@@ -3743,6 +3770,7 @@ impl SessionService {
                     .assign_task_from(tid.clone(), assignee, requester, base_commit)
                     .await
                 {
+                    drop(assigned);
                     let _ = self.kill(&worker_session_id, Some(200)).await;
                     if let Some(repo_root) = created_worktree.as_deref() {
                         remove_failed_worktree(
@@ -3755,6 +3783,7 @@ impl SessionService {
                     return Err(err.into());
                 }
                 if let Err(err) = core.start_task(tid.clone(), None).await {
+                    drop(assigned);
                     let _ = self.kill(&worker_session_id, Some(200)).await;
                     if let Some(repo_root) = created_worktree.as_deref() {
                         remove_failed_worktree(
@@ -3767,6 +3796,7 @@ impl SessionService {
                     return Err(err.into());
                 }
             }
+            assigned.send_replace(true);
             let cfg = crate::runs::aplicar_config_protegida(
                 load_session_config(&worktree_path, Some(&lead_workdir))?,
                 &lead_entry.config_protegida,
@@ -3863,6 +3893,7 @@ impl SessionService {
                 TaskSignal::Progress { .. } | TaskSignal::Blocked { .. } => tools::REPORT_PROGRESS,
             })?;
         }
+        wait_assignment(entry.assignment.clone()).await?;
         let _submit = if matches!(params.signal, TaskSignal::Submitted { .. }) {
             Some(entry.submitting.lock().await)
         } else {
@@ -6194,7 +6225,9 @@ async fn run_session_supervisor(
     };
 
     human.finish(&entry);
-    if kiro_worker && let (Some(inner), Some(tid)) = (weak_inner.upgrade(), worker_task_id.as_ref())
+    if kiro_worker
+        && wait_assignment(entry.assignment.clone()).await.is_ok()
+        && let (Some(inner), Some(tid)) = (weak_inner.upgrade(), worker_task_id.as_ref())
     {
         let service = SessionService { inner };
         service
@@ -7554,6 +7587,21 @@ fn source_key(source: StateSource) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn early_signal_waits_only_for_its_worker_and_fails_closed_on_cancel() {
+        let (assign, ready) = tokio::sync::watch::channel(false);
+        let mut early = Box::pin(super::wait_assignment(Some(ready.clone())));
+        tokio::select! {biased; _=&mut early=>panic!("sinal antes da atribuição"), ()=tokio::task::yield_now()=>{}}
+        super::wait_assignment(None).await.unwrap();
+        let (abort, other) = tokio::sync::watch::channel(false);
+        drop(abort);
+        assert!(super::wait_assignment(Some(other)).await.is_err());
+        assign.send_replace(true);
+        drop(assign);
+        early.await.unwrap();
+        super::wait_assignment(Some(ready)).await.unwrap();
+    }
+
     use super::*;
     use octryx_bus::{SqliteBus, SystemClock};
     use octryx_core::SessionRole;
@@ -7983,6 +8031,7 @@ mod tests {
             let run = derive_run_id_for_lead(&SessionId::new(session).unwrap()).unwrap();
             service
                 .spawn_inner(
+                    None,
                     params,
                     None,
                     None,

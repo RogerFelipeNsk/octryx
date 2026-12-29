@@ -43,7 +43,25 @@ impl Timing {
     }
 
     pub(super) fn snapshot(&self) -> Value {
-        serde_json::json!({"elapsed_ms":self.elapsed(),"last_pty_ms":self.last_pty_ms,
+        let mut activity = self.silence_summary();
+        let last = self.marks.iter().rev().find(|m| {
+            matches!(
+                m.2,
+                "pre_tool"
+                    | "post_tool"
+                    | "approval_wait"
+                    | "turn_stop"
+                    | "terminal_wait"
+                    | "terminal_end"
+                    | "no_signal"
+                    | "allow"
+                    | "deny"
+            )
+        });
+        activity["last_signal"] = serde_json::json!(last.map(|m| m.2));
+        activity["signal_age_ms"] =
+            serde_json::json!(last.map(|m| self.elapsed().saturating_sub(m.0)));
+        serde_json::json!({"activity":activity,"elapsed_ms":self.elapsed(),"last_pty_ms":self.last_pty_ms,
             "marks":self.marks, "retry_reason":null})
     }
 }

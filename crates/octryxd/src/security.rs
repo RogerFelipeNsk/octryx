@@ -249,6 +249,8 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_HOOK_REPORT => Some(MethodClass::Agent),
 
         "task.get"
+        | "run.inspect"
+        | "run.progress"
         | "doctor.permissions"
         | "events.list"
         | "events.subscribe"

@@ -1225,6 +1225,9 @@ pub struct RunPauseParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunResumeParams {
+    /// Argumentos transitórios do lead fornecidos pelo humano nesta retomada.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead_args: Vec<String>,
     /// Run pausada.
     pub run_id: RunId,
     /// Perfil do lead na retomada; pode ser outro harness (sem retomada nativa, só briefing).

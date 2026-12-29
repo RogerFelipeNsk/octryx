@@ -671,6 +671,24 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
                 }
             }
         }
+        "run.inspect" | "run.progress" => {
+            let params: RunRef = match parse_params(req.params) {
+                Ok(p) => p,
+                Err((code, msg)) => return err_response(id, code, msg, None),
+            };
+            let result = if req.method == "run.progress" {
+                ctx.sessions.progress_report(&params.run_id).await
+            } else {
+                ctx.sessions.inspect_run(&ctx.service, &params.run_id).await
+            };
+            match result {
+                Ok(data) => ok_response(id, data),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
         "doctor.permissions" => match ctx.service.permission_report().await {
             Ok(report) => ok_response(id, report),
             Err(err) => {
@@ -1448,6 +1466,8 @@ mod tests {
             ("task.cancel", MethodClass::HumanAction),
             (METHOD_TASK_RESUME, MethodClass::HumanAction),
             ("task.get", MethodClass::HumanRead),
+            ("run.inspect", MethodClass::HumanRead),
+            ("run.progress", MethodClass::HumanRead),
             ("doctor.permissions", MethodClass::HumanRead),
             ("events.list", MethodClass::HumanRead),
             ("events.subscribe", MethodClass::HumanRead),

@@ -1121,7 +1121,7 @@ env_allow = ["PATH", "LEAD_TOK_OUT", "LEAD_ARGV_OUT", "LEAD_INPUT_LOG", "LEAD_AU
                 METHOD_RUN_RESUME,
                 serde_json::json!({
                     "run_id": "run-lead-nat",
-                    "env": env_map,
+                    "lead_args":["--test-flag","two words"],"env": env_map,
                     "cols": 80,
                     "rows": 24,
                 }),
@@ -1131,6 +1131,11 @@ env_allow = ["PATH", "LEAD_TOK_OUT", "LEAD_ARGV_OUT", "LEAD_INPUT_LOG", "LEAD_AU
         let tok_r1 = wait_for_file(&lead_tok_file).await;
         let argv_r1: Vec<String> =
             serde_json::from_str(&wait_for_file(&lead_argv_file).await).unwrap();
+        assert!(
+            argv_r1
+                .windows(2)
+                .any(|w| w == ["--test-flag", "two words"])
+        );
         assert!(
             argv_r1
                 .windows(2)
@@ -1675,6 +1680,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT"]
         fs::write(&worker_tok_file, "").unwrap();
         service
             .resume_run(RunResumeParams {
+                lead_args: Vec::new(),
                 run_id: octryx_core::RunId::new("run-lead-k6").unwrap(),
                 lead_profile: None,
                 env,
