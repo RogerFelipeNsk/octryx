@@ -428,6 +428,20 @@ fn paused_at(run: &RunInfo) -> Option<chrono::DateTime<chrono::Utc>> {
 
 /// Sem id: a pausada mais recente deste diretório; empate de `paused_at` é ambíguo.
 pub(crate) fn pick_latest_paused(runs: &[RunInfo], cwd: &Path) -> Result<RunId> {
+    if let Some(changing) = runs.iter().find(|r| {
+        same_workdir(&r.workdir, cwd)
+            && matches!(
+                r.status,
+                RunStatus::Pausing | RunStatus::Resuming | RunStatus::Active
+            )
+    }) {
+        bail!(
+            "run {} em {} neste projeto. Use octryx continue {} ou indique explicitamente o ID da run pausada",
+            changing.run_id,
+            crate::run_status_label(changing.status),
+            changing.run_id
+        );
+    }
     let mut paused: Vec<&RunInfo> = runs
         .iter()
         .filter(|run| run.status == RunStatus::Paused && same_workdir(&run.workdir, cwd))
@@ -1355,6 +1369,22 @@ esac
             message.contains("`claude --resume session-abc`"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn implicit_resume_never_picks_stale_checkpoint_during_transition() {
+        let root = Path::new("/tmp/example");
+        let old = paused_run("run-old", root, "2026-01-01T00:00:00Z");
+        for state in [RunStatus::Pausing, RunStatus::Resuming, RunStatus::Active] {
+            let mut live = paused_run("run-live", root, "2026-01-02T00:00:00Z");
+            live.status = state;
+            assert!(
+                pick_latest_paused(&[old.clone(), live], root)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("run-live")
+            );
+        }
     }
 
     #[test]

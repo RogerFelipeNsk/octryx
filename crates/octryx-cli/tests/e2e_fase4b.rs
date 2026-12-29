@@ -887,6 +887,23 @@ fn end_with_keep_checkpoints_true_retains_refs() {
 
 #[test]
 fn sigkill_daemon_recovers_state_and_resumes_through_cli() {
+    recover_at("IN_PROGRESS");
+}
+
+#[test]
+fn crash_after_submit_replays_checks_once() {
+    recover_at("CHECKING");
+}
+#[test]
+fn crash_during_review_keeps_submission() {
+    recover_at("REVIEWING");
+}
+#[test]
+fn crash_during_pause_restores_checkpoint() {
+    recover_at("PAUSING");
+}
+
+fn recover_at(stage: &str) {
     let data = tempfile::Builder::new()
         .prefix("ox4bs")
         .tempdir_in("/tmp")
@@ -896,6 +913,14 @@ fn sigkill_daemon_recovers_state_and_resumes_through_cli() {
     let data_dir = data.path();
 
     let (cfg, token_dir, _, _) = setup_deterministic_scripts(aux.path(), "approved", false);
+    if stage == "REVIEWING" {
+        let script = aux.path().join("fake_reviewer.sh");
+        let body = fs::read_to_string(&script).unwrap();
+        write_exec_script(
+            &script,
+            &body.replacen("#!/bin/sh", "#!/bin/sh\nsleep 2", 1),
+        );
+    }
     let cwd = linked_worktree_configured(base.path(), &[], &cfg);
 
     let mut daemon1 = spawn_daemon(data_dir);
@@ -913,7 +938,7 @@ fn sigkill_daemon_recovers_state_and_resumes_through_cli() {
                 "goal": "Recuperação pós kill -9 via CLI",
                 "acceptance": ["arquivo e inbox preservados"],
                 "allowed_paths": ["src/**"],
-                "checks": ["true"],
+                "checks": [if stage=="CHECKING" {"sleep 2"}else{"true"}],
             }
         }),
     );
@@ -933,7 +958,7 @@ fn sigkill_daemon_recovers_state_and_resumes_through_cli() {
         "{}.tok",
         worker_wt.file_name().unwrap().to_str().unwrap()
     ));
-    let _worker_tok = wait_for_non_empty_file(&worker_tok_file, Duration::from_secs(4));
+    let worker_tok = wait_for_non_empty_file(&worker_tok_file, Duration::from_secs(4));
 
     fs::write(
         worker_wt.join("src/lib.rs"),
@@ -951,6 +976,45 @@ fn sigkill_daemon_recovers_state_and_resumes_through_cli() {
     assert!(!is_err, "send falhou: {msg_val:?}");
     lead_mcp.close();
 
+    let submitted = matches!(stage, "CHECKING" | "REVIEWING");
+    if submitted {
+        run_git(&worker_wt, &["add", "src/lib.rs"]);
+        run_git_with_env(
+            &worker_wt,
+            &["commit", "--quiet", "-m", "[TASK-CRASH-CLI] explicit"],
+            &[
+                ("OCTRYX_SESSION_TOKEN", &worker_tok),
+                ("OCTRYX_DATA_DIR", data_dir.to_str().unwrap()),
+            ],
+        );
+        wait_for_task_status(
+            data_dir,
+            &cwd,
+            "TASK-CRASH-CLI",
+            &[stage],
+            Duration::from_secs(8),
+        );
+    } else if stage == "PAUSING" {
+        let response = raw_rpc_call(
+            data_dir,
+            "run.pause",
+            json!({"token":lead_token,"reason":"user_pause"}),
+        );
+        assert_eq!(response["result"]["status"], "PAUSING");
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let events = raw_rpc_call(
+                data_dir,
+                "events.list",
+                json!({"filter":format!("runs.{run_id}.pausing"),"limit":1}),
+            );
+            if events["result"].as_array().is_some_and(|v| !v.is_empty()) {
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     // `kill -9` no daemon e remoção de `runs/` para provar reconstrução pelo log.
     daemon1.kill_sigkill();
     wait_for_pid_dead(daemon1_pid, Duration::from_secs(4));
@@ -1001,15 +1065,17 @@ fn sigkill_daemon_recovers_state_and_resumes_through_cli() {
         fs::read_to_string(worker_wt.join("src/lib.rs")).unwrap(),
         "pub fn zero() -> i32 { 77 }\n"
     );
-    run_git(&worker_wt, &["add", "src/lib.rs"]);
-    run_git_with_env(
-        &worker_wt,
-        &["commit", "--quiet", "-m", "[TASK-CRASH-CLI] recuperado"],
-        &[
-            ("OCTRYX_SESSION_TOKEN", &new_worker_tok),
-            ("OCTRYX_DATA_DIR", data_dir.to_str().unwrap()),
-        ],
-    );
+    if !submitted {
+        run_git(&worker_wt, &["add", "src/lib.rs"]);
+        run_git_with_env(
+            &worker_wt,
+            &["commit", "--quiet", "-m", "[TASK-CRASH-CLI] recuperado"],
+            &[
+                ("OCTRYX_SESSION_TOKEN", &new_worker_tok),
+                ("OCTRYX_DATA_DIR", data_dir.to_str().unwrap()),
+            ],
+        );
+    }
     wait_for_task_status(
         data_dir,
         &cwd,
@@ -1018,6 +1084,12 @@ fn sigkill_daemon_recovers_state_and_resumes_through_cli() {
         Duration::from_secs(12),
     );
 
+    let events = raw_rpc_call(
+        data_dir,
+        "events.list",
+        json!({"filter":"tasks.TASK-CRASH-CLI.submitted","limit":10}),
+    );
+    assert_eq!(events["result"].as_array().unwrap().len(), 1);
     let end_out = run_octryx(data_dir, &cwd, &["end", &run_id]);
     assert!(
         end_out.status.success(),

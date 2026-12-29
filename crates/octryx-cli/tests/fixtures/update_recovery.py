@@ -83,6 +83,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             time.sleep(0.05)
         else:
             raise AssertionError("daemon ocioso indisponível")
+        (backup / "hashes").write_text("bad")
+        rejected(rollback, "backup alterado")
+        assert child.poll() is None and (root / "two/octryxd.sock").exists()
+        (backup / "hashes").write_text(digest)
         subprocess.run(rollback, check=True, timeout=60)
         assert child.wait(timeout=10) == 0
     finally:

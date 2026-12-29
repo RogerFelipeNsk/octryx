@@ -397,6 +397,31 @@ pub(super) async fn run(
         tempfile::tempdir_in(dir).context("sem espaço ou diretório sem permissão de escrita")?;
     let data = resolve_data_dir(data)?;
     fs::create_dir_all(&data)?;
+    // Sondagem sem efeitos colaterais antes do download. A exclusão efetiva
+    // continua sendo adquirida após a preparação, pois outra sessão pode iniciar.
+    let data_busy = lock_busy(&data.join("octryxd.lock")) == Some(true);
+    ensure!(
+        !data_busy || data.join("octryxd.sock").try_exists()?,
+        "troca adiada: daemon ativo mesmo sem sessões. Confira octryx status"
+    );
+    ensure!(
+        data_busy || lock_busy(&dir.join("octryxd")) != Some(true),
+        "troca adiada: daemon ativo nesta instalação"
+    );
+    let (tag, source) = if interrupted {
+        (verified_backup(&pending)?, pending.clone())
+    } else {
+        match next {
+            Some(tag) => {
+                let source = prepare(work.path(), &tag, &target)?;
+                (tag, source)
+            }
+            None => {
+                let backup = dir.join(BACKUP);
+                (verified_backup(&backup)?, backup)
+            }
+        }
+    };
     release_idle_lock(&data, dir).await?;
     let _daemon = lock(
         &data.join("octryxd.lock"),
@@ -409,8 +434,7 @@ pub(super) async fn run(
     executable
         .try_lock()
         .context("troca adiada: daemon ativo nesta instalação")?;
-    let tag = if interrupted {
-        let tag = verified_backup(&pending)?;
+    if interrupted {
         let restore = work.path().join("restore");
         link_set(&pending, &restore)?;
         replace(&restore, dir)?;
@@ -418,21 +442,9 @@ pub(super) async fn run(
         drop(executable);
         health(dir, work.path(), &tag).await?;
         fs::rename(pending, work.path().join("recovered"))?;
-        tag
     } else {
-        let (tag, source) = match next {
-            Some(tag) => {
-                let source = prepare(work.path(), &tag, &target)?;
-                (tag, source)
-            }
-            None => {
-                let backup = dir.join(BACKUP);
-                (verified_backup(&backup)?, backup)
-            }
-        };
         install(dir, work.path(), &source, &tag).await?;
-        tag
-    };
+    }
     if json {
         println!("{}", json!({"installed":tag,"rollback":rollback}));
     } else {
