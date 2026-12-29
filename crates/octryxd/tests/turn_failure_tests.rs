@@ -702,7 +702,7 @@ exit 0
     fs::write(config, toml).unwrap();
     daemon
         .sessions()
-        .set_attention_notice_override(Duration::from_millis(100), Duration::from_millis(150));
+        .set_attention_notice_override(Duration::from_millis(100), Duration::from_secs(30));
     let mut rpc = connect_rpc(daemon.socket_path()).await;
     rpc.call("session.spawn",json!({"profile":"claude","role":"lead","workdir":repo,"session_id":"lead-k","env":{"HOME":tmp.path(),"TOK_OUT":tok_out,"PATH":std::env::var("PATH").unwrap()},"cols":80,"rows":24})).await;
     let lead = wait_token(&tok_out).await;
@@ -757,7 +757,44 @@ exit 0
         .unwrap()
     };
     wait(octryx_core::SessionState::Busy).await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Aguarde o primeiro byte do PTY antes de simular um único intervalo de
+    // silêncio. O custo real de iniciar sh/sleep no runner não é sinal do Kiro.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let metrics = daemon.sessions().metrics(&sid).await.unwrap();
+            if metrics
+                .timing
+                .as_ref()
+                .is_some_and(|m| m["last_pty_ms"].is_number())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let silence = SubjectFilter::parse(&format!("agents.{sid}.kiro_silence")).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while daemon
+            .bus()
+            .list(&silence, Some(1), 10)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ausência de sinal deveria ser visível antes da permissão");
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    tokio::time::resume();
     fs::write(work.join("ready"), "").unwrap();
     wait(octryx_core::SessionState::NeedsAttention).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -878,7 +915,11 @@ exit 0
         .unwrap();
     assert_eq!(signals.len(), 1);
     let snapshot = &signals[0].event.payload;
-    assert!(snapshot["pty_age_ms"].is_number());
+    assert!(
+        snapshot["pty_age_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms >= 30_000)
+    );
     assert!(snapshot["retry_reason"].is_null());
     assert_eq!(snapshot.as_object().unwrap().len(), 5);
     if !commit && !expire {
