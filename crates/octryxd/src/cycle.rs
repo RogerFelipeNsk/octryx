@@ -1062,6 +1062,13 @@ async fn return_delivery_to_worker(
     if let Err(err) = write_feedback_markdown(&params.workdir, &md) {
         warn!(task = %params.task_id, error = %err, "falha ao gravar .octryx/feedback.md");
     }
+    if params
+        .sessions
+        .reconcile_kiro_feedback(&params.worker_session_id, &params.task_id)
+        .await
+    {
+        return;
+    }
     if !params
         .sessions
         .is_run_pausing_or_paused(params.run_id.as_ref())
@@ -1461,6 +1468,13 @@ async fn execute_checks_and_review(
         return;
     }
 
+    if params
+        .sessions
+        .reconcile_kiro_feedback(&params.worker_session_id, &params.task_id)
+        .await
+    {
+        return;
+    }
     if !params
         .sessions
         .is_run_pausing_or_paused(params.run_id.as_ref())
@@ -1816,6 +1830,13 @@ async fn run_oneshot_review(
                 return;
             }
 
+            if params
+                .sessions
+                .reconcile_kiro_feedback(&params.worker_session_id, &params.task_id)
+                .await
+            {
+                return;
+            }
             if params
                 .sessions
                 .get_live_pty(&params.worker_session_id)

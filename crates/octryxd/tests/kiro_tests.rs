@@ -98,6 +98,7 @@ hook preToolUse "{$sid,\"hook_event_name\":\"PreToolUse\",\"cwd\":\"$PWD\",\"too
 mv preToolUse.rc deny.rc; mv preToolUse.err deny.err
 hook preToolUse "{$sid,\"hook_event_name\":\"PreToolUse\",\"cwd\":\"$PWD\",\"tool_use_id\":\"t2\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"echo hi\",\"description\":\"echo\"}}"
 mv preToolUse.rc allow.rc
+hook postToolUse '{}'
 hook stop "{$sid,\"hook_event_name\":\"Stop\",\"cwd\":\"$PWD\"}"
 touch fake-done
 sleep 30
@@ -250,4 +251,249 @@ sleep 30
         let _ = rpc.call(METHOD_SESSION_KILL, serde_json::json!({"session_id":"codex-fake","grace_ms":50})).await;
         daemon.shutdown().await.unwrap();
     }).await.expect("codex fake daemon test timed out");
+}
+
+#[tokio::test]
+async fn two_kiro_ptys_pending_approval_does_not_block_peer_or_imply_idle() {
+    use serde_json::json;
+    let root = tempfile::Builder::new()
+        .prefix("ox2")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let daemon = start_daemon_with_octryx_bin(
+        DaemonConfig {
+            data_dir: path.join("data"),
+            rebuild_projections: false,
+        },
+        workspace_octryx_binary(),
+    )
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    // Mesmo corpo de turno nos dois controles. Sem daemon, apenas o transporte
+    // de hook é substituído por uma barreira local sem política real.
+    let child = |name: &str| {
+        let fake = FAKE_KIRO.replace("touch busy-sent", "echo working; touch busy-sent");
+        if name == "slow" {
+            fake.replace("git push origin main", "git branch -D old")
+        } else {
+            fake
+        }
+    };
+    let mut direct = Vec::new();
+    for name in ["slow", "fast"] {
+        let dir = path.join(format!("control-{name}"));
+        fs::create_dir(&dir).unwrap();
+        let script = child(name);
+        let body = &script[script.find("sid='").unwrap()..];
+        let shim = r#"hook() {
+  if [ "$1" = preToolUse ] && [ -f slow ] && [ ! -f deny.rc ]; then
+    touch pending
+    while [ ! -f release ]; do sleep 0.05; done
+  fi
+  touch "$1.err"
+  if [ "$1" = preToolUse ] && [ ! -f deny.rc ]; then echo 2 > "$1.rc"; else echo 0 > "$1.rc"; fi
+}
+"#;
+        if name == "slow" {
+            fs::write(dir.join("slow"), "").unwrap();
+        }
+        direct.push(
+            octryx_pty::PtySession::spawn(octryx_pty::SpawnSpec {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("{shim}{}", body.replace("sleep 30", "exit 0")),
+                ],
+                cwd: dir.clone(),
+                env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                cols: 80,
+                rows: 24,
+                raw_log: None,
+                ring_capacity: 8192,
+            })
+            .unwrap(),
+        );
+        wait_for(&dir.join("busy-sent")).await;
+    }
+    fs::write(path.join("control-slow/go-on"), "").unwrap();
+    wait_for(&path.join("control-slow/pending")).await;
+    let direct_start = std::time::Instant::now();
+    fs::write(path.join("control-fast/go-on"), "").unwrap();
+    wait_for(&path.join("control-fast/fake-done")).await;
+    let direct_ms = direct_start.elapsed().as_millis();
+    assert!(!path.join("control-slow/fake-done").exists());
+    fs::write(path.join("control-slow/release"), "").unwrap();
+    for pty in direct {
+        assert_eq!(pty.wait(), Some(0));
+    }
+    for name in ["slow", "fast"] {
+        let dir = path.join(name);
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["init", "-q", "-b", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let script = dir.join("kiro-cli");
+        fs::write(&script, child(name)).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("octryx.toml"),format!("[notify]\ncommand=[]\n[agents.kiro]\ncommand=\"{}\"\nadapter=\"kiro\"\nenv_allow=[\"PATH\",\"HOME\"]\n",script.display())).unwrap();
+        let result=rpc.call(METHOD_SESSION_SPAWN,json!({"profile":"kiro","session_id":name,"cols":80,"rows":24,"role":"worker","workdir":dir,"env":{"HOME":path,"PATH":std::env::var("PATH").unwrap()}})).await;
+        assert!(result["error"].is_null(), "{result}");
+        wait_for(&dir.join("busy-sent")).await;
+    }
+    // Pausa apenas o relógio do executor, sem aguardar os intervalos reais do cliente.
+    tokio::time::pause();
+    for seconds in [306, 927, 306] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    fs::write(path.join("slow/go-on"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let res = rpc.call("approval.list", json!({})).await;
+            if res["result"]["pending"]
+                .as_array()
+                .is_some_and(|v| v.len() == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        rpc.call("system.stop_idle", json!({})).await["result"]["stopping"],
+        false
+    );
+    let silent = session_state(&mut rpc, "fast").await;
+    let managed_start = std::time::Instant::now();
+    fs::write(path.join("fast/go-on"), "").unwrap();
+    wait_for(&path.join("fast/fake-done")).await;
+    eprintln!(
+        "direct_ms={direct_ms} managed_ms={}",
+        managed_start.elapsed().as_millis()
+    );
+    assert!(!path.join("slow/fake-done").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("fast/allow.rc"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    let metrics = rpc
+        .call("session.metrics", json!({"session_id":"fast"}))
+        .await;
+    let trace = &metrics["result"]["timing"];
+    let marks = trace["marks"].as_array().unwrap();
+    assert!(marks.iter().any(|m| m[2] == "post_tool"));
+    let decision = marks.iter().find(|m| m[2] == "allow").unwrap();
+    let stages: Vec<_> = marks
+        .iter()
+        .filter(|m| m[1] == decision[1])
+        .map(|m| m[2].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "hook_enter",
+            "pre_tool",
+            "supervisor_reply",
+            "allow",
+            "hook_exit",
+            "rpc_ready",
+            "response_sent"
+        ]
+    );
+    assert!(trace["last_pty_ms"].is_number());
+    let stamps: Vec<u64> = marks
+        .iter()
+        .filter(|m| m[1] == decision[1])
+        .map(|m| m[0].as_u64().unwrap())
+        .collect();
+    assert!(stamps.is_sorted());
+    eprintln!(
+        "hook_ms={} decision_ms={} write_ms={}",
+        stamps[6] - stamps[0],
+        stamps[3] - stamps[0],
+        stamps[6] - stamps[5]
+    );
+    for private in ["origin", "echo hi", "sess_", "session_id", "worker-tmp"] {
+        assert!(!trace.to_string().contains(private));
+    }
+    tokio::time::timeout(Duration::from_secs(8), daemon.shutdown())
+        .await
+        .expect("hook pendente prendeu shutdown")
+        .unwrap();
+    assert_eq!(silent["state"]["state"], "busy");
+}
+
+#[test]
+fn two_direct_ptys_fragmented_permission_detach_and_independent_progress() {
+    use octryx_pty::{PtySession, SpawnSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let spawn = || {
+        PtySession::spawn(SpawnSpec {
+        program:"/bin/sh".into(),args:vec!["-c".into(),r#"read start
+printf '\033]7501;state=bloc'
+sleep 0.05
+printf 'ked:kind=permission\007'
+read answer
+if test "$answer" = yes; then printf '\033]7501;state=working\007'; else printf '\033]7501;state=idle\007'; fi
+exit 0"#.into()],
+        cwd:dir.path().to_owned(),env:vec![("PATH".into(),"/usr/bin:/bin".into())],
+        cols:80,rows:24,raw_log:None,ring_capacity:8192,
+    }).unwrap()
+    };
+    let a = spawn();
+    let b = spawn();
+    let timeout = Duration::from_secs(5);
+    let ar = a.subscribe_osc();
+    let br = b.subscribe_osc();
+    for (pty, rx) in [(&a, &ar), (&b, &br)] {
+        let terminal = pty.attach((80, 24)).unwrap();
+        terminal.write(b"start\n").unwrap();
+        let signal = rx.recv_timeout(timeout).unwrap();
+        assert_eq!(signal.code, 7501);
+        assert_eq!(signal.data, "state=blocked:kind=permission");
+        terminal.detach();
+        assert_eq!(pty.try_wait().unwrap(), None);
+    }
+    b.write(b"no\n").unwrap();
+    assert_eq!(br.recv_timeout(timeout).unwrap().data, "state=idle");
+    assert_eq!(b.wait(), Some(0));
+    assert_eq!(a.try_wait().unwrap(), None);
+    a.write(b"yes\n").unwrap();
+    assert_eq!(ar.recv_timeout(timeout).unwrap().data, "state=working");
+    assert_eq!(a.wait(), Some(0));
+}
+
+#[tokio::test]
+async fn idle_shutdown_acknowledges_and_closes_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    use serde_json::json;
+    let daemon = octryxd::start_daemon(DaemonConfig {
+        data_dir: tmp.path().to_owned(),
+        rebuild_projections: false,
+    })
+    .await
+    .unwrap();
+    let socket = daemon.socket_path().to_owned();
+    let mut rpc = RpcClient::connect(&socket).await;
+    assert_eq!(
+        rpc.call("system.stop_idle", json!({})).await["result"]["stopping"],
+        true
+    );
+    tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!socket.exists());
 }

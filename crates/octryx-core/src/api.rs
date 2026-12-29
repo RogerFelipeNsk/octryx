@@ -225,7 +225,7 @@ impl AgentTurnFailedPayload {
     #[must_use]
     pub fn warning_text(&self) -> String {
         if Self::claude_keychain_failure(&self.harness, &self.detail) {
-            return "Claude não conseguiu salvar o login no Chaves do macOS (Keychain). O sandbox pode bloquear a gravação mesmo com o chaveiro desbloqueado. Peça ao usuário para executar claude doctor e renovar o login com claude auth login fora do Octryx. Não repita /login na sessão bloqueada.".into();
+            return "Claude não conseguiu salvar o login no Chaves do macOS (Keychain). O sandbox pode bloquear a gravação mesmo com o chaveiro desbloqueado. Use Ctrl-] r no terminal do Claude ou execute claude auth login fora do Octryx. Consulte claude doctor se persistir. Não repita /login na sessão bloqueada. Para renovar antes de retomar o lead, use octryx claude --renew-login --resume ID_DA_RUN em terminal humano.".into();
         }
         if self.detail.is_empty() {
             format!("erro de API ({})", self.error)
@@ -932,6 +932,8 @@ pub struct AgentMessageDeliveredPayload {
 pub const METHOD_TASK_SIGNAL: &str = "task.signal";
 /// `task.resume`: reabre uma task bloqueada por ação humana.
 pub const METHOD_TASK_RESUME: &str = "task.resume";
+/// Encerra o daemon somente se estiver ocioso, sem interromper sessões.
+pub const METHOD_SYSTEM_STOP_IDLE: &str = "system.stop_idle";
 /// `system.stop_all`: kill switch (encerra todas as sessões do daemon).
 pub const METHOD_SYSTEM_STOP_ALL: &str = "system.stop_all";
 
@@ -1223,6 +1225,9 @@ pub struct RunPauseParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunResumeParams {
+    /// Argumentos transitórios do lead fornecidos pelo humano nesta retomada.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead_args: Vec<String>,
     /// Run pausada.
     pub run_id: RunId,
     /// Perfil do lead na retomada; pode ser outro harness (sem retomada nativa, só briefing).

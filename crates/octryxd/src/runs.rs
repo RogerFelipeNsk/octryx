@@ -118,6 +118,27 @@ pub(crate) struct RunRuntimeState {
 }
 
 impl RunRuntimeState {
+    fn require_paused(&self) -> Result<(), SessionError> {
+        let id = &self.run_id;
+        let message = match self.status {
+            RunStatus::Paused => return Ok(()),
+            RunStatus::Active => format!(
+                "run '{id}' já está ACTIVE. Use octryx attach --run {id} ou octryx attach {}. Para trocar de lead, use octryx pause {id} e aguarde PAUSED.",
+                self.lead_session_id
+            ),
+            RunStatus::Pausing => format!(
+                "run '{id}' em PAUSING. Aguarde a conclusão do checkpoint em octryx runs. Repita --resume {id} somente em PAUSED."
+            ),
+            RunStatus::Resuming => format!(
+                "run '{id}' em RESUMING. Aguarde ACTIVE em octryx runs e use octryx attach --run {id}."
+            ),
+            status => {
+                format!("run '{id}' está no estado {status:?}, esperado PAUSED para retomada")
+            }
+        };
+        Err(SessionError::InvalidParams(message))
+    }
+
     pub(crate) fn push_worker(&mut self, sid: SessionId) {
         if !self.worker_sessions.contains(&sid) {
             self.worker_sessions.push(sid.clone());
@@ -1519,6 +1540,97 @@ impl SessionService {
         Ok(list)
     }
 
+    fn phase(&self, id: &RunId, stage: &'static str) {
+        let mut phases = self.inner.phases.lock().expect("phases");
+        if stage.is_empty() {
+            phases.remove(id);
+        } else {
+            phases.insert(id.clone(), (stage, tokio::time::Instant::now()));
+        }
+    }
+
+    pub(crate) async fn progress_report(&self, id: &RunId) -> Result<Value, SessionError> {
+        let run = self.run_get(id).await?;
+        let phase = self.inner.phases.lock().expect("phases").get(id).copied();
+        Ok(
+            serde_json::json!({"status":run.status,"stage":phase.map(|p|p.0),"stage_seconds":phase.map(|p|p.1.elapsed().as_secs())}),
+        )
+    }
+
+    /// Apenas campos operacionais. Não encaminha briefing, comandos, tela ou detalhes de falhas.
+    pub(crate) async fn inspect_run(
+        &self,
+        core: &CoreService,
+        id: &RunId,
+    ) -> Result<Value, SessionError> {
+        self.ensure_runs_loaded().await?;
+        let run = self
+            .inner
+            .runs
+            .read()
+            .expect("runs")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| SessionError::RunNotFound(id.clone()))?;
+        let live = self.live_run_sessions(&run);
+        let mut sessions = Vec::new();
+        let mut tasks = Vec::new();
+        let mut submitted = 0usize;
+        let mut reviews = 0usize;
+        let mut blocks = 0usize;
+        let mut failures = Vec::new();
+        for sid in &run.all_sessions {
+            let Some(info) = self.inner.bus.get_session(sid).await? else {
+                continue;
+            };
+            let metrics = self.metrics(sid).await?;
+            sessions.push(serde_json::json!({"id":sid,"profile":info.profile,"role":info.role,"state":info.state,
+                "active_ms":metrics.active_ms,"attention_ms":metrics.state_durations_ms.get("needs_attention"),
+                "activity":metrics.timing.as_ref().map(|t|&t["activity"])}));
+        }
+        for task in collect_tasks_for_run(core, &*self.inner.bus, &run).await? {
+            if task.run_id.as_ref().is_some_and(|rid| rid != id) {
+                continue;
+            }
+            let owner = match &task.assignee {
+                Some(Participant::Agent(name)) => SessionId::new(name.clone())
+                    .ok()
+                    .map(|sid| self.resolve_latest_session_id(&sid)),
+                _ => None,
+            };
+            let orphan = run.status == RunStatus::Active
+                && task.status == TaskStatus::InProgress
+                && owner.as_ref().is_none_or(|sid| !live.contains(sid))
+                && !matches!(task.assignee, Some(Participant::Human));
+            tasks.push(serde_json::json!({"id":task.task_id,"status":task.status,"round":task.round,"orphan":orphan}));
+            for event in core.list_task_events(&task.task_id).await? {
+                match event.event_type.as_str() {
+                    "submitted" => submitted += 1,
+                    "approved" | "changes_requested" => reviews += 1,
+                    "blocked" => blocks += 1,
+                    _ => {}
+                }
+                if matches!(
+                    event.event_type.as_str(),
+                    "checks.failed"
+                        | "blocked"
+                        | "escalated"
+                        | "changes_requested"
+                        | "review.failed"
+                ) {
+                    failures.push((event.ts, task.task_id.clone(), event.event_type));
+                }
+            }
+        }
+        failures.sort_by_key(|e| std::cmp::Reverse(e.0));
+        failures.truncate(5);
+        Ok(
+            serde_json::json!({"run_id":id,"status":run.status,"lead":run.lead_session_id,
+            "checkpoint":run.manifest.is_some(),"sessions":sessions,"tasks":tasks,
+            "submissions":submitted,"reviews":reviews,"blocks":blocks,"recent_failures":failures}),
+        )
+    }
+
     /// `run.get`: detalhes de uma run pelo `run_id`.
     pub async fn run_get(&self, run_id: &RunId) -> Result<RunInfo, SessionError> {
         self.ensure_runs_loaded().await?;
@@ -1652,6 +1764,8 @@ impl SessionService {
                 .cloned()
                 .ok_or_else(|| SessionError::RunNotFound(run_id.clone()))?
         };
+        self.phase(&run_id, "preparação");
+        let phase_start = tokio::time::Instant::now();
         let pausing_at = self.inner.clock.now();
 
         let pausing_payload = RunPausingPayload {
@@ -1742,6 +1856,10 @@ impl SessionService {
             handoff_wait_entries.push(entry);
         }
 
+        self.phase(&run_id, "handoffs e revisões");
+        let wait_start = tokio::time::Instant::now();
+        let reviews = pending_reviews.len();
+        let mut grace_expired = false;
         if !handoff_wait_entries.is_empty() || !pending_reviews.is_empty() {
             let wait_fut = async {
                 let handoff_futs = handoff_wait_entries
@@ -1753,8 +1871,10 @@ impl SessionService {
                 join_all(handoff_futs).await;
                 join_all(review_futs).await;
             };
-            let _ = tokio::time::timeout(grace, wait_fut).await;
+            grace_expired = tokio::time::timeout(grace, wait_fut).await.is_err();
         }
+        self.phase(&run_id, "encerramento");
+        let stop_start = tokio::time::Instant::now();
 
         for job in pending_reviews {
             if !job.finished.load(Ordering::Acquire) {
@@ -1803,6 +1923,8 @@ impl SessionService {
         let mut worker_manifests: Vec<ManifestSession> = Vec::new();
         let mut session_tasks: Vec<TaskId> = Vec::new();
 
+        self.phase(&run_id, "checkpoint");
+        let checkpoint_start = tokio::time::Instant::now();
         for meta in captured {
             let entry_opt = self
                 .inner
@@ -1896,6 +2018,25 @@ impl SessionService {
         )
         .await?;
 
+        let timing = serde_json::json!({
+            "prepare_ms": (wait_start-phase_start).as_millis(),
+            "wait_ms": (stop_start-wait_start).as_millis(),
+            "stop_ms": (checkpoint_start-stop_start).as_millis(),
+            "checkpoint_ms":checkpoint_start.elapsed().as_millis(),
+            "handoffs":handoff_wait_entries.len(),"reviews":reviews,"grace_expired":grace_expired
+        });
+        if publish_run_event(
+            &*self.inner.bus,
+            &run_id,
+            "pause_timing",
+            paused_at,
+            &timing,
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("falha ao registrar tempos da pausa");
+        }
         let manifest = CheckpointManifest {
             run_id: run_id.clone(),
             paused_at,
@@ -1919,6 +2060,7 @@ impl SessionService {
             }
         }
 
+        self.phase(&run_id, "");
         Ok(())
     }
 
@@ -2336,12 +2478,7 @@ impl SessionService {
             let Some(run) = runs.get(&params.run_id) else {
                 return Err(SessionError::RunNotFound(params.run_id.clone()));
             };
-            if run.status != RunStatus::Paused {
-                return Err(SessionError::InvalidParams(format!(
-                    "run '{}' está no estado {:?}, esperado PAUSED para retomada",
-                    params.run_id, run.status
-                )));
-            }
+            run.require_paused()?;
             let Some(ref m) = run.manifest else {
                 return Err(SessionError::InvalidParams(format!(
                     "run '{}' não possui manifesto de checkpoint",
@@ -2411,16 +2548,12 @@ impl SessionService {
         {
             let mut runs = self.inner.runs.write().expect("runs rwlock poisoned");
             if let Some(run) = runs.get_mut(&params.run_id) {
-                if run.status != RunStatus::Paused {
-                    return Err(SessionError::InvalidParams(format!(
-                        "run '{}' está no estado {:?}, esperado PAUSED para retomada",
-                        params.run_id, run.status
-                    )));
-                }
+                run.require_paused()?;
                 run.status = RunStatus::Resuming;
             }
         }
 
+        self.phase(&params.run_id, "conferência dos worktrees");
         let mut spawned = Vec::new();
         let result = self
             .finish_resume(
@@ -2432,6 +2565,7 @@ impl SessionService {
                 &mut spawned,
             )
             .await;
+        self.phase(&run_snapshot.run_id, "");
         if result.is_err()
             && self
                 .inner
@@ -2499,10 +2633,11 @@ impl SessionService {
             CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
         let run_tasks = collect_tasks_for_run(&core, &*self.inner.bus, run_snapshot).await?;
 
+        self.phase(&params.run_id, "retomada do lead");
         // Decide retomada nativa vs briefing para o lead (K5).
         let lead_profile_cfg = &config.agents[&lead_profile];
         let lead_adapter = self.resolve_adapter_for_profile(&lead_profile, lead_profile_cfg)?;
-        let (lead_extra_args, lead_native_override, lead_is_native) = if lead_profile
+        let (native_args, lead_native_override, lead_is_native) = if lead_profile
             == manifest.lead.profile
             && let Some(ref native_id) = manifest.lead.native_session_id
             && let Some(r_args) = lead_adapter.resume_args(native_id)
@@ -2512,6 +2647,9 @@ impl SessionService {
             (Vec::new(), None, false)
         };
 
+        // Opções globais antes do subcomando nativo (p.ex. codex --yolo resume ID).
+        let mut lead_extra_args = params.lead_args.clone();
+        lead_extra_args.extend(native_args);
         let new_lead_sid = SessionId::new(format!("sess-{}", Uuid::new_v4().simple()))
             .map_err(|err| SessionError::SpawnFailed(err.to_string()))?;
 
@@ -2535,6 +2673,7 @@ impl SessionService {
         }
 
         self.spawn_inner(
+            None,
             SessionSpawnParams {
                 profile: lead_profile.clone(),
                 role: SessionRole::Lead,
@@ -2562,6 +2701,7 @@ impl SessionService {
 
         let mut replaces = BTreeMap::new();
         replaces.insert(manifest.lead.session_id.clone(), new_lead_sid.clone());
+        self.phase(&params.run_id, "retomada dos workers");
         resumed_sessions.push(new_lead_sid.clone());
         let mut new_worker_sids = Vec::new();
         let mut task_to_worker: HashMap<TaskId, (SessionId, PathBuf)> = HashMap::new();
@@ -2595,6 +2735,19 @@ impl SessionService {
             let worker_profile_cfg = &worker_cfg.agents[&ws.profile];
             let worker_adapter =
                 self.resolve_adapter_for_profile(&ws.profile, worker_profile_cfg)?;
+            // O manifesto preserva o worktree de quem já tinha saído. Não iniciar
+            // outro processo para assumir silenciosamente a tarefa interrompida.
+            if worker_adapter.id() == "kiro"
+                && ws.last_state.is_exited()
+                && ws.task_id.as_ref().is_some_and(|id| {
+                    run_tasks.iter().any(|t| {
+                        &t.task_id == id
+                            && matches!(t.status, TaskStatus::InProgress | TaskStatus::Blocked)
+                    })
+                })
+            {
+                continue;
+            }
             let (worker_extra_args, worker_native_override, worker_is_native) =
                 if let Some(ref native_id) = ws.native_session_id
                     && let Some(r_args) = worker_adapter.resume_args(native_id)
@@ -2630,6 +2783,7 @@ impl SessionService {
             }
 
             self.spawn_inner(
+                None,
                 SessionSpawnParams {
                     profile: ws.profile.clone(),
                     role: SessionRole::Worker,
@@ -2718,6 +2872,12 @@ impl SessionService {
         }
         self.notify_run_close_approved_reevaluate(&params.run_id);
 
+        for task in &run_tasks {
+            if !task_to_worker.contains_key(&task.task_id) {
+                self.reconcile_missing_kiro(&core, task, &new_lead_sid)
+                    .await;
+            }
+        }
         // Retoma watchdogs e reexecuta checks/revisões cancelados durante a pausa.
         self.resume_pending_cycles_and_watchdogs(
             &core,

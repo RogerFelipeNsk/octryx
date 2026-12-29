@@ -17,6 +17,8 @@ pub enum PrefixAction {
     HideOverlay,
     /// `Ctrl-] p`: pausa a run (launcher).
     PauseRun,
+    /// Solicita login no Claude pelo terminal humano, sem enviar bytes ao agente.
+    RenewClaude,
     /// `Ctrl-] a`: mostra o pedido de aprovação mais antigo.
     ShowApproval,
     /// Resposta `y`/`n` no overlay de aprovação.
@@ -91,6 +93,9 @@ impl PrefixMachine {
                     } else if byte == b'l' || byte == b'L' {
                         self.mode = Mode::OverlayList;
                         actions.push(PrefixAction::ShowList);
+                    } else if byte == b'r' || byte == b'R' {
+                        self.mode = Mode::Passthrough;
+                        actions.push(PrefixAction::RenewClaude);
                     } else if byte == b'p' || byte == b'P' {
                         self.mode = Mode::Passthrough;
                         actions.push(PrefixAction::PauseRun);
@@ -239,6 +244,14 @@ mod tests {
                 PrefixAction::Forward(vec![0x1d, b'c']),
             ]
         );
+    }
+
+    #[test]
+    fn renew_login_is_a_local_keyboard_action() {
+        let mut sm = PrefixMachine::new(0x1d);
+        assert!(sm.handle_bytes(&[0x1d]).is_empty());
+        assert_eq!(sm.handle_bytes(b"r"), [PrefixAction::RenewClaude]);
+        assert_eq!(sm.handle_bytes(b"r"), [PrefixAction::Forward(vec![b'r'])]);
     }
 
     #[test]

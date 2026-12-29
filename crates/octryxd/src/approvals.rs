@@ -280,6 +280,14 @@ impl ApprovalQueue {
     }
 
     /// Há pedido aberto da sessão, esperando o humano.
+    pub(crate) fn has_pending_requests(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .expect("approval queue")
+            .pending
+            .is_empty()
+    }
     pub(crate) fn has_open(&self, session_id: &SessionId) -> bool {
         let state = self.state.lock().expect("approval queue mutex poisoned");
         state

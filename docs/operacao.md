@@ -18,7 +18,7 @@ octryx --json update --check
 Se o daemon estiver ativo, consulte `octryx status`, `octryx sessions` e `octryx runs`. O campo `version` de `status` identifica o processo em memória. Ele pode ser mais antigo que o executável no disco.
 
 1. Pause cada execução que precisa continuar com `octryx pause RUN_ID`. Confira o estado em `octryx runs --all`.
-2. Se o daemon continuar ativo, use `octryx stop --all` **somente quando for seguro encerrar todas as sessões restantes**. Se o atualizador informar que a troca foi adiada, aguarde o encerramento. Preserve os arquivos de bloqueio.
+2. Na versão 0.6.0, se o daemon continuar ativo, use `octryx stop --all` **somente quando for seguro encerrar todas as sessões restantes**. Mesmo sem sessões, o daemon segura o bloqueio até encerrar. Se a troca foi adiada, confira o encerramento do processo antes de repetir a operação. Preserve os arquivos de bloqueio.
 3. Execute `octryx update` com o mesmo diretório de dados do daemon. Para um diretório personalizado, use `octryx --data-dir "$DIR" update` e mantenha essa opção nos demais comandos.
 4. Confira as duas versões no disco e repita `octryx --json update --check`. Com a versão estável mais recente, o campo `available` será `false`. Depois de iniciar o próximo lead, confira `octryx status`.
 
@@ -49,11 +49,86 @@ Para uma entrega coordenada, confira `pr`, `head` e `target` de cada projeto na 
 
 ## Diagnosticar permissões
 
-Na versão 0.6.0, execute `octryx doctor permissions` ou `octryx --json doctor permissions` com o daemon correspondente ativo. O relatório conta sinais nas últimas 2.000 posições do log global. Um pedido pode aparecer em mais de uma etapa. Um erro nos checks pode indicar falta de acesso ao Git ou ao sistema de arquivos. Confirme a causa antes de alterar o sandbox.
+Desde a versão 0.6.0, execute `octryx doctor permissions` ou `octryx --json doctor permissions` com o daemon correspondente ativo. O relatório conta sinais nas últimas 2.000 posições do log global. Um pedido pode aparecer em mais de uma etapa. Um erro nos checks pode indicar falta de acesso ao Git ou ao sistema de arquivos. Confirme a causa antes de alterar o sandbox.
 
 - Para pedidos do Octryx, abra `octryx approvals` ou use `Ctrl-] a`. O lead recebe o ID do pedido de ferramenta do worker. O prazo padrão passa de 120 para 300 segundos. Ao expirar, o hook recusa a ação e o pedido continua aberto para decisão humana. Em configurações explícitas, inclua `approval.requested` em `[notify] on`. Na 0.5.0, esses ajustes podem ser feitos manualmente para novas execuções.
 - Para um menu nativo do Kiro, confira o terminal da sessão. Se a ferramenta recusar escrita fora do escopo, use o worktree ou o caminho absoluto fornecido por `printenv TMPDIR`. O daemon limpa a pasta temporária do worker no encerramento normal. Evite remoção recursiva manual.
 - Se o Claude informar que não conseguiu salvar o login no Chaves do macOS, execute `claude doctor` fora do Octryx em uma pasta confiável. O Seatbelt pode bloquear a gravação mesmo com o chaveiro desbloqueado. `claude auth status` confirma o login, mas não testa a gravação. Renove o login fora do sandbox com `claude auth login` e teste uma mensagem no Claude direto antes de repetir no Octryx. Se voltar a falhar apenas no lead protegido, evite repetir `/login` ali. Use outro lead ou continue no Claude direto. O comando `octryx claude --no-sandbox` inicia outro lead sem a proteção do sistema operacional e exige aceitar esse risco. Preserve as proteções do chaveiro e nunca envie credenciais ao agente. Veja o [guia de recuperação do Claude](https://code.claude.com/docs/en/troubleshoot-install) antes de sair da conta, pois o logout também remove segredos de plugins e logins MCP.
+
+## Continuar uma execução
+
+Na pasta do projeto, escolha um dos comandos abaixo.
+
+```sh
+octryx continue
+octryx continue --with codex --yolo
+octryx continue ID_DA_RUN --with agy --dangerously-skip-permissions
+octryx runs inspect ID_DA_RUN
+octryx doctor runtime
+octryx --json doctor --no-harness-exec runtime
+```
+
+Se houver várias runs, escolha pelo número no terminal ou informe o ID antes de `--with`. Sem terminal, o ID é obrigatório nesse caso. Uma run ativa com o mesmo perfil e sem opções abre o lead existente. Durante a pausa ou retomada, o cliente acompanha a transição. Trocar de perfil ou fornecer opções em uma run ativa solicita uma pausa e reinicia a equipe pelo checkpoint. Se o novo cliente falhar, consulte o estado antes de repetir.
+
+As opções após o perfil valem só para a nova inicialização do lead. Os dois exemplos reduzem proteções nativas. O sandbox da run e a política dos workers permanecem como estavam. A troca de cliente recupera o worktree e o briefing. A conversa nativa só pode voltar com o perfil compatível e o identificador disponível.
+
+Use `--json runs inspect ID_DA_RUN` para conferir tempos, tarefas sem worker, revisões e falhas recentes. No Kiro, `terminal_wait` indica atenção no terminal, `approval_wait` indica aprovação pendente naquele instante e `no_signal` indica ausência de sinal. Compare a idade da última saída PTY e do último estágio. A causa de uma espera no provedor pode continuar desconhecida.
+
+O diagnóstico consulta versões e o estado do login Claude. A opção `--no-harness-exec` evita executar os clientes. O resultado nulo indica dado indisponível. Um login válido fora do sandbox não comprova que uma renovação dentro dele terá acesso ao Chaves.
+
+## Reconexão e atualização
+
+A partir da 0.7.0, use `octryx attach --run ID_DA_RUN` para resolver o lead vivo de uma execução ativa. O comando falha se o lead já saiu. Não cria outra sessão. Em `PAUSING`, aguarde o checkpoint. Em `RESUMING`, aguarde `ACTIVE`. Somente `PAUSED` admite `--resume`. A conexão pelo ID de sessão continua disponível.
+
+Antes da troca de versão, consulte `octryx --json update --check`. A chave `daemon_lock` indica o bloqueio no diretório de dados e `binary_lock` indica o bloqueio do executável, inclusive por daemon com outro diretório de dados. Um valor nulo significa que a sondagem não foi conclusiva. Um valor falso vale apenas naquele instante. O instalador sempre adquire os locks exclusivos antes da troca. Não apague os arquivos de lock.
+
+Quando o CLI e o daemon já incluem a operação `system.stop_idle`, a troca solicita o encerramento do daemon ocioso dessa instalação no diretório de dados selecionado. A solicitação exige um chamador humano e é recusada durante outras chamadas em processamento, runs ativas ou em transição, sessões vivas, revisões, checks ou aprovações pendentes. O daemon fecha a admissão de novas chamadas antes de liberar os locks. Se outro daemon usar o mesmo executável, a troca continua bloqueada. A atualização não envia sinais a processos e não chama a parada global.
+
+A partir do atualizador 0.7.0, a preparação do pacote antecede a parada ociosa. Após a troca, o próximo lançamento verifica a versão do daemon, os perfis e as referências Git de checkpoints pausados. Uma pendência gera aviso e nova tentativa no lançamento seguinte. A atualização feita pelo binário antigo segue as regras daquela versão.
+
+### Recuperar o Claude após falha no Chaves
+
+Com o novo CLI, se o Claude ainda estiver aberto, use **Ctrl-]** seguido de **r** no launcher ou no `octryx attach`. Se configurou outro prefixo, use-o no lugar de Ctrl-]. Digite `renovar` e Enter para confirmar, ou apenas Enter para cancelar. O terminal local executa `claude auth login` em uma pasta temporária e verifica `claude auth status --json`. As respostas de autenticação ficam no terminal humano. A conexão com o PTY permanece aberta. Quando o login for confirmado, reenvie a mensagem. Não há reenvio automático de comandos. Se o cliente já tiver saído, aguarde a pausa e siga o procedimento abaixo.
+
+**Limite verificado no macOS.** Um teste com o perfil Seatbelt de lead Claude, HOME fictício e chaveiro descartável leu o item sintético, recebeu `Operation not permitted` na atualização e leu o novo valor depois da gravação externa. Isso comprova a restrição no teste. O aviso do cliente sozinho não identifica a causa de todas as ocorrências. A política permanece inalterada. Autorizar gravação na pasta de chaveiros compartilhada alcançaria outros itens e processos. A renovação assistida continua exigindo o operador.
+
+Para repetir em um Mac autenticado, em um checkout fora de diretórios temporários liberados, execute `cargo test -p octryx-adapters --lib claude_lead_keychain_read_and_refresh_are_distinct -- --ignored`. O teste cria e apaga o próprio chaveiro, sem consultar as credenciais do Claude.
+
+Em um terminal humano, na pasta do projeto, consulte `octryx runs --all`. Com a run ativa e o lead acessível, use `octryx attach --run ID_DA_RUN`. Se uma sessão aberta precisar apenas de login, execute `claude auth login` em outro terminal e tente novamente na sessão protegida. Para renovar e retomar uma run já em pausa, use uma única vez o comando abaixo com o novo CLI.
+
+```sh
+octryx claude --renew-login --resume ID_DA_RUN
+```
+
+A retomada com ID aguarda a conclusão de `PAUSING` por até 180 segundos, informa o tempo de espera a cada 15 segundos e aceita interrupção com Ctrl-C. A espera é do cliente. Interrompê-la não cancela a pausa do daemon. Se a run mudar para `ACTIVE` ou `RESUMING`, o comando orienta a conexão existente. Sem ID, `--resume` continua escolhendo a run já pausada mais recente da pasta.
+
+A opção explícita `--renew-login` executa apenas `claude auth login` e `claude auth status --json` em diretório temporário fora do projeto. O usuário conclui o login diretamente no Claude. O Octryx verifica o campo `loggedIn` e não imprime a resposta de autenticação. Se falhar, a retomada não é enviada. Use o Claude do seu PATH habitual. A opção rejeita `--no-sandbox`, argumentos adicionais e chamadas com token de sessão do Octryx. A proteção do lead continua ativa. O status confirmado não garante que o Chaves aceitará a próxima renovação dentro do sandbox.
+
+O evento `runs.<run>.pause_timing` registra as durações monotônicas em milissegundos da preparação, espera por handoffs e revisões, encerramento e criação dos checkpoints. Também informa quantos handoffs e revisões foram aguardados e se o período de tolerância venceu. É emitido no fim da preparação do manifesto. Não contém o texto dos handoffs.
+
+## Continuidade do Kiro em desenvolvimento
+
+Uma pausa entre decisões de ferramentas pode incluir trabalho real. Enquanto há um turno em andamento, o silêncio e o redesenho de um prompt antigo não bastam para marcar o worker como ocioso. Após 120 segundos em `busy` sem saída do PTY ou hook, o lead recebe um aviso por período de silêncio, salvo se houver aprovação aberta no Octryx. O aviso não concede acesso nem transfere a tarefa.
+
+Quando o Kiro exibe o menu de permissão ou sinaliza a espera por OSC 7501, o lead recebe o saldo da rodada e o comando para anexar o terminal. Somente o humano responde. O runtime desconta essa espera dos relógios de execução e limita a espera humana acumulada a 24 horas por sessão. A expiração bloqueia a tarefa sem conceder permissão. Fechar o menu não comprova que o usuário autorizou a operação.
+
+O watchdog verifica também um prazo absoluto enquanto a tarefa Kiro está em andamento. Ele soma 24 horas ao menor limite total configurado em minutos na tarefa e nas regras do projeto. A contagem começa no início da tarefa ou na última retomada humana da tarefa. Pausas da run contam nesse teto, mesmo quando descontadas do tempo de execução. Uma run que atravessar o teto pausada pode ter a tarefa bloqueada ao retomar. Reiniciar uma sessão não renova o prazo. A verificação também ocorre ao processar progresso e submissão.
+
+Ao sair normalmente, o worker passa pela verificação de commits pendentes. O fluxo de submissão mantém os checks e a revisão. Se faltar uma entrega ou houver feedback para um worker encerrado, o lead recebe a branch e a orientação de recuperação. Confira a branch, o worktree e o feedback. Para autorizar a retomada, execute `octryx task resume ID_DA_TASK`. Reatribua somente com autorização. Reaproveitar arquivos não recupera por si só a conversa nativa.
+
+Ao retomar uma run, o manifesto pode incluir um Kiro que já havia saído com tarefa em andamento ou bloqueada. O Octryx preserva o worktree sem iniciar outro processo para essa tarefa. Quando a projeção confirma o dono encerrado e a tarefa continua em andamento, o runtime tenta bloqueá-la e avisar o lead atual. Se a branch não puder ser lida, o aviso informa essa lacuna.
+
+Cada alerta de silêncio ao lead também tenta registrar um evento `kiro_silence`. O resumo guarda tempo decorrido, idade da saída do PTY, última etapa registrada, idade da etapa e motivo de retry quando conhecido. Não há sinal confiável de retry no CLI atual. Confira o resumo antes de atribuir atraso ao provedor.
+
+Para inspecionar as últimas 256 marcas de uma sessão Kiro, use o filtro abaixo. A janela é volátil e fica no daemon que acompanhou a sessão.
+
+```sh
+octryx --json sessions metrics ID_DA_SESSAO | jq '.timing'
+```
+
+Cada marca contém milissegundos desde a criação da sessão no relógio monotônico, um número local da chamada e a etapa. O número zero indica um sinal fora da chamada. Compare `hook_enter`, `supervisor_reply`, a decisão, `hook_exit`, `rpc_ready` e `response_sent` na mesma chamada. O envio confirma a escrita no socket. O cliente pode ainda não ter consumido a resposta. `pre_tool` e `post_tool` delimitam callbacks quando disponíveis. Não associe automaticamente ferramentas paralelas. `last_pty_ms` marca a última leitura do PTY. `events_wait` indica espera explícita. `retry_reason` nulo significa que o cliente não informou o motivo. A janela não contém argumentos, prompts, tela, resultados ou identificadores nativos.
+
+Veja a [investigação com PTYs simulados](kiro-continuity.md).
 
 ## Distribuir trabalho e acompanhar consumo
 
@@ -81,6 +156,8 @@ O daemon considera o menor saldo aplicável entre execução, perfil e conta do 
 
 ## Retomar uma execução
 
+Se a execução estiver `ACTIVE`, use `octryx runs --json` para localizar o `lead_session_id` atual e `octryx attach ID_DA_SESSAO` para reconectar. Esse ID pode mudar a cada retomada. Para trocar de lead, execute `octryx pause ID_DA_RUN`, aguarde `PAUSED` e então use `octryx codex --resume ID_DA_RUN`. A troca de cliente usa o briefing e não transfere a conversa nativa.
+
 1. Na pausa, o agente grava `.octryx/handoff.md` e chama `handoff_done` com esse caminho. Guarde decisões, trabalho pendente e testes. Exclua credenciais e transcrições.
 2. No diretório do projeto, consulte `octryx runs --all` e execute `octryx codex --resume RUN_ID`, substituindo o perfil e o identificador conforme necessário. Após uma queda, procure a execução pausada com motivo `daemon_crash`.
 3. O lead consulta a ferramenta MCP `status(summary=true, offset=0)`. Siga `next_offset` enquanto houver outra página. Confira tarefa, rodada, commit, resultado e contagem de checks, bloqueios e `next_action`. Se `incomplete_history` estiver ativo, peça validação humana antes de repetir ações.
@@ -100,3 +177,16 @@ O daemon registra a retomada e transfere as mensagens pendentes na mesma transa�
 Use `octryx end RUN_ID` quando o trabalho terminar. O encerramento avalia a remoção das worktrees da execução. A limpeza automática exige entrega aprovada, worker original encerrado e commit já integrado à base principal. Arquivos locais, inclusive artefatos ignorados, podem impedir a remoção.
 
 Antes de uma limpeza manual, atualize as referências Git do projeto e consulte `octryx clean --json`. Revise os motivos de retenção e execute `octryx clean --apply` para confirmar a remoção dos itens elegíveis. Um squash pode impedir a comprovação de ancestralidade. Consulte as [regras de limpeza](../README.md#cleaning-old-worktrees).
+
+## Interrupções e notificações
+
+Consulte `octryx approvals` ou use Ctrl-] seguido de a para pedidos do daemon. Se a lista estiver vazia e uma sessão estiver em `needs_attention`, consulte `octryx sessions` e abra `octryx attach ID_DA_SESSÃO`. O cliente pode exigir uma resposta no próprio terminal. A expiração da espera do hook permite que o pedido continue pendente. Uma autorização posterior pode ser consumida na tentativa seguinte.
+
+Para receber apenas alertas que podem exigir intervenção, ajuste a seção existente no TOML do projeto antes de iniciar a equipe.
+
+```toml
+[notify]
+on = ["needs_attention", "approval.requested", "blocked", "escalated", "hook_failure", "reviewer_unavailable"]
+```
+
+Veja também a [proposta da central de execução](central.md).

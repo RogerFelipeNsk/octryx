@@ -5,7 +5,9 @@
 //! inicia o PTY com ambiente filtrado (`env_allow` + `SHELL`), dispara `on_screen` / `on_silence`
 //! por temporizadores sem polling (G5) e publica `agents.<id>.*` com deduplicação por estado (G6).
 
+mod continuity;
 mod delivery;
+mod timing;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, Permissions};
@@ -146,6 +148,8 @@ fn write_trust_records(path: &Path, records: &[PersistedTrustEntry]) -> std::io:
 /// Métricas por sessão derivadas dos eventos `agents.<id>.*` (D25).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Value>,
     pub run_id: Option<RunId>,
     pub profile: String,
     pub client: String,
@@ -250,6 +254,9 @@ pub(crate) struct ActiveCycleJob {
 }
 
 pub(crate) struct SessionEntry {
+    timing: Mutex<timing::Timing>,
+    assignment: Option<tokio::sync::watch::Receiver<bool>>,
+    submitting: tokio::sync::Mutex<()>,
     pub(crate) workspace: Option<octryx_core::workspace::Workspace>,
     pub(crate) function: Option<String>,
     pub(crate) flow_patch: tokio::sync::Mutex<Option<crate::github::Patch>>,
@@ -310,6 +317,18 @@ pub(crate) struct SessionEntry {
     pub(crate) handoff_notify: Arc<Notify>,
     pub(crate) exited: Mutex<bool>,
     pub(crate) completed: Arc<Notify>,
+}
+
+async fn wait_assignment(
+    ready: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(), SessionError> {
+    if let Some(mut ready) = ready {
+        ready
+            .wait_for(|assigned| *assigned)
+            .await
+            .map_err(|_| SessionError::Forbidden("atribuição do worker interrompida".into()))?;
+    }
+    Ok(())
 }
 
 impl SessionEntry {
@@ -499,6 +518,7 @@ impl SessionObserver for DaemonSessionObserver {
             .get(session_id)
             .cloned();
         if let Some(entry) = entry {
+            entry.mark("pty");
             let _ = entry.cmd_tx.send(SessionSignal::Output(bytes.to_vec()));
         }
     }
@@ -550,6 +570,7 @@ pub(crate) struct SessionServiceInner {
     pub(crate) entries: Arc<RwLock<HashMap<SessionId, Arc<SessionEntry>>>>,
     pub(crate) token_index: Arc<RwLock<HashMap<String, SessionId>>>,
     pub(crate) run_workers: RwLock<HashMap<SessionId, Vec<SessionId>>>,
+    pub(crate) phases: Mutex<HashMap<RunId, (&'static str, Instant)>>,
     pub(crate) runs: RwLock<HashMap<RunId, RunRuntimeState>>,
     avisos_politica: Mutex<std::collections::HashSet<(RunId, u64)>>,
     pub(crate) session_redirects: RwLock<HashMap<SessionId, SessionId>>,
@@ -681,6 +702,7 @@ impl SessionService {
                 entries,
                 token_index: Arc::new(RwLock::new(HashMap::new())),
                 run_workers: RwLock::new(HashMap::new()),
+                phases: Mutex::default(),
                 runs: RwLock::new(HashMap::new()),
                 avisos_politica: Mutex::new(std::collections::HashSet::new()),
                 session_redirects: RwLock::new(HashMap::new()),
@@ -939,8 +961,10 @@ impl SessionService {
         &self,
         params: SessionSpawnParams,
     ) -> Result<SessionSpawnResult, SessionError> {
-        self.spawn_inner(params, None, None, None, None, None, None, None, None, None)
-            .await
+        self.spawn_inner(
+            None, params, None, None, None, None, None, None, None, None, None,
+        )
+        .await
     }
 
     /// Sobe uma sessão injetando um `StateDetector` customizado (usado em testes do daemon).
@@ -951,6 +975,7 @@ impl SessionService {
         detector: Box<dyn StateDetector>,
     ) -> Result<SessionSpawnResult, SessionError> {
         self.spawn_inner(
+            None,
             params,
             None,
             Some(detector),
@@ -974,6 +999,7 @@ impl SessionService {
         detector: Option<Box<dyn StateDetector>>,
     ) -> Result<SessionSpawnResult, SessionError> {
         self.spawn_inner(
+            None,
             params,
             None,
             detector,
@@ -996,6 +1022,7 @@ impl SessionService {
         adapter: Box<dyn Adapter + Send + Sync>,
     ) -> Result<SessionSpawnResult, SessionError> {
         self.spawn_inner(
+            None,
             params,
             Some(adapter),
             None,
@@ -1013,6 +1040,7 @@ impl SessionService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_inner(
         &self,
+        assignment: Option<tokio::sync::watch::Receiver<bool>>,
         params: SessionSpawnParams,
         adapter_override: Option<Box<dyn Adapter + Send + Sync>>,
         detector_override: Option<Box<dyn StateDetector>>,
@@ -1697,6 +1725,9 @@ impl SessionService {
             empty_waits: Default::default(),
             recent_acks: Default::default(),
             pending_lead_questions: Mutex::new(Vec::new()),
+            timing: Mutex::default(),
+            assignment,
+            submitting: tokio::sync::Mutex::new(()),
             auto_submit_in_progress: Arc::new(AtomicU64::new(0)),
             next_waiter_id: AtomicU64::new(1),
             cmd_tx,
@@ -2378,7 +2409,16 @@ impl SessionService {
                 }
             }
         }
+        let timing = self
+            .inner
+            .entries
+            .read()
+            .expect("entries")
+            .get(session_id)
+            .filter(|e| e.adapter.id() == "kiro")
+            .map(|e| e.timing.lock().expect("timing").snapshot());
         Ok(SessionMetrics {
+            timing,
             run_id,
             profile: info.profile,
             client: info.adapter,
@@ -2532,6 +2572,40 @@ impl SessionService {
             handle.abort();
             let _ = handle.await;
         }
+    }
+
+    pub(crate) fn idle_for_update(&self) -> bool {
+        if self
+            .inner
+            .runs
+            .read()
+            .expect("runs")
+            .values()
+            .any(|run| !matches!(run.status, RunStatus::Paused | RunStatus::Ended))
+        {
+            return false;
+        }
+        if self
+            .inner
+            .entries
+            .read()
+            .expect("entries")
+            .values()
+            .any(|e| !e.is_exited())
+        {
+            return false;
+        }
+        if self
+            .inner
+            .cycle_jobs
+            .lock()
+            .expect("jobs")
+            .iter()
+            .any(|job| !job.handle.is_finished())
+        {
+            return false;
+        }
+        !self.inner.approvals.has_pending_requests()
     }
 
     /// Kill switch (`system.stop_all`): encerra todas as sessões e subprocessos sem órfãos,
@@ -2889,6 +2963,12 @@ impl SessionService {
         let event = parse_hook(&params.harness, &params.event, &payload_bytes)
             .map_err(|err| SessionError::InvalidParams(err.to_string()))?;
         let is_pre_tool_use = event.name == "PreToolUse";
+        match event.name.as_str() {
+            "PreToolUse" => entry.mark("pre_tool"),
+            "PostToolUse" => entry.mark("post_tool"),
+            "Stop" => entry.mark("turn_stop"),
+            _ => {}
+        }
         if event.name == "UserPromptSubmit" {
             self.note_prompt_submitted(&entry);
         }
@@ -2907,6 +2987,7 @@ impl SessionService {
             .await
             .map_err(|_| SessionError::Exited(session_id.clone()))?;
 
+        entry.mark("supervisor_reply");
         let mut allowed_file_tool = None;
         let decision = if is_pre_tool_use {
             let (_raw_cmd_preview, hook_workdir) =
@@ -2987,6 +3068,11 @@ impl SessionService {
                 decision_payload.decision = stop;
                 stopped = true;
             }
+            entry.mark(match decision_payload.decision.action {
+                HookAction::Ask => "approval_wait",
+                HookAction::Deny => "deny",
+                HookAction::Allow => "allow",
+            });
             publish_agent_event(
                 &*self.inner.bus,
                 &session_id,
@@ -3096,6 +3182,7 @@ impl SessionService {
                 .send(SessionSignal::FileToolAllowed(tool, hook_generation));
         }
 
+        entry.mark("hook_exit");
         Ok(HookReportResult {
             session_id,
             state_change,
@@ -3631,8 +3718,12 @@ impl SessionService {
             no_sandbox: false,
         };
 
+        // O PTY já pode executar o post-commit enquanto persistimos a atribuição.
+        // Esta barreira é exclusiva do worker. Desistir do spawn fecha o canal.
+        let (assigned, ready) = tokio::sync::watch::channel(params.task_id.is_none());
         if let Err(err) = self
             .spawn_inner(
+                Some(ready),
                 spawn_params,
                 None,
                 None,
@@ -3662,6 +3753,7 @@ impl SessionService {
                     .reassign_task_from(tid.clone(), from, assignee, requester, base_commit)
                     .await
                 {
+                    drop(assigned);
                     let _ = self.kill(&worker_session_id, Some(200)).await;
                     if let Some(repo_root) = created_worktree.as_deref() {
                         remove_failed_worktree(
@@ -3678,6 +3770,7 @@ impl SessionService {
                     .assign_task_from(tid.clone(), assignee, requester, base_commit)
                     .await
                 {
+                    drop(assigned);
                     let _ = self.kill(&worker_session_id, Some(200)).await;
                     if let Some(repo_root) = created_worktree.as_deref() {
                         remove_failed_worktree(
@@ -3690,6 +3783,7 @@ impl SessionService {
                     return Err(err.into());
                 }
                 if let Err(err) = core.start_task(tid.clone(), None).await {
+                    drop(assigned);
                     let _ = self.kill(&worker_session_id, Some(200)).await;
                     if let Some(repo_root) = created_worktree.as_deref() {
                         remove_failed_worktree(
@@ -3702,6 +3796,7 @@ impl SessionService {
                     return Err(err.into());
                 }
             }
+            assigned.send_replace(true);
             let cfg = crate::runs::aplicar_config_protegida(
                 load_session_config(&worktree_path, Some(&lead_workdir))?,
                 &lead_entry.config_protegida,
@@ -3798,6 +3893,12 @@ impl SessionService {
                 TaskSignal::Progress { .. } | TaskSignal::Blocked { .. } => tools::REPORT_PROGRESS,
             })?;
         }
+        wait_assignment(entry.assignment.clone()).await?;
+        let _submit = if matches!(params.signal, TaskSignal::Submitted { .. }) {
+            Some(entry.submitting.lock().await)
+        } else {
+            None
+        };
         let task_id = {
             let guard = entry.info.lock().expect("session info mutex poisoned");
             guard.task_id.clone()
@@ -3882,14 +3983,28 @@ impl SessionService {
                 .last_activity_at
                 .lock()
                 .expect("last_activity_at mutex poisoned");
-            if let Some(action) = evaluate_in_progress_time(
-                now,
-                last_act,
-                &history,
-                &task_state,
-                contract,
-                &config.guardrails,
-            ) {
+            let absolute = (entry.adapter.id() == "kiro").then(|| {
+                continuity::absolute_deadline(
+                    &history,
+                    contract
+                        .limits
+                        .max_total_minutes
+                        .min(config.guardrails.max_total_minutes),
+                )
+            });
+            if let Some(action) = absolute
+                .and_then(|deadline| continuity::expired(now, deadline, task_state.round))
+                .or_else(|| {
+                    evaluate_in_progress_time(
+                        now,
+                        last_act,
+                        &history,
+                        &task_state,
+                        contract,
+                        &config.guardrails,
+                    )
+                })
+            {
                 let reason = self
                     .apply_in_progress_guardrail(&entry, &task_id, &config, action)
                     .await?;
@@ -4098,14 +4213,28 @@ impl SessionService {
                     .lock()
                     .expect("last_activity_at mutex poisoned");
 
-                if let Some(action) = evaluate_in_progress_time(
-                    now,
-                    last_act,
-                    &history,
-                    &state,
-                    contract,
-                    &cfg.guardrails,
-                ) {
+                let absolute = (entry.adapter.id() == "kiro").then(|| {
+                    continuity::absolute_deadline(
+                        &history,
+                        contract
+                            .limits
+                            .max_total_minutes
+                            .min(cfg.guardrails.max_total_minutes),
+                    )
+                });
+                if let Some(action) = absolute
+                    .and_then(|deadline| continuity::expired(now, deadline, state.round))
+                    .or_else(|| {
+                        evaluate_in_progress_time(
+                            now,
+                            last_act,
+                            &history,
+                            &state,
+                            contract,
+                            &cfg.guardrails,
+                        )
+                    })
+                {
                     let _ = sessions
                         .apply_in_progress_guardrail(&entry, &tid, &cfg, action)
                         .await;
@@ -4183,6 +4312,9 @@ impl SessionService {
                     Duration::ZERO
                 };
 
+                let wait_dur = absolute.map_or(wait_dur, |limit| {
+                    wait_dur.min((limit - now).to_std().unwrap_or_default())
+                });
                 let deadline = Instant::now() + wait_dur + Duration::from_millis(1);
                 tokio::select! {
                     changed = cancel_rx.changed() => {
@@ -5372,6 +5504,14 @@ async fn run_session_supervisor(
     let mut has_reached_idle = false;
     let mut auto_responses: u32 = 0;
     let mut last_output_at: Option<Instant> = None;
+    let kiro_worker = entry.role == SessionRole::Worker && entry.adapter.id() == "kiro";
+    let mut human = continuity::TerminalWait::default();
+    let mut quiet_deadline = None;
+    let mut quiet_reported = false;
+    let quiet_delay = weak_inner
+        .upgrade()
+        .and_then(|inner| *inner.attention_notice_override.read().ok()?)
+        .map_or(FILE_TOOL_NOTICE_AFTER, |v| v.1);
     let mut screen_deadline: Option<Instant> = None;
     let mut silence_deadline: Option<Instant> = None;
     let mut notify_deadline: Option<Instant> = None;
@@ -5415,10 +5555,21 @@ async fn run_session_supervisor(
     let mut delivered_after_approval: HashSet<EventId> = HashSet::new();
 
     let exit_code: Option<i32> = loop {
+        if kiro_worker {
+            human.observe(current_state, worker_task_id.as_ref(), &entry, &weak_inner);
+        }
+        if kiro_worker && current_state == SessionState::Busy {
+            if !quiet_reported {
+                quiet_deadline.get_or_insert_with(|| Instant::now() + quiet_delay);
+            }
+        } else {
+            quiet_deadline = None;
+            quiet_reported = false;
+        }
         if current_state != SessionState::Busy {
             file_tool_deadline = None;
         }
-        if current_state == SessionState::NeedsAttention && has_reached_idle {
+        if current_state == SessionState::NeedsAttention && (has_reached_idle || kiro_worker) {
             if attention_deadline.is_none() {
                 let timeout = weak_inner
                     .upgrade()
@@ -5486,6 +5637,7 @@ async fn run_session_supervisor(
             signal = cmd_rx.recv() => {
                 match signal {
                     Some(SessionSignal::Output(bytes)) => {
+                        quiet_deadline=None; quiet_reported=false;
                         let now = Instant::now();
                         last_output_at = Some(now);
                         screen_deadline = Some(now + SCREEN_DEBOUNCE);
@@ -5520,6 +5672,7 @@ async fn run_session_supervisor(
                         }
                     }
                     Some(SessionSignal::Osc(seq)) => {
+                        quiet_deadline=None; quiet_reported=false;
                         entry.note_activity(clock.now());
                         if let Some(change) = detector.on_osc(&seq)
                             && let Some(published) = apply_state_change(
@@ -5550,6 +5703,7 @@ async fn run_session_supervisor(
                         infer_handoff_if_idle(&entry, current_state);
                     }
                     Some(SessionSignal::Hook(hook_event, reply_tx)) => {
+                        quiet_deadline=None; quiet_reported=false;
                         hook_generation = hook_generation.wrapping_add(1);
                         if hook_event.name != "Stop" {
                             possible_background_command = false;
@@ -5636,7 +5790,7 @@ async fn run_session_supervisor(
                         }
                         let _ = reply_tx.send((published_change, hook_generation));
                     }
-                    Some(SessionSignal::FileToolAllowed(tool, generation)) if generation == hook_generation => {
+                    Some(SessionSignal::FileToolAllowed(tool, generation)) if generation == hook_generation && !kiro_worker => {
                         let delay = weak_inner.upgrade().and_then(|i| *i.attention_notice_override.read().ok()?).map_or(FILE_TOOL_NOTICE_AFTER, |v| v.1);
                         file_tool_deadline = Some((Instant::now() + delay, tool));
                     }
@@ -5932,6 +6086,34 @@ async fn run_session_supervisor(
                     }
                 }
             }
+            () = sleep_until_opt(human.deadline), if human.deadline.is_some() => {
+                human.expire(&entry);
+                if let (Some(inner),Some(tid))=(weak_inner.upgrade(),worker_task_id.as_ref()){
+                    let service=SessionService{inner};
+                    if service.block_if_owned(&entry,tid,"terminal_timeout").await {
+                        entry.set_end_reason_if_unset("terminal_timeout");
+                        let id=entry.id.clone();
+                        tokio::spawn(async move {let _=service.kill(&id,Some(200)).await;});
+                    }
+                }
+            }
+            () = sleep_until_opt(quiet_deadline), if quiet_deadline.is_some() => {
+                quiet_deadline=None;
+                quiet_reported=true;
+                if let Some(inner)=weak_inner.upgrade() {
+                    let svc=SessionService{inner};
+                    if svc.inner.approvals.has_open(&entry.id) {
+                        quiet_reported=false;
+                    } else if let Some(lead)=&entry.lead_session_id {
+                        entry.mark("no_signal");
+                        let snapshot=entry.timing.lock().expect("timing").silence_summary();
+                        if publish_agent_event(&*svc.inner.bus,&entry.id,"kiro_silence",worker_task_id.as_ref(),svc.inner.clock.now(),&snapshot).await.is_err() {
+                            tracing::warn!("falha ao registrar ausência de sinal do Kiro");
+                        }
+                        svc.publish_runtime_message(lead,worker_task_id.as_ref(),format!("Kiro {} em busy sem sinal do PTY ou hook há {} s. Sem confirmação de permissão, retry ou indisponibilidade do provedor. Consulte octryx sessions metrics {}. Aguarde decisão humana antes de trocar o worker.",entry.id,quiet_delay.as_secs(),entry.id)).await;
+                    }
+                }
+            }
             () = sleep_until_opt(attention_deadline), if attention_deadline.is_some() && !attention_notified => {
                 attention_notified = true;
                 // Quem já digitou no terminal viu o pedido: alguns harnesses só mudam de estado
@@ -5940,6 +6122,10 @@ async fn run_session_supervisor(
                 if current_state == SessionState::NeedsAttention && !answered {
                     let session = entry.id.to_string();
                     let body = format!("sessão {session} parada à espera de resposta no terminal, em geral um pedido de permissão do próprio harness; só o humano responde: `octryx attach {session}`");
+                    let body=if kiro_worker {
+                        let budget=human.budget(&entry,&weak_inner,worker_task_id.as_ref()).await;
+                        format!("Kiro aguarda resposta humana no terminal. {budget} Use octryx attach {session}.")
+                    }else{body};
                     send_attention_notice(&entry, &weak_inner, &body).await;
                 }
             }
@@ -6037,6 +6223,17 @@ async fn run_session_supervisor(
             }
         }
     };
+
+    human.finish(&entry);
+    if kiro_worker
+        && wait_assignment(entry.assignment.clone()).await.is_ok()
+        && let (Some(inner), Some(tid)) = (weak_inner.upgrade(), worker_task_id.as_ref())
+    {
+        let service = SessionService { inner };
+        service
+            .reconcile_kiro_exit(&entry, tid, &token, exit_code)
+            .await;
+    }
 
     // Processa saída da sessão: cleanup, trust cleanup, estado final, remoção de token e evento `exited`.
     if let Err(err) = cleanup(&entry.plan, &entry.spec) {
@@ -7390,6 +7587,21 @@ fn source_key(source: StateSource) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn early_signal_waits_only_for_its_worker_and_fails_closed_on_cancel() {
+        let (assign, ready) = tokio::sync::watch::channel(false);
+        let mut early = Box::pin(super::wait_assignment(Some(ready.clone())));
+        tokio::select! {biased; _=&mut early=>panic!("sinal antes da atribuição"), ()=tokio::task::yield_now()=>{}}
+        super::wait_assignment(None).await.unwrap();
+        let (abort, other) = tokio::sync::watch::channel(false);
+        drop(abort);
+        assert!(super::wait_assignment(Some(other)).await.is_err());
+        assign.send_replace(true);
+        drop(assign);
+        early.await.unwrap();
+        super::wait_assignment(Some(ready)).await.unwrap();
+    }
+
     use super::*;
     use octryx_bus::{SqliteBus, SystemClock};
     use octryx_core::SessionRole;
@@ -7819,6 +8031,7 @@ mod tests {
             let run = derive_run_id_for_lead(&SessionId::new(session).unwrap()).unwrap();
             service
                 .spawn_inner(
+                    None,
                     params,
                     None,
                     None,

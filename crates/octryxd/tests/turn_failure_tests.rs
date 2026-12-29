@@ -672,3 +672,392 @@ async fn worker_stop_failure_still_auto_submits_existing_commit() {
 
     daemon.shutdown().await.unwrap();
 }
+
+async fn kiro_exit_case(commit: bool, expire: bool, restart: bool) {
+    let (tmp, repo, tok_out, _, mut daemon) = setup(false).await;
+    let fake = repo.join("fake-kiro");
+    write_exec(
+        &fake,
+        r#"#!/bin/sh
+printf 'working'
+while [ ! -f ready ]; do sleep 0.04; done
+printf '\033]7501;state=bloc'
+sleep 0.04
+printf 'ked:kind=permission\007'
+while [ ! -f answer ]; do sleep 0.04; done
+printf '\033]7501;state=working\007'
+sleep 0.1
+exit 0
+"#,
+    );
+    let config = repo.join("octryx.toml");
+    let mut toml = fs::read_to_string(&config)
+        .unwrap()
+        .replace("worker_sandbox = \"none\"", "worker_sandbox = \"os\"");
+    toml.push_str(&format!(
+        "\n[agents.kiro]\ncommand=\"{}\"\nadapter=\"kiro\"\nenv_allow=[\"HOME\",\"PATH\"]\n",
+        fake.display()
+    ));
+    toml.push_str("\n[pause]\ngrace_seconds = 1\n");
+    fs::write(config, toml).unwrap();
+    daemon
+        .sessions()
+        .set_attention_notice_override(Duration::from_millis(100), Duration::from_secs(30));
+    let mut rpc = connect_rpc(daemon.socket_path()).await;
+    rpc.call("session.spawn",json!({"profile":"claude","role":"lead","workdir":repo,"session_id":"lead-k","env":{"HOME":tmp.path(),"TOK_OUT":tok_out,"PATH":std::env::var("PATH").unwrap()},"cols":80,"rows":24})).await;
+    let lead = wait_token(&tok_out).await;
+    rpc.call("agent.task_create",json!({"token":lead,"task":{"id":"TASK-K","goal":"test","acceptance":["ok"],"allowed_paths":["*"],"checks":["sleep 1 && exit 1"]}})).await;
+    let spawned = rpc
+        .call(
+            "agent.spawn",
+            json!({"token":lead,"profile":"kiro","task_id":"TASK-K"}),
+        )
+        .await;
+    let work = Path::new(spawned["worktree"].as_str().unwrap());
+    let id = TaskId::new("TASK-K").unwrap();
+    if commit {
+        fs::write(work.join("base"), "change").unwrap();
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "-qam",
+                    "test"
+                ])
+                .current_dir(work)
+                .env("HOME", tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let sid = SessionId::new(spawned["session_id"].as_str().unwrap()).unwrap();
+    let wait = async |expected| {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if daemon
+                    .bus()
+                    .get_session(&sid)
+                    .await
+                    .unwrap()
+                    .is_some_and(|s| s.state == expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    wait(octryx_core::SessionState::Busy).await;
+    // Aguarde o primeiro byte do PTY antes de simular um único intervalo de
+    // silêncio. O custo real de iniciar sh/sleep no runner não é sinal do Kiro.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let metrics = daemon.sessions().metrics(&sid).await.unwrap();
+            if metrics
+                .timing
+                .as_ref()
+                .is_some_and(|m| m["last_pty_ms"].is_number())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let silence = SubjectFilter::parse(&format!("agents.{sid}.kiro_silence")).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while daemon
+            .bus()
+            .list(&silence, Some(1), 10)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ausência de sinal deveria ser visível antes da permissão");
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    fs::write(work.join("ready"), "").unwrap();
+    wait(octryx_core::SessionState::NeedsAttention).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    if expire {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(86401)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if daemon
+                    .bus()
+                    .get_session(&sid)
+                    .await
+                    .unwrap()
+                    .is_some_and(|info| info.end_reason.as_deref() == Some("terminal_timeout"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    } else {
+        fs::write(work.join("answer"), "").unwrap();
+        wait(octryx_core::SessionState::Exited { code: Some(0) }).await;
+    }
+    if commit {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if daemon
+                    .bus()
+                    .get_task_state(&id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+                    == TaskStatus::Blocked
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("feedback não pode reabrir a rodada sem worker");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let msgs = daemon
+                    .bus()
+                    .list(&SubjectFilter::parse("msgs.lead-k").unwrap(), Some(1), 50)
+                    .await
+                    .unwrap();
+                if msgs.iter().any(|e| {
+                    e.event.payload["body"]
+                        .as_str()
+                        .is_some_and(|b| b.contains("sem worker ativo"))
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let state = daemon.bus().get_task_state(&id).await.unwrap().unwrap();
+    let messages = daemon
+        .bus()
+        .list(&SubjectFilter::parse("msgs.lead-k").unwrap(), Some(1), 50)
+        .await
+        .unwrap();
+    let count = |needle: &str| {
+        messages
+            .iter()
+            .filter(|e| {
+                e.event.payload["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains(needle))
+            })
+            .count()
+    };
+    let submitted = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse("tasks.TASK-K.submitted").unwrap(),
+            Some(1),
+            10,
+        )
+        .await
+        .unwrap()
+        .len();
+    assert!(work.join("base").exists());
+    if !commit {
+        assert_eq!(count("Branch octryx/"), 1);
+        rpc.call("task.resume", json!({"task_id":"TASK-K","reason":"human"}))
+            .await;
+        assert_eq!(
+            daemon
+                .bus()
+                .get_task_state(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::InProgress
+        );
+        assert_eq!(daemon.bus().list_sessions(false).await.unwrap().len(), 1);
+    }
+    let signals = daemon
+        .bus()
+        .list(
+            &SubjectFilter::parse(&format!("agents.{sid}.kiro_silence")).unwrap(),
+            Some(1),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(signals.len(), 1);
+    let snapshot = &signals[0].event.payload;
+    assert!(
+        snapshot["pty_age_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms >= 30_000)
+    );
+    assert!(snapshot["retry_reason"].is_null());
+    assert_eq!(snapshot.as_object().unwrap().len(), 5);
+    if !commit && !expire {
+        // A tarefa foi retomada pelo humano, mas nenhum worker foi escolhido.
+        // Uma nova retomada da run deve reconciliar a atribuição antiga.
+        rpc.call(
+            "run.pause",
+            json!({"run_id":"run-lead-k","reason":"user_pause"}),
+        )
+        .await;
+        let status = rpc
+            .call("run.progress", json!({"run_id":"run-lead-k"}))
+            .await;
+        assert_eq!(status["status"], "PAUSED");
+        let report = rpc
+            .call("run.inspect", json!({"run_id":"run-lead-k"}))
+            .await;
+        assert_eq!(report["checkpoint"], true);
+        assert!(
+            report["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == "TASK-K" && t["orphan"] == false)
+        );
+        assert!(!report.to_string().contains("sleep 1"));
+        let phases = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("runs.run-lead-k.pause_timing").unwrap(),
+                Some(1),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(phases.len(), 1);
+        let timing = &phases[0].event.payload;
+        for key in [
+            "prepare_ms",
+            "wait_ms",
+            "stop_ms",
+            "checkpoint_ms",
+            "handoffs",
+            "reviews",
+        ] {
+            assert!(timing[key].is_u64());
+        }
+        assert!(timing["grace_expired"].is_boolean());
+        assert_eq!(timing.as_object().unwrap().len(), 7);
+        if restart {
+            assert_eq!(
+                rpc.call("system.stop_idle", json!({})).await["stopping"],
+                true
+            );
+            drop(rpc);
+            tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            daemon = start_daemon(DaemonConfig {
+                data_dir: tmp.path().join("data"),
+                rebuild_projections: true,
+            })
+            .await
+            .unwrap();
+            let fake = repo.join("fake.py");
+            daemon.sessions().set_profile_adapter_override(
+                "claude",
+                Arc::new(move || Box::new(FakeAdapter(fake.clone()))),
+            );
+            rpc = connect_rpc(daemon.socket_path()).await;
+            let checkpoint = rpc.call("run.get", json!({"run_id":"run-lead-k"})).await;
+            assert_eq!(checkpoint["status"], "PAUSED");
+            assert!(checkpoint["manifest"].is_object());
+            assert!(work.join("base").exists());
+        }
+        let resumed=rpc.call("run.resume",json!({"run_id":"run-lead-k","env":{"HOME":tmp.path(),"TOK_OUT":tok_out,"PATH":std::env::var("PATH").unwrap()},"cols":80,"rows":24})).await;
+        assert_eq!(
+            daemon
+                .bus()
+                .get_task_state(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Blocked
+        );
+        assert_eq!(resumed["sessions"].as_array().unwrap().len(), 1);
+        let lead = resumed["lead_session_id"].as_str().unwrap();
+        let notices = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse(&format!("msgs.{lead}")).unwrap(),
+                Some(1),
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|e| e.event.payload["body"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("sem worker na retomada")))
+                .count(),
+            1
+        );
+    }
+    daemon.shutdown().await.unwrap();
+    if commit {
+        assert_eq!(submitted, 1);
+        assert_eq!(count("sem entrega"), 0);
+        assert_eq!(count("sem worker ativo"), 1);
+    } else {
+        assert_eq!(state.status, TaskStatus::Blocked);
+        assert_eq!(submitted, 0);
+        assert_eq!(count("sem entrega"), 1);
+        assert_eq!(count("octryx task resume TASK-K"), 1);
+    }
+    assert_eq!(count("sem sinal"), 1);
+    assert_eq!(count("restantes"), 1);
+}
+
+#[tokio::test]
+async fn kiro_exit_without_delivery_blocks_once() {
+    kiro_exit_case(false, false, false).await
+}
+#[tokio::test]
+async fn kiro_exit_racing_pending_submission_delivers_once() {
+    kiro_exit_case(true, false, false).await
+}
+
+#[tokio::test]
+async fn kiro_exit_terminal_budget_expires_without_grant() {
+    kiro_exit_case(false, true, false).await
+}
+
+#[tokio::test]
+async fn kiro_exit_recovery_after_idle_restart_rebuilds_checkpoint() {
+    kiro_exit_case(false, false, true).await
+}

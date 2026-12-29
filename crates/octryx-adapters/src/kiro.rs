@@ -112,17 +112,13 @@ impl Adapter for KiroAdapter {
         })
     }
 
-    fn detector(&self, spec: &SessionSpec) -> Box<dyn StateDetector> {
-        let fallback = crate::generic::GenericAdapter::new(
-            "kiro-cli",
-            KIRO_PROMPT.as_str(),
-            None,
-            Duration::from_secs(2),
-        )
-        .expect("static Kiro detector pattern")
-        .detector(spec);
+    fn detector(&self, _spec: &SessionSpec) -> Box<dyn StateDetector> {
+        // Uma única deduplicação para bytes, hooks e OSC. Um detector genérico
+        // aninhado desconhece o stop e suprime o Busy do próximo turno.
         Box::new(Deduping::new(KiroDetector {
-            fallback,
+            osc_working: false,
+            turn_active: false,
+            osc_wait: false,
             awaiting_permission: false,
             exited: false,
         }))
@@ -241,22 +237,51 @@ fn permission_menu(screen: &dyn ScreenView) -> bool {
 }
 
 struct KiroDetector {
+    turn_active: bool,
+    osc_wait: bool,
     awaiting_permission: bool,
     exited: bool,
-    fallback: Box<dyn StateDetector>,
+    osc_working: bool,
 }
 impl StateDetector for KiroDetector {
     fn on_output(&mut self, b: &[u8]) -> Option<StateChange> {
-        if self.awaiting_permission {
+        if self.exited
+            || self.awaiting_permission
+            || self.osc_wait
+            || b.iter().all(u8::is_ascii_whitespace)
+        {
             return None;
         }
-        self.fallback.on_output(b)
+        Some(StateChange {
+            state: SessionState::Busy,
+            source: StateSource::Screen,
+            detail: "saída do terminal".into(),
+        })
     }
     fn on_osc(&mut self, o: &OscSequence) -> Option<StateChange> {
-        self.fallback.on_osc(o)
+        if self.exited || o.code != 7501 {
+            return None;
+        }
+        let state = match crate::codex::osc_fields(&o.data) {
+            ("blocked", Some("permission")) => SessionState::NeedsAttention,
+            ("working", _) if self.osc_wait => SessionState::Busy,
+            ("idle" | "done" | "clear", _) if self.osc_wait || self.osc_working => {
+                SessionState::Idle
+            }
+            _ => return None,
+        };
+        self.osc_working = state == SessionState::Busy;
+        self.osc_wait = state == SessionState::NeedsAttention;
+        self.awaiting_permission = false;
+        self.turn_active = state != SessionState::Idle;
+        Some(StateChange {
+            state,
+            source: StateSource::Osc,
+            detail: "permissão OSC 7501".into(),
+        })
     }
     fn on_screen(&mut self, s: &dyn ScreenView) -> Option<StateChange> {
-        if self.exited {
+        if self.exited || self.osc_wait {
             return None;
         }
         if permission_menu(s) {
@@ -268,16 +293,29 @@ impl StateDetector for KiroDetector {
             });
         }
         let was_waiting = std::mem::take(&mut self.awaiting_permission);
-        self.fallback.on_screen(s).or_else(|| {
-            was_waiting.then(|| StateChange {
-                state: if KIRO_PROMPT.is_match(&s.text()) {
-                    SessionState::Idle
-                } else {
-                    SessionState::Busy
-                },
+        // Um prompt antigo pode continuar visível enquanto o turno trabalha.
+        if self.turn_active {
+            return was_waiting.then(|| StateChange {
+                state: SessionState::Busy,
                 source: StateSource::Screen,
-                detail: "Pedido de permissão do Kiro fechado".into(),
-            })
+                detail: "menu fechado durante o turno".into(),
+            });
+        }
+        let text = s.text();
+        let prompt = KIRO_PROMPT.is_match(&text);
+        (was_waiting || prompt || !text.trim().is_empty()).then(|| StateChange {
+            state: if prompt {
+                SessionState::Idle
+            } else {
+                SessionState::Busy
+            },
+            source: StateSource::Screen,
+            detail: if prompt {
+                "prompt do Kiro"
+            } else {
+                "tela sem prompt"
+            }
+            .into(),
         })
     }
     fn on_hook(&mut self, e: &crate::hook::HookEvent) -> Option<StateChange> {
@@ -288,10 +326,13 @@ impl StateDetector for KiroDetector {
             // `agentSpawn` chega no primeiro turno, depois do prompt (medido no 3.8.2): não
             // é sinal de ociosidade.
             "stop" => SessionState::Idle,
-            "userpromptsubmit" => SessionState::Busy,
+            "userpromptsubmit" | "pretooluse" => SessionState::Busy,
             _ => return None,
         };
         self.awaiting_permission = false;
+        self.osc_wait = false;
+        self.osc_working = false;
+        self.turn_active = state == SessionState::Busy;
         Some(StateChange {
             state,
             source: StateSource::Hook,
@@ -299,14 +340,22 @@ impl StateDetector for KiroDetector {
         })
     }
     fn on_silence(&mut self, d: Duration) -> Option<StateChange> {
-        if self.awaiting_permission {
+        if self.awaiting_permission || self.osc_wait || self.turn_active {
             return None;
         }
-        self.fallback.on_silence(d)
+        (!self.exited && d >= Duration::from_secs(2)).then(|| StateChange {
+            state: SessionState::Idle,
+            source: StateSource::Silence,
+            detail: "silêncio fora do turno".into(),
+        })
     }
     fn on_exit(&mut self, c: Option<i32>) -> Option<StateChange> {
         self.exited = true;
-        self.fallback.on_exit(c)
+        Some(StateChange {
+            state: SessionState::Exited { code: c },
+            source: StateSource::Process,
+            detail: "exit".into(),
+        })
     }
 }
 
@@ -333,8 +382,16 @@ fn agent_file(path: PathBuf, contents: String) -> PlannedFile {
 }
 
 fn agent_json(spec: &SessionSpec, name: &str) -> Result<String, AdapterError> {
-    let hooks = ["agentSpawn", "userPromptSubmit", "preToolUse", "stop"].iter().enumerate().map(|(i, event)| {
-        json!({"name":format!("octryx-{i}-{event}"),"trigger":event,"matcher":"*","action":{"type":"command","command":if *event == "preToolUse" { format!("{} hook --deadline-secs {} kiro {event}", shell_quote(&spec.octryx_bin.display().to_string()), crate::spec::cli_hook_deadline_secs(crate::spec::approval_timeout_seconds(spec))) } else { format!("{} hook kiro {event}", shell_quote(&spec.octryx_bin.display().to_string())) }},"timeout":if *event == "preToolUse" { crate::spec::pre_exec_hook_timeout_secs(crate::spec::approval_timeout_seconds(spec)) } else { 10 }})
+    let bin = shell_quote(&spec.octryx_bin.display().to_string());
+    let approval = crate::spec::approval_timeout_seconds(spec);
+    let hooks = ["agentSpawn", "userPromptSubmit", "preToolUse", "stop", "postToolUse"].into_iter().enumerate().map(|(i, event)| {
+        let (command,timeout)=match event {
+            "preToolUse"=>(format!("{bin} hook --deadline-secs {} kiro {event}",crate::spec::cli_hook_deadline_secs(approval)),crate::spec::pre_exec_hook_timeout_secs(approval)),
+            // O marco de fim não precisa do resultado nem dos argumentos.
+            "postToolUse"=>(format!("printf '{{}}' | {bin} hook kiro {event}"),10),
+            _=>(format!("{bin} hook kiro {event}"),10),
+        };
+        json!({"name":format!("octryx-{i}-{event}"),"trigger":event,"matcher":"*","action":{"type":"command","command":command},"timeout":timeout})
     }).collect::<Vec<_>>();
     // Forma nativa da V3 (`permissions.rules`, sem `allowedTools`): o Kiro 3.8.2 carrega sem
     // reescrever o arquivo nem criar `.bak`. Libera tudo: o guardrail é o hook `preToolUse`
@@ -400,7 +457,7 @@ mod tests {
         assert_eq!(agent["name"], "octryx-worker");
         assert_eq!(agent["includeMcpJson"], false);
         assert_eq!(agent["mcpServers"]["octryx"]["args"][0], "mcp");
-        assert_eq!(agent["hooks"].as_array().unwrap().len(), 4);
+        assert_eq!(agent["hooks"].as_array().unwrap().len(), 5);
         assert_eq!(agent["_octryx"], "sess-k1");
         assert!(agent.get("allowedTools").is_none());
         assert_eq!(
@@ -606,6 +663,50 @@ mod tests {
         );
         detector.on_exit(Some(0));
         assert!(detector.on_screen(&menu).is_none());
+    }
+
+    #[test]
+    fn next_turn_after_stop_and_osc_completion() {
+        let mut d = KiroAdapter.detector(&spec(Path::new("/tmp/example")));
+        let stop = crate::hook::parse_hook("kiro", "stop", b"{}").unwrap();
+        assert_eq!(d.on_output(b"working").unwrap().state, SessionState::Busy);
+        assert_eq!(d.on_hook(&stop).unwrap().state, SessionState::Idle);
+        assert_eq!(d.on_output(b"next").unwrap().state, SessionState::Busy);
+        for (data, expected) in [
+            (
+                "state=blocked:kind=permission",
+                SessionState::NeedsAttention,
+            ),
+            ("state=working", SessionState::Busy),
+            ("state=done", SessionState::Idle),
+        ] {
+            assert_eq!(
+                d.on_osc(&OscSequence {
+                    code: 7501,
+                    data: data.into()
+                })
+                .unwrap()
+                .state,
+                expected
+            );
+        }
+        assert_eq!(d.on_output(b"another").unwrap().state, SessionState::Busy);
+    }
+
+    #[test]
+    fn two_virtual_turns_keep_busy_during_provider_silence() {
+        let mut a = KiroAdapter.detector(&spec(Path::new("/tmp/example")));
+        let mut b = KiroAdapter.detector(&spec(Path::new("/tmp/example")));
+        let hook = crate::hook::parse_hook("kiro", "userPromptSubmit", b"{}").unwrap();
+        for d in [&mut a, &mut b] {
+            assert_eq!(d.on_hook(&hook).unwrap().state, SessionState::Busy);
+            d.on_output(b"working");
+        }
+        for seconds in [2, 306, 927] {
+            for d in [&mut a, &mut b] {
+                assert!(d.on_silence(Duration::from_secs(seconds)).is_none());
+            }
+        }
     }
 
     #[test]

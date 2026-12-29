@@ -3214,6 +3214,109 @@ mod tests {
         output_with_timeout(command, timeout).status
     }
 
+    /// Exercita o serviço real do macOS. Apenas o chaveiro descartável é
+    /// passado ao security, inclusive no caminho de limpeza após erro.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requer sessão macOS com serviço de Chaves e chaveiro temporário"]
+    fn claude_lead_keychain_read_and_refresh_are_distinct() {
+        use crate::Adapter;
+        use std::{process::Command, time::Duration};
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = Command::new("/usr/bin/security")
+                    .arg("delete-keychain")
+                    .arg(&self.0)
+                    .output();
+            }
+        }
+        // O perfil libera /tmp e /var/folders. Colocar o HOME fictício fora
+        // delas para que o teste não aprove gravações por uma regra de TMPDIR.
+        let temp = tempfile::Builder::new()
+            .prefix("octryx-keychain-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut input = spec(&root);
+        input.kind = SandboxKind::Lead;
+        let folder = input.home.join("Library/Keychains");
+        for dir in [
+            &folder,
+            &input.workdir,
+            &input.data_dir,
+            &root.join("tmp"),
+            &input.home.join(".claude"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        input.state_dirs = crate::ClaudeAdapter::new().sandbox_state_dirs(&input.home);
+        let profile = generate_profile(&input).unwrap();
+        let keychain = folder.join("fixture.keychain-db");
+        let invoke = |sandbox: bool, args: &[&str]| {
+            let mut cmd = if sandbox {
+                let mut cmd = Command::new("/usr/bin/sandbox-exec");
+                cmd.args(["-p", &profile, "/usr/bin/security"]);
+                cmd
+            } else {
+                Command::new("/usr/bin/security")
+            };
+            cmd.current_dir(&input.workdir)
+                .env_clear()
+                .env("HOME", &input.home)
+                .env("USER", std::env::var_os("USER").unwrap())
+                .env("PATH", "/usr/bin:/bin")
+                .env("TMPDIR", root.join("tmp"))
+                .args(args)
+                .arg(&keychain);
+            output_with_timeout(&mut cmd, Duration::from_secs(8))
+        };
+        let cleanup = Cleanup(keychain.clone());
+        assert!(
+            invoke(false, &["create-keychain", "-p", "local-test"])
+                .status
+                .success()
+        );
+        let write = |sandbox, value: &str| {
+            invoke(
+                sandbox,
+                &[
+                    "add-generic-password",
+                    "-U",
+                    "-a",
+                    "synthetic",
+                    "-s",
+                    "octryx-test",
+                    "-w",
+                    value,
+                ],
+            )
+        };
+        let read = || {
+            invoke(
+                true,
+                &[
+                    "find-generic-password",
+                    "-a",
+                    "synthetic",
+                    "-s",
+                    "octryx-test",
+                    "-w",
+                ],
+            )
+        };
+        assert!(write(false, "first").status.success());
+        assert_eq!(read().stdout, b"first\n");
+        let denied = write(true, "second");
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"));
+        assert_eq!(read().stdout, b"first\n");
+        assert!(write(false, "third").status.success());
+        assert_eq!(read().stdout, b"third\n");
+        drop(cleanup);
+        assert!(!keychain.exists());
+    }
+
     #[cfg(target_os = "macos")]
     fn output_with_timeout(
         command: &mut std::process::Command,

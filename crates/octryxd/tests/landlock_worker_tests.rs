@@ -332,7 +332,7 @@ async fn daemon_worker_and_check_enforce_deny_read_and_allow_read() {
     worker_body.push_str("echo change > src/lib.rs\n");
     worker_body.push_str("git add src/lib.rs || fail 'git add'\n");
     worker_body.push_str(
-        "git -c user.name=Test -c user.email=test@example.com commit -qm 'deny-read ok' || fail 'git commit'\n",
+        "git -c user.name=Test -c user.email=test@example.com commit -qm 'deny-read ok' >worker-hook.log 2>&1 || fail 'git commit'\n",
     );
     worker_body.push_str("touch worker-read-ok\nsleep 30\n");
     let worker_script = root_path.join("fake-worker.sh");
@@ -484,7 +484,23 @@ async fn daemon_worker_and_check_enforce_deny_read_and_allow_read() {
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    assert!(passed, "evento checks.passed não chegou");
+    if !passed {
+        let events = daemon
+            .bus()
+            .list(
+                &SubjectFilter::parse("tasks.T-DENY-1.>").unwrap(),
+                Some(1),
+                50,
+            )
+            .await
+            .unwrap();
+        let kinds: Vec<_> = events.iter().map(|e| e.event.event_type.as_str()).collect();
+        let hook = fs::read_to_string(wt.join("worker-hook.log")).unwrap_or_default();
+        let early = hook.contains("não é responsável");
+        panic!(
+            "evento checks.passed não chegou. Eventos {kinds:?}, sinal antes da atribuição {early}"
+        );
+    }
 
     let _ = rpc
         .call(

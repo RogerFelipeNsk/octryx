@@ -305,6 +305,7 @@ fn resume_without_id_picks_the_most_recent_paused_run() {
     let newer = run_json("run-new", "PAUSED", &workdir, Some("2026-11-20T15:00:00Z"));
     let daemon = FakeDaemon::start(move |method, params| match method {
         METHOD_RUN_LIST => json!([older.clone(), newer.clone()]),
+        "run.get" => json!({"status":"PAUSED"}),
         METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap_or("")),
         "session.attach" => sample_session("sess-lead-new"),
         "session.list" => json!([sample_session("sess-lead-new")]),
@@ -365,6 +366,7 @@ fn resume_with_explicit_id_skips_list() {
     let cwd = TempDir::new().unwrap();
     let daemon = FakeDaemon::start(|method, params| match method {
         METHOD_RUN_LIST => panic!("--resume com id não lista"),
+        "run.get" => json!({"status":"PAUSED"}),
         METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap_or("")),
         "session.attach" => sample_session("sess-lead-new"),
         "session.list" => json!([sample_session("sess-lead-new")]),
@@ -479,6 +481,7 @@ fn launcher_no_sandbox_both_positions_double_dash_and_resume_flag() {
 
     // `octryx claude --resume run-chosen --no-sandbox`
     let daemon = FakeDaemon::start(|method, params| match method {
+        "run.get" => json!({"status":"PAUSED"}),
         METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap_or("")),
         "session.attach" => sample_session("sess-lead-new"),
         _ => json!({}),
@@ -500,4 +503,209 @@ fn launcher_no_sandbox_both_positions_double_dash_and_resume_flag() {
         .expect("run.resume");
     assert_eq!(resume.1["run_id"], "run-chosen");
     assert_eq!(resume.1["no_sandbox"], true);
+}
+
+#[test]
+fn waits_for_paused_and_never_resumes_an_active_run() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for target in ["PAUSED", "ACTIVE", "RESUMING"] {
+        let cwd = TempDir::new().unwrap();
+        let first = AtomicBool::new(true);
+        let daemon = FakeDaemon::start(move |method, params| match method {
+            "run.get" => {
+                assert_eq!(params["run_id"], "run-chosen");
+                let state = if first.swap(false, Ordering::SeqCst) {
+                    "PAUSING"
+                } else {
+                    target
+                };
+                json!({"status":state})
+            }
+            METHOD_RUN_RESUME => resume_result("run-chosen"),
+            "session.attach" => sample_session("sess-lead-new"),
+            "session.list" => json!([sample_session("sess-lead-new")]),
+            _ => json!({}),
+        });
+        let out = run_octryx_in(
+            daemon.data_dir(),
+            &["claude", "--resume", "run-chosen"],
+            Some(cwd.path()),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("PAUSING"), "{err}");
+        assert_eq!(out.status.success(), target == "PAUSED", "{err}");
+        assert_eq!(
+            daemon
+                .calls()
+                .iter()
+                .filter(|(m, _)| m == METHOD_RUN_RESUME)
+                .count(),
+            usize::from(target == "PAUSED")
+        );
+        if target != "PAUSED" {
+            assert!(err.contains("attach --run run-chosen"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn continue_forwards_flags_only_when_restarting_the_lead() {
+    for (name, flag, status) in [
+        ("codex", "--yolo", "ACTIVE"),
+        ("agy", "--dangerously-skip-permissions", "PAUSED"),
+    ] {
+        let cwd = TempDir::new().unwrap();
+        let path = cwd.path().canonicalize().unwrap();
+        std::fs::write(
+            path.join("octryx.toml"),
+            format!("[agents.{name}]\ncommand='/usr/bin/true'\nadapter='{name}'\n"),
+        )
+        .unwrap();
+        let paused = run_json("run-one", "PAUSED", &path, Some("2026-11-20T15:00:00Z"));
+        let current = if status == "ACTIVE" {
+            run_json("run-one", status, &path, None)
+        } else {
+            paused.clone()
+        };
+        let daemon = FakeDaemon::start(move |method, _| match method {
+            METHOD_RUN_LIST => json!([current.clone()]),
+            METHOD_RUN_PAUSE => paused.clone(),
+            METHOD_RUN_RESUME => resume_result("run-one"),
+            "session.list" => json!([sample_session("sess-lead"), sample_session("sess-lead-new")]),
+            "session.attach" => sample_session("sess-lead-new"),
+            _ => json!({}),
+        });
+        let out = run_octryx_in(
+            daemon.data_dir(),
+            &[
+                "continue", "run-one", "--with", name, flag, "--model", "a b",
+            ],
+            Some(cwd.path()),
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = daemon.calls();
+        assert_eq!(
+            calls.iter().filter(|(m, _)| m == METHOD_RUN_PAUSE).count(),
+            usize::from(status == "ACTIVE")
+        );
+        let args = &calls
+            .iter()
+            .find(|(m, _)| m == METHOD_RUN_RESUME)
+            .unwrap()
+            .1;
+        assert_eq!(args["lead_args"], json!([flag, "--model", "a b"]));
+        assert_eq!(args["lead_profile"], name);
+        assert!(args["no_sandbox"].is_null());
+    }
+}
+
+#[test]
+fn continue_attaches_or_refuses_ambiguity_without_pausing() {
+    let cwd = TempDir::new().unwrap();
+    let path = cwd.path().canonicalize().unwrap();
+    let daemon = FakeDaemon::start(move |method, _| match method {
+        METHOD_RUN_LIST => json!([
+            run_json("run-one", "ACTIVE", &path, None),
+            run_json("run-two", "PAUSED", &path, None)
+        ]),
+        "session.list" => json!([sample_session("sess-lead")]),
+        "session.attach" => sample_session("sess-lead"),
+        _ => json!({}),
+    });
+    assert!(
+        !run_octryx_in(daemon.data_dir(), &["continue"], Some(cwd.path()))
+            .status
+            .success()
+    );
+    assert!(
+        run_octryx_in(
+            daemon.data_dir(),
+            &["continue", "run-one"],
+            Some(cwd.path())
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !daemon
+            .calls()
+            .iter()
+            .any(|(m, _)| m == METHOD_RUN_PAUSE || m == METHOD_RUN_RESUME)
+    );
+}
+
+#[test]
+fn runtime_offline_no_exec_does_not_start_daemon() {
+    let dir = TempDir::new().unwrap();
+    let out = run_octryx(
+        dir.path(),
+        &["--json", "doctor", "--no-harness-exec", "runtime"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["daemon"]["status"], "offline");
+    assert!(result["claude_logged_in"].is_null());
+    assert!(!dir.path().join("octryxd.lock").exists());
+}
+
+#[test]
+fn update_marker_persists_until_paused_checkpoint_verified() {
+    let cwd = TempDir::new().unwrap();
+    let path = cwd.path().canonicalize().unwrap();
+    let mut paused = run_json("run-one", "PAUSED", &path, Some("2026-11-20T15:00:00Z"));
+    paused["manifest"]["lead"]["checkpoint_ref"] = json!("refs/octryx/checkpoints/run-one/lead/1");
+    let daemon = FakeDaemon::start(move |method, _| match method {
+        "system.ping" => json!({"version":env!("CARGO_PKG_VERSION")}),
+        METHOD_RUN_LIST => json!([paused.clone()]),
+        _ => json!({}),
+    });
+    let marker = daemon.data_dir().join(".verify-after-update");
+    std::fs::write(&marker, "").unwrap();
+    let check = || {
+        run_octryx_in(
+            daemon.data_dir(),
+            &["continue", "run-missing"],
+            Some(cwd.path()),
+        )
+    };
+    assert!(!check().status.success());
+    assert!(marker.exists());
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "test",
+        ],
+        vec![
+            "update-ref",
+            "refs/octryx/checkpoints/run-one/lead/1",
+            "HEAD",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(cwd.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let out = check();
+    assert!(!out.status.success());
+    assert!(!marker.exists(), "{}", String::from_utf8_lossy(&out.stderr));
 }

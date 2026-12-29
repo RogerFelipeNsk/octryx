@@ -8,6 +8,7 @@ mod launcher;
 mod mcp;
 mod prefix;
 mod raw;
+mod runtime;
 mod sandbox_setup;
 mod setup;
 mod shell_init;
@@ -74,6 +75,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Reconecta ou retoma uma run desta pasta. Com --with, opções seguintes pertencem ao lead.
+    Continue {
+        /// ID da run (opcional se houver uma única candidata).
+        run: Option<String>,
+        /// Perfil e opções do cliente. Exemplo: --with codex --yolo
+        #[arg(long,num_args=1..,allow_hyphen_values=true,value_name="PERFIL E OPÇÕES")]
+        with: Vec<String>,
+    },
     /// Descobre repositórios e abre um projeto do workspace.
     Workspace {
         #[command(subcommand)]
@@ -201,7 +210,10 @@ enum Commands {
     },
     /// Conecta este terminal ao PTY de uma sessão.
     Attach {
-        /// Id da sessão.
+        /// Resolve o lead atual pelo ID da run, sem criar outra sessão.
+        #[arg(long)]
+        run: bool,
+        /// Id da sessão ou, com --run, da run.
         id: String,
     },
     /// Imprime funções de shell que transformam `claude --octryx` em `octryx claude`.
@@ -250,6 +262,8 @@ enum Commands {
     },
     /// Lista as runs conhecidas.
     Runs {
+        #[command(subcommand)]
+        action: Option<RunsAction>,
         /// Inclui runs encerradas.
         #[arg(long)]
         all: bool,
@@ -360,7 +374,15 @@ struct EventsCmd {
 }
 
 #[derive(Debug, Subcommand)]
+enum RunsAction {
+    /// Resume sessões, tempos e entregas sem exibir conteúdo da run.
+    Inspect { run: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum DoctorAction {
+    /// Verifica sessões, esperas, autenticação, espaço e compatibilidade.
+    Runtime,
     /// Resume sinais de permissão recentes sem expor comandos.
     Permissions,
 }
@@ -444,6 +466,12 @@ async fn main() -> Result<()> {
         );
     }
     match cli.command {
+        Commands::Continue { run, with } => return runtime::resume(cli.data_dir, run, with).await,
+        Commands::Doctor {
+            action: Some(DoctorAction::Runtime),
+            no_harness_exec,
+            ..
+        } => return runtime::doctor(cli.data_dir, cli.json, no_harness_exec).await,
         Commands::Workspace { action } => {
             return workspace::run(action, cli.data_dir.as_deref(), cli.json);
         }
@@ -521,7 +549,8 @@ async fn main() -> Result<()> {
     let mut client = ControlClient::connect(&data_dir).await?;
 
     match cli.command {
-        Commands::Workspace { .. }
+        Commands::Continue { .. }
+        | Commands::Workspace { .. }
         | Commands::Update { .. }
         | Commands::Rollback
         | Commands::Consumo { .. }
@@ -936,13 +965,25 @@ async fn main() -> Result<()> {
                 }
             }
         },
-        Commands::Attach { id } => match crate::attach::run(client, id).await? {
-            crate::attach::AttachOutcome::Detached => {}
-            crate::attach::AttachOutcome::Exited(Some(code)) if code != 0 => {
-                std::process::exit(code);
+        Commands::Attach { id, run } => {
+            let id = if run {
+                let runs = list_runs(&mut client).await?;
+                let info = runs
+                    .iter()
+                    .find(|r| r.run_id.as_str() == id)
+                    .context("run não encontrada")?;
+                attach_target(info)?
+            } else {
+                id
+            };
+            match crate::attach::run(client, id).await? {
+                crate::attach::AttachOutcome::Detached => {}
+                crate::attach::AttachOutcome::Exited(Some(code)) if code != 0 => {
+                    std::process::exit(code);
+                }
+                crate::attach::AttachOutcome::Exited(_) => {}
             }
-            crate::attach::AttachOutcome::Exited(_) => {}
-        },
+        }
         Commands::Kill { id, grace_ms } => {
             let session_id = SessionId::new(id)?;
             let params = SessionKillParams {
@@ -981,7 +1022,11 @@ async fn main() -> Result<()> {
                 println!("{count} sessão(ões) encerrada(s); daemon parado");
             }
         }
-        Commands::Runs { all } => {
+        Commands::Runs {
+            action: Some(RunsAction::Inspect { run }),
+            ..
+        } => return runtime::inspect(&mut client, RunId::new(run)?, cli.json).await,
+        Commands::Runs { all, action: None } => {
             let runs = list_runs(&mut client).await?;
             let shown: Vec<&RunInfo> = if all {
                 runs.iter().collect()
@@ -1014,9 +1059,13 @@ async fn main() -> Result<()> {
                 token: None,
                 reason: PauseReason::UserPause,
             };
-            let res = client
-                .call(METHOD_RUN_PAUSE, serde_json::to_value(&params)?)
-                .await?;
+            let payload = serde_json::to_value(&params)?;
+            let res = if cli.json {
+                client.call(METHOD_RUN_PAUSE, payload).await?
+            } else {
+                runtime::transition(&data_dir, &mut client, &run_id, METHOD_RUN_PAUSE, payload)
+                    .await?
+            };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -1395,6 +1444,25 @@ fn format_run_line(info: &RunInfo) -> String {
     )
 }
 
+fn attach_target(info: &RunInfo) -> Result<String> {
+    let id = &info.run_id;
+    match info.status {
+        RunStatus::Active if info.sessions.contains(&info.lead_session_id) => {
+            Ok(info.lead_session_id.to_string())
+        }
+        RunStatus::Paused => {
+            anyhow::bail!("run {id} em PAUSED. Escolha o lead e use --resume {id}")
+        }
+        RunStatus::Ended | RunStatus::Ending => {
+            anyhow::bail!("run {id} encerrada ou em encerramento")
+        }
+        state => anyhow::bail!(
+            "run {id} em {} sem lead disponível. Confira octryx runs antes de repetir octryx attach --run {id}",
+            run_status_label(state)
+        ),
+    }
+}
+
 fn run_status_label(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Active => "ACTIVE",
@@ -1746,6 +1814,28 @@ fn format_event_line(ev: &Event, color: bool) -> String {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn attach_by_run_requires_current_live_lead() {
+        let mut info:RunInfo=serde_json::from_value(serde_json::json!({"run_id":"run-test","status":"ACTIVE","sessions":["worker","lead"],"lead_session_id":"lead","workdir":"."})).unwrap();
+        assert_eq!(attach_target(&info).unwrap(), "lead");
+        info.sessions.pop();
+        assert!(attach_target(&info).is_err());
+        info.status = RunStatus::Paused;
+        assert!(
+            attach_target(&info)
+                .unwrap_err()
+                .to_string()
+                .contains("--resume run-test")
+        );
+        info.status = RunStatus::Resuming;
+        assert!(
+            attach_target(&info)
+                .unwrap_err()
+                .to_string()
+                .contains("RESUMING")
+        );
+    }
 
     #[test]
     fn cli_definition_is_valid() {

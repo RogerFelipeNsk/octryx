@@ -15,7 +15,7 @@ use octryx_core::api::{
     METHOD_MSG_REPLY, METHOD_MSG_SEND, METHOD_RUN_END, METHOD_RUN_GET, METHOD_RUN_LIST,
     METHOD_RUN_PAUSE, METHOD_RUN_RESUME, METHOD_SESSION_ATTACH, METHOD_SESSION_GET,
     METHOD_SESSION_KILL, METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL,
-    METHOD_TASK_RESUME, METHOD_TASK_SIGNAL, MethodClass,
+    METHOD_SYSTEM_STOP_IDLE, METHOD_TASK_RESUME, METHOD_TASK_SIGNAL, MethodClass,
 };
 use serde_json::Value;
 use tokio::net::UnixStream;
@@ -249,6 +249,8 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_HOOK_REPORT => Some(MethodClass::Agent),
 
         "task.get"
+        | "run.inspect"
+        | "run.progress"
         | "doctor.permissions"
         | "events.list"
         | "events.subscribe"
@@ -271,6 +273,7 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
         | METHOD_RUN_PAUSE
         | METHOD_RUN_END
         | METHOD_RUN_RESUME
+        | METHOD_SYSTEM_STOP_IDLE
         | METHOD_SYSTEM_STOP_ALL
         | METHOD_GITHUB_ENABLE
         | METHOD_APPROVAL_DECIDE

@@ -259,6 +259,25 @@ async fn install(dir: &Path, work: &Path, source: &Path, tag: &str) -> Result<()
     Ok(())
 }
 
+// Sondagem informativa. A troca ainda precisa obter todos os locks de forma exclusiva.
+fn lock_busy(path: &Path) -> Option<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) if file.metadata().ok()?.is_file() => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        _ => return None,
+    };
+    match file.try_lock() {
+        Ok(()) => Some(false),
+        Err(std::fs::TryLockError::WouldBlock) => Some(true),
+        Err(_) => None,
+    }
+}
+
 fn lock(path: &Path, message: &str) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = File::options()
@@ -270,6 +289,43 @@ fn lock(path: &Path, message: &str) -> Result<File> {
         .open(path)?;
     file.try_lock().context(message.to_owned())?;
     Ok(file)
+}
+
+// Apenas um daemon da própria instalação pode liberar o lock. Não enviar
+// sinais a PIDs, não iniciar daemon e nunca recorrer ao kill switch.
+async fn release_idle_lock(data: &Path, dir: &Path) -> Result<()> {
+    let path = data.join("octryxd.lock");
+    if lock_busy(&path) != Some(true) {
+        return Ok(());
+    }
+    let Some(expected) = octryx_core::api::executable_identity(&dir.join("octryxd")) else {
+        return Ok(());
+    };
+    let request = async {
+        let mut client = ControlClient::connect(data).await?;
+        let ping: SystemPingResult =
+            serde_json::from_value(client.call("system.ping", Value::Null).await?)?;
+        if ping.exe_id.as_ref() != Some(&expected) {
+            return Ok(false);
+        }
+        let reply = client
+            .call(octryx_core::api::METHOD_SYSTEM_STOP_IDLE, json!({}))
+            .await?;
+        Ok::<_, anyhow::Error>(reply["stopping"] == true)
+    };
+    if matches!(
+        tokio::time::timeout(Duration::from_secs(2), request).await,
+        Ok(Ok(true))
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock_busy(&path) == Some(true) || lock_busy(&dir.join("octryxd")) == Some(true) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("troca adiada, aguardando liberação do daemon ocioso")?;
+    }
+    Ok(())
 }
 
 pub(super) async fn run(
@@ -297,16 +353,25 @@ pub(super) async fn run(
         let available = version(tag)? > version(VERSION)?;
         if check || !available {
             let writable = tempfile::tempfile_in(dir).is_ok();
+            let daemon_lock = resolve_data_dir(data.clone())
+                .ok()
+                .and_then(|d| lock_busy(&d.join("octryxd.lock")));
+            let binary_lock = lock_busy(&dir.join("octryxd"));
             if json {
                 println!(
                     "{}",
-                    json!({"current":VERSION,"latest":tag,"available":available,"target":target,"origin":origin,"directory":dir,"writable":writable})
+                    json!({"current":VERSION,"latest":tag,"available":available,"target":target,"origin":origin,"directory":dir,"writable":writable,"daemon_lock":daemon_lock,"binary_lock":binary_lock})
                 );
             } else {
                 println!(
                     "CLI v{VERSION}, última v{tag}, {target}, origem {origin}, {} (gravável: {writable})",
                     dir.display()
                 );
+                if daemon_lock == Some(true) || binary_lock == Some(true) {
+                    eprintln!(
+                        "Troca bloqueada pelo daemon. Confira octryx sessions e octryx runs antes de atualizar."
+                    );
+                }
             }
             return Ok(());
         }
@@ -332,29 +397,21 @@ pub(super) async fn run(
         tempfile::tempdir_in(dir).context("sem espaço ou diretório sem permissão de escrita")?;
     let data = resolve_data_dir(data)?;
     fs::create_dir_all(&data)?;
-    let _daemon = lock(
-        &data.join("octryxd.lock"),
-        "troca adiada: daemon ativo, aguarde o fim das sessões",
-    )?;
-    // O daemon mantém um lock compartilhado no próprio binário, mesmo com outro --data-dir.
-    let daemon_path = dir.join("octryxd");
-    regular(&daemon_path)?;
-    let executable = File::open(daemon_path)?;
-    executable
-        .try_lock()
-        .context("troca adiada: daemon ativo nesta instalação")?;
-    let tag = if interrupted {
-        let tag = verified_backup(&pending)?;
-        let restore = work.path().join("restore");
-        link_set(&pending, &restore)?;
-        replace(&restore, dir)?;
-        // Uma interrupção anterior à primeira troca pode manter o mesmo inode.
-        drop(executable);
-        health(dir, work.path(), &tag).await?;
-        fs::rename(pending, work.path().join("recovered"))?;
-        tag
+    // Sondagem sem efeitos colaterais antes do download. A exclusão efetiva
+    // continua sendo adquirida após a preparação, pois outra sessão pode iniciar.
+    let data_busy = lock_busy(&data.join("octryxd.lock")) == Some(true);
+    ensure!(
+        !data_busy || data.join("octryxd.sock").try_exists()?,
+        "troca adiada: daemon ativo mesmo sem sessões. Confira octryx status"
+    );
+    ensure!(
+        data_busy || lock_busy(&dir.join("octryxd")) != Some(true),
+        "troca adiada: daemon ativo nesta instalação"
+    );
+    let (tag, source) = if interrupted {
+        (verified_backup(&pending)?, pending.clone())
     } else {
-        let (tag, source) = match next {
+        match next {
             Some(tag) => {
                 let source = prepare(work.path(), &tag, &target)?;
                 (tag, source)
@@ -363,10 +420,40 @@ pub(super) async fn run(
                 let backup = dir.join(BACKUP);
                 (verified_backup(&backup)?, backup)
             }
-        };
-        install(dir, work.path(), &source, &tag).await?;
-        tag
+        }
     };
+    release_idle_lock(&data, dir).await?;
+    let _daemon = lock(
+        &data.join("octryxd.lock"),
+        "troca adiada: daemon ativo mesmo sem sessões. Confira octryx sessions e octryx runs. Pause as execuções e, quando for seguro encerrar todas as sessões, use octryx stop --all e repita a operação",
+    )?;
+    // O daemon mantém um lock compartilhado no próprio binário, mesmo com outro --data-dir.
+    let daemon_path = dir.join("octryxd");
+    regular(&daemon_path)?;
+    let executable = File::open(daemon_path)?;
+    executable
+        .try_lock()
+        .context("troca adiada: daemon ativo nesta instalação")?;
+    if interrupted {
+        let restore = work.path().join("restore");
+        link_set(&pending, &restore)?;
+        replace(&restore, dir)?;
+        // Uma interrupção anterior à primeira troca pode manter o mesmo inode.
+        drop(executable);
+        health(dir, work.path(), &tag).await?;
+        fs::rename(pending, work.path().join("recovered"))?;
+    } else {
+        install(dir, work.path(), &source, &tag).await?;
+    }
+    if !rollback
+        && let Err(e) = File::options()
+            .write(true)
+            .create_new(true)
+            .open(data.join(crate::runtime::VERIFY))
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        eprintln!("Verificação no próximo lançamento indisponível · {e}");
+    }
     if json {
         println!("{}", json!({"installed":tag,"rollback":rollback}));
     } else {
