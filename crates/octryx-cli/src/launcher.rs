@@ -46,6 +46,11 @@ impl Drop for PendingDaemon {
 
 /// Garante que `octryxd` responde no socket; se não, sobe em segundo plano (G8).
 pub async fn ensure_daemon(data_dir: &Path) -> Result<()> {
+    start_daemon(data_dir).await?;
+    crate::runtime::post_update(data_dir).await;
+    Ok(())
+}
+async fn start_daemon(data_dir: &Path) -> Result<()> {
     if ControlClient::connect(data_dir).await.is_ok() {
         return Ok(());
     }
@@ -298,7 +303,7 @@ pub(crate) fn load_workdir_config(workdir: &Path) -> Result<OctryxConfig> {
     OctryxConfig::load_project(workdir).map_err(anyhow::Error::msg)
 }
 
-fn require_known_profile(profile: &str, workdir: &Path) -> Result<()> {
+pub(crate) fn require_known_profile(profile: &str, workdir: &Path) -> Result<()> {
     let config = load_workdir_config(workdir)?;
     if config.agents.contains_key(profile) {
         return Ok(());
@@ -498,7 +503,7 @@ pub(crate) fn run_id_for_lead(lead: &SessionId) -> Result<RunId> {
         .with_context(|| format!("run_id inválido na convenção run-{lead}"))
 }
 
-async fn list_runs(control: &mut ControlClient) -> Result<Vec<RunInfo>> {
+pub(crate) async fn list_runs(control: &mut ControlClient) -> Result<Vec<RunInfo>> {
     let res = control.call(METHOD_RUN_LIST, serde_json::json!({})).await?;
     serde_json::from_value(res).context("resposta de run.list inválida")
 }
@@ -586,6 +591,13 @@ async fn await_checkpoint(control: &mut ControlClient, id: &RunId) -> Result<()>
             RunStatus::Pausing => {
                 let elapsed = start.elapsed();
                 if elapsed >= next_notice {
+                    if let Ok(progress) = control
+                        .call("run.progress", serde_json::json!({"run_id":id}))
+                        .await
+                        && let Some(stage) = progress["stage"].as_str()
+                    {
+                        eprintln!("Etapa atual: {stage}");
+                    }
                     eprintln!(
                         "Run {id} em PAUSING há pelo menos {} s. Aguardando checkpoint. Ctrl-C cancela apenas esta espera.",
                         elapsed.as_secs()
@@ -645,6 +657,9 @@ pub async fn run(
         ws.current().map_err(anyhow::Error::msg)?;
     }
     require_known_profile(profile, &workdir)?;
+    if !renew {
+        crate::runtime::warn_auth(profile).await;
+    }
     let data_dir = crate::client::resolve_data_dir(data_dir)?;
     ensure_daemon(&data_dir).await?;
 
@@ -680,6 +695,7 @@ pub async fn run(
             renew_claude_login(Path::new("claude"))?;
         }
         let params = RunResumeParams {
+            lead_args: extra_args,
             run_id,
             lead_profile: Some(profile.to_string()),
             env: std::env::vars().collect(),
@@ -688,9 +704,14 @@ pub async fn run(
             no_sandbox: Some(no_sandbox),
         };
         let resumed: RunResumeResult = serde_json::from_value(
-            control
-                .call(METHOD_RUN_RESUME, serde_json::to_value(&params)?)
-                .await?,
+            crate::runtime::transition(
+                &data_dir,
+                &mut control,
+                &params.run_id,
+                METHOD_RUN_RESUME,
+                serde_json::to_value(&params)?,
+            )
+            .await?,
         )
         .context("resposta de run.resume inválida")?;
         if no_sandbox {
@@ -737,7 +758,7 @@ pub async fn run(
     }
 }
 
-async fn mux(
+pub(crate) async fn mux(
     data_dir: &Path,
     control: &mut ControlClient,
     lead_id: SessionId,
@@ -1001,7 +1022,7 @@ enum MuxEnd {
     LeadExited(Option<i32>),
 }
 
-async fn list_sessions(control: &mut ControlClient) -> Result<Vec<SessionInfo>> {
+pub(crate) async fn list_sessions(control: &mut ControlClient) -> Result<Vec<SessionInfo>> {
     let res = control
         .call(
             METHOD_SESSION_LIST,

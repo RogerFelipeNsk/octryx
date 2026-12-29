@@ -548,6 +548,7 @@ for line in sys.stdin:
     write_exec_script(&rev_sh, &rev_body);
 
     let mut cfg = OctryxConfig::default();
+    cfg.notify.command.clear();
     cfg.pause.grace_seconds = 3;
     cfg.pause.keep_checkpoints = keep_checkpoints;
     cfg.roles.reviewer.profile = "fake_rev".to_string();

@@ -445,6 +445,15 @@ pub(super) async fn run(
     } else {
         install(dir, work.path(), &source, &tag).await?;
     }
+    if !rollback
+        && let Err(e) = File::options()
+            .write(true)
+            .create_new(true)
+            .open(data.join(crate::runtime::VERIFY))
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        eprintln!("Verificação no próximo lançamento indisponível · {e}");
+    }
     if json {
         println!("{}", json!({"installed":tag,"rollback":rollback}));
     } else {

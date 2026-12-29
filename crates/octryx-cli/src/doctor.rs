@@ -550,7 +550,7 @@ async fn check_harnesses(
     }
 }
 
-async fn read_harness_version(binary: &Path, adapter: &dyn Adapter) -> Result<String> {
+pub(crate) async fn read_harness_version(binary: &Path, adapter: &dyn Adapter) -> Result<String> {
     let mut command = Command::new(binary);
     command
         .args(adapter.version_args())
