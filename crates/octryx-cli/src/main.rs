@@ -10,6 +10,7 @@ mod mcp;
 mod monitor;
 mod prefix;
 mod prepare;
+mod project;
 mod raw;
 mod runtime;
 mod sandbox_setup;
@@ -91,6 +92,11 @@ enum Commands {
     Workspace {
         #[command(subcommand)]
         action: workspace::Action,
+    },
+    /// Consulta ou vincula a identidade do projeto em `octryx/projeto.toml`.
+    Projeto {
+        #[command(subcommand)]
+        action: project::Action,
     },
     /// Consulta ou instala a última versão estável verificada.
     Update {
@@ -521,6 +527,9 @@ async fn main() -> Result<()> {
         Commands::Workspace { action } => {
             return workspace::run(action, cli.data_dir.as_deref(), cli.json);
         }
+        Commands::Projeto { action } => {
+            return project::run(action, cli.data_dir, cli.json);
+        }
         Commands::Update { check } => {
             return update::run(cli.data_dir, cli.json, check, false).await;
         }
@@ -590,6 +599,7 @@ async fn main() -> Result<()> {
         Commands::Monitor { .. }
         | Commands::Continue { .. }
         | Commands::Workspace { .. }
+        | Commands::Projeto { .. }
         | Commands::Update { .. }
         | Commands::Rollback
         | Commands::Board(_)

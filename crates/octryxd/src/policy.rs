@@ -1404,6 +1404,7 @@ mod tests {
             ("write_to_file", "TargetFile"),
         ] {
             for target in [
+                "octryx/projeto.toml",
                 "octryx.toml",
                 "./.claude/hooks/x.sh",
                 "src/../.mcp.json",
