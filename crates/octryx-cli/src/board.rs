@@ -78,6 +78,9 @@ enum Cmd {
         depende: Vec<String>,
         #[arg(long)]
         recurso: Vec<String>,
+        /// Comando local autorizado pelo operador. Repita para incluir mais checks.
+        #[arg(long, required = true)]
+        check: Vec<String>,
         #[arg(long)]
         confirmar: Option<String>,
     },
@@ -91,6 +94,7 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
             permitir,
             depende,
             recurso,
+            check,
             confirmar,
         } => {
             let root = super::prepare::root()?;
@@ -104,6 +108,7 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
                     paths: permitir,
                     depends_on: depende,
                     resources: recurso,
+                    checks: check,
                     version: args.versao,
                     confirmation: confirmar,
                 },

@@ -549,6 +549,9 @@ pub struct Handoff {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub resources: Vec<String>,
+    /// Supplied by the operator, never copied from provider fields.
+    #[serde(default)]
+    pub checks: Vec<String>,
     pub version: Option<u64>,
     pub confirmation: Option<String>,
 }
@@ -608,7 +611,15 @@ pub async fn handoff(root: &Path, data: &Path, input: Handoff) -> Result<serde_j
         &view["connection"]["account"],
         &view["connection"]["map"]["board"],
     ));
-    let task = json!({"id":format!("board-{}",&key[..24]),"run_id":input.run,"repo":repo,
+    ensure!(
+        !input.checks.is_empty()
+            && input
+                .checks
+                .iter()
+                .all(|c| !c.trim().is_empty() && !c.contains(['\n', '\r', '\0'])),
+        "informe um comando de validação local por linha"
+    );
+    let task = json!({"checks":input.checks,"id":format!("board-{}",&key[..24]),"run_id":input.run,"repo":repo,
         "goal":format!("{} — {}",fields.title,fields.objective),
         "acceptance":[fields.acceptance],"allowed_paths":input.paths,
         "delivery":{"depends_on":input.depends_on,"resources":input.resources},

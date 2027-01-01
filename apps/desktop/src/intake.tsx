@@ -608,6 +608,7 @@ function Delegate({
   const [run, setRun] = useState(runs[0]);
   const [paths, setPaths] = useState("");
   const [deps, setDeps] = useState("");
+  const [checks, setChecks] = useState("");
   const [resources, setResources] = useState("");
   const split = (text: string) => text.split(/[,\s]+/).filter(Boolean);
   const [busy, lock] = useState(false);
@@ -631,6 +632,7 @@ function Delegate({
           provider,
           depends_on: split(deps),
           resources: split(resources),
+          checks: checks.split("\n").map((c) => c.trim()).filter(Boolean),
           paths: paths
             .split("\n")
             .map((p) => p.trim())
@@ -706,6 +708,18 @@ function Delegate({
               }}
             />
           </label>
+          <label>
+            Comandos de validação locais, um por linha
+            <textarea
+              disabled={busy}
+              value={checks}
+              onChange={(e) => {
+                setChecks(e.target.value);
+                review(undefined);
+              }}
+            />
+          </label>
+          <p>Autorize apenas comandos que você verificou. O texto do card não será executado.</p>
           {proof ? (
             <>
               <pre>{JSON.stringify(proof.task, null, 2)}</pre>
@@ -722,7 +736,7 @@ function Delegate({
               </button>
             </>
           ) : (
-            <button disabled={busy || !paths.trim()} onClick={submit}>
+            <button disabled={busy || !paths.trim() || !checks.trim()} onClick={submit}>
               Revisar delegação
             </button>
           )}

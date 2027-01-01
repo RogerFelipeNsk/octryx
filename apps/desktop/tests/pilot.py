@@ -255,8 +255,12 @@ env_allow=["PATH","PROBE"]
                 intake(1, "salvar", "--id", key, body=fields)
                 intake(2, "iniciar", key)
                 handoff = ["delegar", key, "--run", rid, "--permitir", "src/**", "--recurso", "db:piloto"]
+                intake(3, *handoff, success=False)
+                handoff.extend(["--check", "git diff --check"])
                 preview = intake(3, *handoff)
-                assert "checks" not in preview["task"]
+                assert preview["task"]["checks"] == ["git diff --check"]
+                intake(3, *handoff, "--check", "false", "--confirmar",
+                       preview["confirmation"], success=False)
                 intake(3, *handoff, "--confirmar", "invalid", success=False)
                 delivered = intake(3, *handoff, "--confirmar", preview["confirmation"])
                 assert delivered["task_id"] == preview["task"]["id"]

@@ -165,6 +165,7 @@ try {
           if (
             input.run !== "run-fixture" ||
             input.paths[0] !== "src/**" ||
+            input.checks[0] !== "cargo test" ||
             input.id !== "T-7"
           )
             throw Error("contrato divergente");
@@ -239,6 +240,8 @@ try {
   await button("Salvar e validar").click();
   await button("Iniciar tarefa").click();
   await page.getByLabel(/Caminhos permitidos/).fill("src/**");
+  if (await button("Revisar delegação").isEnabled()) throw Error("Falta check local");
+  await page.getByLabel(/Comandos de validação locais/).fill("cargo test");
   await button("Revisar delegação").click();
   await button("Cancelar delegação").click();
   await button("Revisar delegação").click();
