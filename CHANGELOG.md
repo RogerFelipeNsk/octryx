@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Report per-run token and credit totals, session coverage and the configured token budget in the delivery view.
+- Protect local board drafts with the system vault on request. Expire renewable board cache entries after a configurable interval.
+- Exercise daemon restart and recovery in the [two-project pilot](docs/esteira/ondas/1.0.md).
+
+### Changed
+
+- Update thiserror, uuid, toml_edit and the pinned installer used by the audit workflow.
+
 ## [0.11.0] - 2027-01-01
 
 ### Added

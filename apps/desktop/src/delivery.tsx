@@ -45,7 +45,19 @@ type Node = {
   issues: number[];
   history: { kind: string; at: string; round?: number }[];
 };
-type Plan = { run: string; status: string; nodes: Node[] };
+type Plan = {
+  usage?: {
+    sessions: number;
+    with_tokens: number;
+    with_credits: number;
+    uncached_tokens: number | null;
+    credits_milli: number | null;
+    token_budget: number | null;
+  };
+  run: string;
+  status: string;
+  nodes: Node[];
+};
 const events: Record<string, string> = {
   created: "Tarefa criada",
   assigned: "Worker atribuído",
@@ -651,6 +663,14 @@ export function Delivery({
             {!agents.length && <p>Sem agentes ativos</p>}
           </div>
           <div>
+            <h3>Consumo da execução</h3>
+            {connected && current?.usage ? (
+              <Consumption usage={current.usage} />
+            ) : (
+              <p>Sem medição</p>
+            )}
+          </div>
+          <div>
             <h3>Atividade</h3>
             {task?.history.length ? (
               task.history.slice(0, 5).map((e, i) => (
@@ -666,5 +686,40 @@ export function Delivery({
         </div>
       </div>
     </div>
+  );
+}
+
+function Consumption({ usage: u }: { usage: NonNullable<Plan["usage"]> }) {
+  const measured = u.uncached_tokens != null;
+  return (
+    <>
+      {measured && u.token_budget != null && u.token_budget > 0 && (
+        <progress
+          aria-label="Orçamento de tokens"
+          value={u.uncached_tokens ?? 0}
+          max={u.token_budget}
+        />
+      )}
+      <p>
+        {measured
+          ? u.uncached_tokens?.toLocaleString("pt-BR") + " tokens sem cache"
+          : "Tokens não informados"}
+        {u.token_budget != null &&
+          " · limite " + u.token_budget.toLocaleString("pt-BR")}
+        <small>
+          {u.with_tokens}/{u.sessions} sessões com tokens
+        </small>
+      </p>
+      <p>
+        {u.credits_milli != null
+          ? (u.credits_milli / 1000).toLocaleString("pt-BR", {
+              maximumFractionDigits: 3,
+            }) + " créditos"
+          : "Créditos não informados"}
+        <small>
+          {u.with_credits}/{u.sessions} sessões com créditos
+        </small>
+      </p>
+    </>
   );
 }

@@ -50,6 +50,8 @@ export type Check = {
   proximo: string;
 };
 type View = {
+  encrypted?: boolean;
+  retention_days?: number;
   readiness?: Check[];
   version: number;
   connection?: {
@@ -162,6 +164,7 @@ function Workspace({
   query: string;
 } & Embedded) {
   const [view, setView] = useState<View>();
+  const [retention, keep] = useState("");
   const [mapping, map] = useState(initial);
   const [fields, edit] = useState(empty);
   const [selected, pick] = useState("");
@@ -250,6 +253,53 @@ function Workspace({
       </div>
       {view && (
         <>
+          <details>
+            <summary>
+              Privacidade ·{" "}
+              {view.encrypted ? "Cache cifrado" : "Armazenamento local"}
+            </summary>
+            {provider === "local" && !view.encrypted && (
+              <>
+                <p>
+                  Rascunhos sem criptografia própria. A proteção usa o cofre do
+                  sistema e exige a chave para todas as leituras futuras.
+                </p>
+                <button disabled={blocked} onClick={() => act("protect")}>
+                  Cifrar rascunhos no cofre
+                </button>
+              </>
+            )}
+            {c && (
+              <>
+                <p>
+                  A cópia de leitura expira no próximo acesso após{" "}
+                  {view.retention_days ?? 30} dias sem atualização. Rascunhos
+                  importados, confirmações e envios pendentes são preservados.
+                </p>
+                <label>
+                  Retenção do cache em dias
+                  <input
+                    type="number"
+                    min="1"
+                    max="365"
+                    value={retention}
+                    onChange={(e) => keep(e.target.value)}
+                  />
+                </label>
+                <button
+                  disabled={
+                    blocked ||
+                    !Number.isInteger(+retention) ||
+                    +retention < 1 ||
+                    +retention > 365
+                  }
+                  onClick={() => act("retention", { days: +retention })}
+                >
+                  Aplicar retenção
+                </button>
+              </>
+            )}
+          </details>
           {provider !== "local" && (
             <details key={String(!!c)} open={!c}>
               <summary>

@@ -71,6 +71,27 @@ def main():
     root.mkdir()
     subprocess.run(["git", "init", "-q", root], check=True)
     data = Path(os.environ["OCTRYX_DATA_DIR"])
+
+    def local(version, *args, body=None):
+        response = subprocess.run(
+            ["octryx", "--json", "board", "--versao", str(version), *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            input=json.dumps(body),
+            check=True,
+        )
+        return json.loads(response.stdout)
+
+    saved = local(0, "salvar", body={"title": "Rascunho confidencial"})
+    assert not saved["encrypted"]
+    protected = local(saved["version"], "proteger")
+    assert protected["encrypted"]
+    restored = local(protected["version"], "listar")
+    assert restored["drafts"] == saved["drafts"]
+    files = list(data.rglob("state.v1"))
+    assert files and all(b"Rascunho confidencial" not in f.read_bytes() for f in files)
+
     sock = data / "connectors" / "fixture.sock"
     sock.parent.mkdir(parents=True, mode=0o700)
     api = Fake()
@@ -125,6 +146,11 @@ def main():
             "state",
         )
         assert state["connection"]["missing"] == ["criteria"]
+        assert state["encrypted"] and state["retention_days"] == 30
+        call("retencao", "0", error="365")
+        call("retencao", "7")
+        call("listar")
+        assert state["retention_days"] == 7
         sync()
         item = "BUG-7"
         call("importar", item)

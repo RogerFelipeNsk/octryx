@@ -6,7 +6,7 @@
 | 0.9 | Preparar um projeto com o orquestrador | Detectar uma lacuna, corrigir e revalidar somente o necessário | Diagnóstico falso e excesso de contexto |
 | 0.10 | Trazer e refinar uma tarefa local ou de um board via conector | Barrar card incompleto, completar critérios e reconciliar alteração externa | Permissões, conflitos e custo de sincronização |
 | [0.11](ondas/0.11.md) | Acompanhar uma entrega no grafo | Isolar alterações, coordenar duas tarefas, revisar e ligar provas à revisão | Concorrência e recuperação |
-| 1.0 | Concluir a jornada em projetos reais | Repetir a jornada abaixo no Octryx e em outro projeto | Lacunas entre componentes |
+| [1.0](ondas/1.0.md) | Concluir a jornada em projetos reais | Repetir a jornada abaixo no Octryx e em outro projeto | Lacunas entre componentes |
 
 Priorizar o que desbloqueia a próxima demonstração, reduz risco de perda ou evita operação repetitiva. Avaliar esforço e custo de manter testes antes de promover melhorias opcionais. Cada onda termina com uma versão demonstrável, instruções de uso, evidência de teste e lista de limitações. Dependências de segurança entram antes da capacidade que exige a proteção. Uma onda com falha crítica volta para correção.
 

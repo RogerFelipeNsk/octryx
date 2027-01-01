@@ -133,6 +133,14 @@ try {
           return {
             run: args.run,
             status: "ACTIVE",
+            usage: {
+              with_tokens: 1,
+              with_credits: 1,
+              sessions: 2,
+              uncached_tokens: 50,
+              credits_milli: 125,
+              token_budget: 100,
+            },
             nodes: [
               first,
               {
@@ -250,6 +258,9 @@ try {
   await button("Esteira").click();
   await page.setViewportSize({ width: 1440, height: 930 });
   await page.getByText(/Revisão comprovada/).waitFor();
+  await page.getByText(/50 tokens sem cache/).waitFor();
+  await page.getByText(/0,125 créditos/).waitFor();
+  await page.getByText("1/2 sessões com tokens").waitFor();
   await page.locator("main").evaluate((el) => (el.scrollTop = 0));
   if (process.env.OCTRYX_SCREENSHOT)
     await page.screenshot({ path: process.env.OCTRYX_SCREENSHOT });

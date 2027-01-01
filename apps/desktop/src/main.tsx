@@ -265,7 +265,7 @@ function App() {
             </button>
           ))}
         </nav>
-        <footer>Desktop 0.11 · Local</footer>
+        <footer>Desktop 1.0 RC · Local</footer>
       </aside>
       <main>
         <header>

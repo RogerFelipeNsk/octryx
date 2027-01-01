@@ -473,6 +473,7 @@ fn start_daemon(data_dir: &Path, home: &Path, path: &std::ffi::OsStr) -> ChildGu
         if data_dir.join("octryxd.sock").exists() {
             let output = run_command(
                 Command::new(octryx_bin())
+                    .current_dir(home)
                     .arg("--data-dir")
                     .arg(data_dir)
                     .arg("status")

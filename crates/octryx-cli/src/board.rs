@@ -15,6 +15,12 @@ pub struct Args {
 #[derive(Debug, clap::Subcommand)]
 enum Cmd {
     Listar,
+    /// Cifra rascunhos locais com uma chave no cofre do sistema.
+    Proteger,
+    /// Expira cópias sincronizadas ao acessar o cache após 1 a 365 dias.
+    Retencao {
+        dias: u16,
+    },
     /// Vincula o board por IDs usando --provedor NOME.
     Conectar {
         #[arg(long)]
@@ -107,6 +113,8 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
             return Ok(());
         }
         Listar => Action::Show,
+        Proteger => Action::Protect,
+        Retencao { dias } => Action::Retention { days: dias },
         Conectar {
             board,
             grupo,

@@ -222,7 +222,8 @@ impl SessionService {
                 "commit":proof.commit,"reviewer":proof.reviewer,"checks":proof.checks,"issues":proof.issues,
                 "ready":proof.ready(s.status),"history":history}));
         }
-        Ok(json!({"run":id,"status":run.status,"nodes":nodes}))
+        let usage = self.delivery_usage(id).await?;
+        Ok(json!({"run":id,"status":run.status,"nodes":nodes,"usage":usage}))
     }
 }
 

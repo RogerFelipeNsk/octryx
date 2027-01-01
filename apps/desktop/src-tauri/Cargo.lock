@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-client"
-version = "0.11.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2416,11 +2416,11 @@ dependencies = [
 
 [[package]]
 name = "octryx-confinement"
-version = "0.11.0"
+version = "1.0.0-rc.1"
 
 [[package]]
 name = "octryx-core"
-version = "0.11.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "chrono",
  "globset",
@@ -2434,7 +2434,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-desktop"
-version = "0.11.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "chrono",
  "octryx-client",

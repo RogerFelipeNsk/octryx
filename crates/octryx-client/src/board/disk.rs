@@ -95,7 +95,8 @@ pub(super) fn run(root: &Path, data: &Path, req: Request) -> Result<serde_json::
     } else {
         State::default()
     };
-    if matches!(req.operation, Action::Connect { .. })
+    if (matches!(req.operation, Action::Connect { .. })
+        || (matches!(req.operation, Action::Protect) && provider == "local"))
         && key.is_none()
         && req.version == Some(state.version)
     {
@@ -115,6 +116,9 @@ pub(super) fn run(root: &Path, data: &Path, req: Request) -> Result<serde_json::
         fs::File::open(&dir)?.sync_all()?;
         Ok(())
     };
+    if state.expire_cache(now()) {
+        save(&state)?;
+    }
     let marker = dir.join("project.json");
     if !marker.try_exists()? {
         let mut f = tempfile::NamedTempFile::new_in(&dir)?;
@@ -153,6 +157,7 @@ pub(super) fn run(root: &Path, data: &Path, req: Request) -> Result<serde_json::
         save(&state)?;
     }
     let mut out = res?;
+    out["encrypted"] = key.is_some().into();
     out["provider"] = provider.into();
     out["calls"] = state.calls.into();
     out["bytes"] = state.bytes.into();

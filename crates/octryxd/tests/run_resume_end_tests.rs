@@ -679,6 +679,10 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
             worker_script.display()
         );
         init_git_repo_with_commit(repo, &toml).await;
+        fs::write(repo.join("AGENTS.md"), "Altere somente o componente autorizado.\ncargo test").unwrap();
+        fs::write(repo.join("README.md"), "Projeto de teste\ncargo test").unwrap();
+        git_in(repo, &["add", "AGENTS.md", "README.md"]).await;
+        git_in(repo, &["commit", "--quiet", "-m", "Guide for workers"]).await;
 
         let daemon = start_daemon(DaemonConfig {
             data_dir: data_dir.path().to_path_buf(),
@@ -741,6 +745,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
                 "token": lead_tok,
                 "task": {
                     "id": "TASK-A2-1",
+                    "delivery": {"resources": ["db:orders"]},
                     "goal": "Implementar feature completa após retomada",
                     "acceptance": ["Arquivo criado e validado"],
                     "allowed_paths": ["src/**"],
@@ -760,6 +765,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
                 }),
             )
             .await;
+        assert!(ws_resp.get("error").is_none(), "{ws_resp}");
         let worker_spawned: AgentSpawnResult =
             serde_json::from_value(ws_resp["result"].clone()).unwrap();
         let worker_tok = wait_for_file(&worker_tok_file).await;
@@ -813,6 +819,18 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
         let question=ask["result"]["message_id"].as_str().unwrap();
         send_claude_hook(&mut rpc, &worker_tok, "Stop", serde_json::json!({})).await;
 
+        let usage = rpc.call("session.usage", serde_json::json!({
+            "session_id": "lead-a2",
+            "usage": {
+                "tokens": {"input": 123, "cached": 23, "output": 27},
+                "credits_milli": 214
+            }
+        })).await;
+        assert!(usage.get("error").is_none(), "{usage}");
+        let delivery = serde_json::json!({"run_id": "run-lead-a2"});
+        let before = rpc.call("run.delivery", delivery.clone()).await;
+        assert_eq!(before["result"]["usage"]["uncached_tokens"], 127);
+        assert_eq!(before["result"]["nodes"][0]["reserved"], true);
         let pause_resp = rpc
             .call(
                 METHOD_RUN_PAUSE,
@@ -824,6 +842,10 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
             .await;
         assert!(pause_resp.get("error").is_none(), "pause: {pause_resp:?}");
 
+        let paused_plan = rpc.call("run.delivery", delivery.clone()).await;
+        assert_eq!(paused_plan["result"]["nodes"][0]["reserved"], true);
+        assert_eq!(paused_plan["result"]["nodes"][0]["resources"][0], "db:orders");
+        assert_eq!(paused_plan["result"]["usage"]["credits_milli"], 214);
         // Sessão nova sobe com `--session-id`; é esse id que a retomada tem de manter.
         let argv = |raw: String| serde_json::from_str::<Vec<String>>(&raw).unwrap();
         let value_of = |args: &[String], flag: &str| {
@@ -962,6 +984,14 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(final_status, TaskStatus::Approved);
+        let after = rpc.call("run.delivery", delivery).await;
+        let done = &after["result"]["nodes"][0];
+        assert_eq!(done["ready"], true, "{done}");
+        assert_eq!(done["commit"], head);
+        assert_eq!(done["reserved"], false);
+        assert_eq!(done["limits"], before["result"]["nodes"][0]["limits"]);
+        assert_eq!(after["result"]["usage"]["uncached_tokens"], 127);
+        assert_eq!(after["result"]["usage"]["credits_milli"], 214);
         assert!(!invasao.exists());
         let avisos = || SubjectFilter::parse("runs.run-lead-a2.policy_changed").unwrap();
         let eventos = daemon.bus().list(&avisos(), Some(1), 100).await.unwrap();

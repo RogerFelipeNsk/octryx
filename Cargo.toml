@@ -15,7 +15,7 @@ members = [
 exclude = ["apps/desktop/src-tauri", "spikes", "spikes/*"]
 
 [workspace.package]
-version = "0.11.0"
+version = "1.0.0-rc.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = ""

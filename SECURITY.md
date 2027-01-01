@@ -4,6 +4,10 @@
 
 This document describes the [0.11.0 release](https://github.com/RogerFelipeNsk/octryx/releases/tag/v0.11.0). Check both `octryx --version` and `octryxd --version` when reporting a problem. Use `octryx status` to identify the running daemon. See [upgrade instructions](README.md#upgrade-an-existing-installation) and the [changelog](CHANGELOG.md) for fixes in later releases.
 
+## Board data in the 1.0 release candidate
+
+Connected caches require the system vault. Local drafts remain plaintext until you run `octryx board --versao N proteger`. Keep access to the original vault and data directory. Losing the key can make protected data unreadable. Expiry runs on access and covers renewable cards and pagination only. Imported drafts, queued changes and receipts persist. See the [retention guide](docs/esteira/ondas/1.0.md).
+
 ## Reporting a Vulnerability
 
 Please report suspected vulnerabilities privately through GitHub's security advisory flow:
