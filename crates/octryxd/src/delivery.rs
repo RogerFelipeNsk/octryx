@@ -1,6 +1,8 @@
 //! Reservas derivadas do log. Pausar ou reiniciar não expira uma reserva.
 use crate::{CoreService, SessionError, SessionService};
-use octryx_core::{Event, Participant, RunId, Task, TaskState, TaskStatus, api::RunStatus};
+use octryx_core::{
+    DeliveryId, Event, Participant, RunId, Task, TaskState, TaskStatus, api::RunStatus,
+};
 use serde_json::{Value, json};
 
 fn prefix(pattern: &str) -> String {
@@ -110,30 +112,45 @@ fn occupied(s: &TaskState) -> bool {
     !s.status.is_terminal() && s.status != TaskStatus::Created
 }
 
+// A entrega é uma projeção dos contratos imutáveis e eventos de todas as
+// execuções do projeto. Trocar o lead ou reabrir o daemon não duplica tarefas.
+struct ProjectTasks {
+    tasks: Vec<TaskState>,
+    runs: std::collections::HashMap<RunId, RunStatus>,
+}
+
 impl SessionService {
     // O chamador que efetua a atribuição mantém task_spawn_lock até o CAS.
-    async fn peers(&self, core: &CoreService, id: &RunId) -> Result<Vec<TaskState>, SessionError> {
+    async fn peers(&self, core: &CoreService, id: &RunId) -> Result<ProjectTasks, SessionError> {
         self.ensure_runs_loaded().await?;
         let related = {
             let runs = self.inner.runs.read().expect("runs");
             let Some(run) = runs.get(id) else {
-                return Ok(vec![]);
+                return Err(SessionError::RunNotFound(id.clone()));
             };
             runs.values()
-                .filter(|r| {
-                    r.run_id == *id || (r.workdir == run.workdir && r.status != RunStatus::Ended)
-                })
-                .map(|r| r.run_id.clone())
-                .collect::<std::collections::HashSet<_>>()
+                .filter(|r| r.workdir == run.workdir)
+                .map(|r| (r.run_id.clone(), r.status))
+                .collect::<std::collections::HashMap<_, _>>()
         };
         let mut peers = vec![];
         for tid in core.list_all_task_ids().await? {
             let s = core.get_task(&tid).await?;
-            if s.run_id.as_ref().is_some_and(|id| related.contains(id)) {
+            let Some(owner) = s.run_id.as_ref() else {
+                continue;
+            };
+            if let Some(status) = related.get(owner)
+                && (owner == id
+                    || *status != RunStatus::Ended
+                    || s.contract.as_ref().and_then(Task::delivery_id).is_some())
+            {
                 peers.push(s);
             }
         }
-        Ok(peers)
+        Ok(ProjectTasks {
+            tasks: peers,
+            runs: related,
+        })
     }
     async fn waiting(
         core: &CoreService,
@@ -142,10 +159,12 @@ impl SessionService {
     ) -> Result<Option<String>, SessionError> {
         if let Some(plan) = &task.delivery {
             for id in &plan.depends_on {
-                let Some(dep) = peers
-                    .iter()
-                    .find(|s| s.task_id == *id && s.run_id == task.run_id)
-                else {
+                let Some(dep) = peers.iter().find(|s| {
+                    s.task_id == *id
+                        && s.contract
+                            .as_ref()
+                            .is_some_and(|dep| task.shares_delivery(dep))
+                }) else {
                     return Ok(Some(format!("Dependência indisponível · {id}")));
                 };
                 if dep.status != TaskStatus::Approved
@@ -205,23 +224,39 @@ impl SessionService {
             return Ok(None);
         };
         let core = CoreService::new(self.inner.bus.clone());
-        let peers = self.peers(&core, id).await?;
-        Self::waiting(&core, task, &peers).await
+        let peers = match self.peers(&core, id).await {
+            // Contratos manuais podem usar uma referência externa, sem run no daemon.
+            Err(SessionError::RunNotFound(_)) if task.delivery.is_none() => return Ok(None),
+            result => result?,
+        };
+        Self::waiting(&core, task, &peers.tasks).await
     }
     pub(crate) async fn delivery_report(
         &self,
         core: &CoreService,
         id: &RunId,
+        delivery_id: Option<&DeliveryId>,
     ) -> Result<Value, SessionError> {
         let run = self.run_get(id).await?;
         let peers = self.peers(core, id).await?;
         let mut nodes = vec![];
         let mut wave: Vec<&Task> = vec![];
-        for s in peers.iter().filter(|s| s.run_id.as_ref() == Some(id)) {
+        for s in &peers.tasks {
             let Some(task) = &s.contract else { continue };
+            let Some(owner) = s.run_id.as_ref() else {
+                continue;
+            };
+            match delivery_id {
+                Some(key) if task.delivery_id() != Some(key) => continue,
+                None if owner != id => continue,
+                _ => {}
+            }
+            let status = peers.runs[owner];
             let mut wait = None;
-            if s.status == TaskStatus::Created {
-                wait = Self::waiting(core, task, &peers).await?;
+            if s.status == TaskStatus::Created && status == RunStatus::Ended {
+                wait = Some("Execução encerrada".to_owned());
+            } else if s.status == TaskStatus::Created {
+                wait = Self::waiting(core, task, &peers.tasks).await?;
                 if wait.is_none() {
                     wait = wave.iter().find_map(|t| {
                         conflict(t, task).map(|key| format!("Simulação · {} · {key}", t.id))
@@ -249,15 +284,17 @@ impl SessionService {
             } else {
                 None
             };
-            nodes.push(json!({"id":s.task_id,"status":s.status,"round":s.round,"revision":s.revision,
+            nodes.push(json!({"id":s.task_id,"delivery_id":plan.id,"run_id":owner,"run_status":status,"status":s.status,"round":s.round,"revision":s.revision,
                 "worker":worker,"goal":task.goal,"paths":task.allowed_paths,"limits":task.limits,"rounds_total":s.rounds_total,
                 "base":s.base_commit,"criteria":task.acceptance,"depends_on":plan.depends_on,"resources":plan.resources,
-                "planned":task.delivery.is_some(),"reserved":occupied(s) && run.status!=RunStatus::Ended,"wait":wait,
+                "planned":task.delivery.is_some(),"reserved":occupied(s) && (plan.id.is_some() || status!=RunStatus::Ended),"wait":wait,
                 "commit":proof.commit,"reviewer":proof.reviewer,"checks":proof.checks,"issues":proof.issues,
                 "ready":proof.ready(s.status),"history":history}));
         }
         let usage = self.delivery_usage(id).await?;
-        Ok(json!({"run":id,"status":run.status,"nodes":nodes,"usage":usage}))
+        Ok(
+            json!({"run":id,"delivery_id":delivery_id,"status":run.status,"nodes":nodes,"usage":usage}),
+        )
     }
 }
 

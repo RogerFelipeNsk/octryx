@@ -26,7 +26,7 @@ pub use domain::{
     TaskStatus, Verdict, VerdictItem, VerdictKind,
 };
 pub use error::{FieldError, TaskValidationError, ValidationError};
-pub use ids::{EventId, Participant, RunId, SessionId, TaskId};
+pub use ids::{DeliveryId, EventId, Participant, RunId, SessionId, TaskId};
 pub use session::{
     OscSequence, ScreenView, SessionRole, SessionState, StartupDialog, StartupDialogKind,
     StateChange, StateSource,

@@ -749,7 +749,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
                 "token": lead_tok,
                 "task": {
                     "id": "TASK-A2-1",
-                    "delivery": {"resources": ["db:orders"]},
+                    "delivery": {"id":"orders", "resources": ["db:orders"]},
                     "goal": "Implementar feature completa após retomada",
                     "acceptance": ["Arquivo criado e validado"],
                     "allowed_paths": ["src/**"],
@@ -1002,7 +1002,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
             "task": {
                 "id":"TASK-A2-2","goal":"Usar o arquivo aprovado",
                 "acceptance":["consome a implementação"],"allowed_paths":["docs/**"],
-                "delivery":{"depends_on":["TASK-A2-1"]}
+                "delivery":{"id":"orders","depends_on":["TASK-A2-1"]}
             }
         })).await;
         assert!(dependent.get("error").is_none(), "{dependent}");
@@ -1037,6 +1037,30 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
         assert_eq!(nova["result"]["decision"]["action"], "allow", "{nova:?}");
         let depois = rpc.call("policy.show", serde_json::json!({"run_id":"run-lead-a2"})).await;
         assert_eq!(depois["result"]["diferencas"].as_array().unwrap().len(), 0);
+
+        // Outro lead avança a mesma entrega sem tomar posse da tarefa aprovada.
+        let token = delivery_lead(&mut rpc, repo, "orders-next", out_tmp.path()).await;
+        let next = rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({
+            "token":token, "task":{
+                "id":"TASK-A2-3", "goal":"Usar a implementação", "acceptance":["ok"],
+                "allowed_paths":["integration/**"], "base_ref":head,
+                "delivery":{"id":"orders","depends_on":["TASK-A2-1"]}
+            }
+        })).await;
+        assert!(next.get("error").is_none(), "{next}");
+        let view = rpc.call("delivery.get", serde_json::json!({
+            "run_id":"run-orders-next", "delivery_id":"orders"
+        })).await;
+        let nodes = view["result"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0]["commit"], head);
+        assert_eq!(nodes[0]["run_id"], "run-lead-a2");
+        assert_eq!(nodes[2]["run_id"], "run-orders-next");
+        assert!(nodes[2]["wait"].is_null());
+        let started = rpc.call(METHOD_AGENT_SPAWN, serde_json::json!({
+            "token":token,"profile":"worker_fake","task_id":"TASK-A2-3"
+        })).await;
+        assert!(started.get("error").is_none(), "{started}");
 
         daemon.shutdown().await.unwrap();
     })
@@ -1767,4 +1791,167 @@ env_allow = ["PATH", "WORKER_TOK_OUT"]
     })
     .await
     .unwrap();
+}
+
+async fn delivery_lead(rpc: &mut RpcClient, repo: &Path, session: &str, out: &Path) -> String {
+    let file = out.join(format!("{session}.tok"));
+    let result = rpc
+        .call(
+            METHOD_SESSION_SPAWN,
+            serde_json::json!({
+                "profile":"lead_fake","role":"lead","workdir":repo,"session_id":session,
+                "env":{"PATH":std::env::var("PATH").unwrap(),"LEAD_TOK_OUT":file},
+                "cols":80,"rows":24
+            }),
+        )
+        .await;
+    assert!(result.get("error").is_none(), "{result}");
+    wait_for_file(&file).await
+}
+
+#[tokio::test]
+async fn delivery_is_scoped_to_project_and_holds_reservations_across_runs_and_restart() {
+    use serde_json::json;
+
+    let data = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let fake = out.path().join("lead.py");
+    write_fake_agent_script(&fake, "LEAD");
+    let toml = format!(
+        r#"
+[notify]
+command = []
+[policy]
+lead_sandbox = "none"
+worker_sandbox = "none"
+[agents.lead_fake]
+command = "{}"
+adapter = "pty-generic"
+env_allow = ["PATH", "LEAD_TOK_OUT"]
+"#,
+        fake.display()
+    );
+    for repo in [&project, &other] {
+        init_git_repo_with_commit(repo.path(), &toml).await;
+    }
+    let config = || DaemonConfig {
+        data_dir: data.path().into(),
+        rebuild_projections: true,
+    };
+    let daemon = start_daemon(config()).await.unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let a = delivery_lead(&mut rpc, project.path(), "first", out.path()).await;
+    let b = delivery_lead(&mut rpc, project.path(), "second", out.path()).await;
+    delivery_lead(&mut rpc, other.path(), "outside", out.path()).await;
+    let scope = |run: &str| json!({"run_id":run,"delivery_id":"orders"});
+    let view = rpc.call("delivery.get", scope("run-second")).await;
+    assert_eq!(view["result"]["nodes"], json!([]), "{view}");
+    let invalid = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-second","delivery_id":"../bad"}),
+        )
+        .await;
+    assert!(invalid.get("error").is_some(), "{invalid}");
+    let task = |id: &str, run: &str, delivery: &str, deps: &[&str]| {
+        json!({"task":{
+            "run_id":run,"id":id,"goal":"Atualizar pedidos","acceptance":["OK"],
+            "allowed_paths":[format!("src/{id}/**")],
+            "delivery":{"id":delivery,"resources":["db:orders"],"depends_on":deps}
+        }})
+    };
+    let first = rpc
+        .call("task.create", task("A", "run-first", "orders", &[]))
+        .await;
+    assert!(first.get("error").is_none(), "{first}");
+    let active = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            json!({"token":a,"profile":"lead_fake","task_id":"A"}),
+        )
+        .await;
+    assert!(active.get("error").is_none(), "{active}");
+    for (run, delivery) in [
+        ("run-outside", "orders"),
+        ("run-second", "another"),
+        ("run-first", "another"),
+    ] {
+        let denied = rpc
+            .call("task.create", task("B", run, delivery, &["A"]))
+            .await;
+        assert_eq!(denied["error"]["code"], -32002, "{denied}");
+    }
+    let duplicate = rpc
+        .call("task.create", task("A", "run-second", "orders", &[]))
+        .await;
+    assert!(duplicate.get("error").is_some(), "{duplicate}");
+    let second = rpc
+        .call("task.create", task("B", "run-second", "orders", &["A"]))
+        .await;
+    assert!(second.get("error").is_none(), "{second}");
+    let unrelated = rpc
+        .call("task.create", task("C", "run-second", "other", &[]))
+        .await;
+    assert!(unrelated.get("error").is_none(), "{unrelated}");
+    let blocked = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            json!({"token":b,"profile":"lead_fake","task_id":"C"}),
+        )
+        .await;
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("Reserva de A")),
+        "{blocked}"
+    );
+    let outside = rpc.call("delivery.get", scope("run-outside")).await;
+    assert_eq!(outside["result"]["nodes"], json!([]), "{outside}");
+    let end = rpc
+        .call(METHOD_RUN_END, json!({"run_id":"run-first"}))
+        .await;
+    assert!(end.get("error").is_none(), "{end}");
+    drop(rpc);
+    daemon.shutdown().await.unwrap();
+
+    let daemon = start_daemon(config()).await.unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let view = rpc.call("delivery.get", scope("run-second")).await;
+    let nodes = view["result"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2, "{view}");
+    assert_eq!(nodes[0]["id"], "A");
+    assert_eq!(nodes[0]["delivery_id"], "orders");
+    assert_eq!(nodes[0]["run_status"], "ENDED");
+    assert_eq!(nodes[0]["reserved"], true, "{view}");
+    assert_eq!(nodes[1]["id"], "B");
+    assert!(
+        nodes[1]["wait"]
+            .as_str()
+            .is_some_and(|s| s.contains("revisão")),
+        "{view}"
+    );
+    let other = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-second","delivery_id":"other"}),
+        )
+        .await;
+    assert!(
+        other["result"]["nodes"][0]["wait"]
+            .as_str()
+            .is_some_and(|s| s.contains("Reserva de A")),
+        "{other}"
+    );
+    let cancelled = rpc.call("task.cancel", json!({"task_id":"A"})).await;
+    assert!(cancelled.get("error").is_none(), "{cancelled}");
+    let view = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-second","delivery_id":"other"}),
+        )
+        .await;
+    assert!(view["result"]["nodes"][0]["wait"].is_null(), "{view}");
+    daemon.shutdown().await.unwrap();
 }

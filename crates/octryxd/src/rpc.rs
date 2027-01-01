@@ -90,6 +90,13 @@ struct CreateTaskParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DeliveryRef {
+    run_id: octryx_core::RunId,
+    delivery_id: octryx_core::DeliveryId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AssignTaskParams {
     task_id: TaskId,
     assignee: Participant,
@@ -689,6 +696,23 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
                 }
             }
         }
+        "delivery.get" => {
+            let params: DeliveryRef = match parse_params(req.params) {
+                Ok(p) => p,
+                Err((code, msg)) => return err_response(id, code, msg, None),
+            };
+            match ctx
+                .sessions
+                .delivery_report(&ctx.service, &params.run_id, Some(&params.delivery_id))
+                .await
+            {
+                Ok(data) => ok_response(id, data),
+                Err(err) => {
+                    let (code, msg, data) = err.to_rpc();
+                    err_response(id, code, msg, data)
+                }
+            }
+        }
         "run.inspect" | "run.progress" | "run.delivery" => {
             let params: RunRef = match parse_params(req.params) {
                 Ok(p) => p,
@@ -696,7 +720,7 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
             };
             let result = if req.method == "run.delivery" {
                 ctx.sessions
-                    .delivery_report(&ctx.service, &params.run_id)
+                    .delivery_report(&ctx.service, &params.run_id, None)
                     .await
             } else if req.method == "run.progress" {
                 ctx.sessions.progress_report(&params.run_id).await
@@ -1490,6 +1514,7 @@ mod tests {
             ("task.get", MethodClass::HumanRead),
             ("run.inspect", MethodClass::HumanRead),
             ("run.delivery", MethodClass::HumanRead),
+            ("delivery.get", MethodClass::HumanRead),
             ("run.progress", MethodClass::HumanRead),
             ("doctor.permissions", MethodClass::HumanRead),
             ("events.list", MethodClass::HumanRead),
