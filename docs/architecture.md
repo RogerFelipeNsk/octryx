@@ -270,4 +270,4 @@ O [roteamento por função](workflows.md#choosing-workers) pertence à configura
 
 ## 18. Workspace Rust
 
-O [mapa dos nove crates](../crates/README.md) descreve a divisão de responsabilidades. O [manifesto do workspace](../Cargo.toml) define os membros e a versão. Para validar a árvore, use `scripts/check.sh`, `scripts/linux/check.sh` e `scripts/check-sensitive.sh --all`.
+O [mapa dos dez crates](../crates/README.md) descreve a divisão de responsabilidades. O [manifesto do workspace](../Cargo.toml) define os membros e a versão. Para validar a árvore, use `scripts/check.sh`, `scripts/linux/check.sh` e `scripts/check-sensitive.sh --all`.
