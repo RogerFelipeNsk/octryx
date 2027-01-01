@@ -20,7 +20,10 @@ Para criar a segunda tarefa na RUN_B, use outro rascunho, o mesmo ID de entrega 
 
 ## Limites e garantias
 
-- O projeto é identificado pelo diretório de trabalho da execução registrado pelo daemon. O mesmo ID em um segundo projeto não concede acesso. Clones em diretórios diferentes não compartilham a entrega.
+- Quando existe `octryx/projeto.toml` (neste repositório, `id = "octryx-450246a6d620"`), o projeto é identificado por esse ID versionado; a pasta `octryx/` é protegida contra escrita por workers. Dois clones com o mesmo ID compartilham entregas no daemon e o board local (rascunhos, cards e delegação) somente após confirmação humana na CLI (`octryx projeto vincular [--confirmar]`, exigindo humano fora de sessões e do sandbox via `require_human()`), sem migrar nem apagar dados existentes.
+- Sem `octryx/projeto.toml`, vale o comportamento por pasta: a identidade fica restrita ao diretório de trabalho da execução registrado pelo daemon.
+- Um clone sem vínculo confirmado permanece isolado e recebe `aviso` orientando rodar `octryx projeto vincular`. O mesmo ID em um segundo projeto sem vínculo confirmado não concede acesso.
+- Se dois clones vinculados já tinham estado próprio de board (`state.v1`), cada um continua vendo o seu e recebe `aviso` dizendo que o board não está compartilhado (nenhum estado é apagado, movido ou reescrito). A credencial do board continua sendo de cada pasta.
 - Uma dependência exige a mesma entrega e o mesmo projeto. A tarefa consumidora aguarda revisão e resultados válidos. O checkout precisa conter o commit aprovado. A integração continua explícita.
 - Trocar a execução não altera o identificador da tarefa criada a partir do mesmo rascunho na mesma entrega. Uma nova confirmação não cria uma segunda cópia. Trocar a execução invalida o hash da prévia.
 - Encerrar uma execução não transfere uma tarefa em andamento para outro worker. Tarefas não terminais que já reservaram recursos continuam protegidas. Confira o estado da tarefa antes de cancelar trabalho abandonado.
@@ -28,4 +31,4 @@ Para criar a segunda tarefa na RUN_B, use outro rascunho, o mesmo ID de entrega 
 
 ## Verificar
 
-`cargo test --locked -p octryxd --test run_resume_end_tests` cobre isolamento, reservas e dependências. O [piloto de integração](0.12.md) repete o fluxo com o mesmo ID em dois projetos, reinicia o daemon, encerra a execução original e consulta os contratos pela execução seguinte. Os clientes de IA continuam simulados.
+`cargo test --locked -p octryxd --test run_resume_end_tests` cobre isolamento, reservas e dependências. O [piloto de integração](0.12.md) repete o fluxo com o mesmo ID em dois projetos, reinicia o daemon, encerra a execução original e consulta os contratos pela execução seguinte. As [evidências e limites da onda 0.12](0.12.md#evidências) registram que as rodadas fora do sandbox no macOS cobrem até `8e1b2ee` e `94adbb93` com `525aca0` e ainda não cobrem a T2b (`5895ae7`), a T5, Linux nem clientes de IA reais.

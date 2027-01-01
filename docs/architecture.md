@@ -87,7 +87,7 @@ O desenho representa clientes integrados. Um cliente PTY genérico tem menos rec
 | [Atualizador](../crates/octryx-cli/src/update/mod.rs) | Verificação da release, troca de binários, teste de saúde e rollback. |
 | [Projetos](../crates/octryx-core/src/workspace.rs) e [acesso](../crates/octryx-core/src/access.rs) | Descoberta de repositórios, dependências e interseção de permissões. |
 | [Consumo](../crates/octryxd/src/usage.rs) e [roteamento](../crates/octryxd/src/routing.rs) | Contadores por sessão, orçamento e escolha de perfil. |
-| [Resumos](../crates/octryxd/src/wave.rs) e [limpeza](../crates/octryxd/src/clean.rs) | Projeção das decisões e verificação das worktrees após a entrega. |
+| [Resumos](../crates/octryxd/src/wave.rs) e [limpeza](../crates/octryxd/src/clean.rs) | Projeção das decisões, uso de disco por categoria (`clean.list`) e verificação das worktrees após a entrega. |
 
 ## 6. Event bus embutido
 
@@ -103,6 +103,7 @@ Os [tipos de domínio](../crates/octryx-core/src/domain.rs), os [contratos da AP
 - **Base.** Sem `base_ref` explícita, vale a base configurada no projeto de um workspace gerenciado ou o HEAD do lead em um repositório avulso. Uma referência explícita precisa existir localmente. O sistema registra o commit de partida e o utiliza para comparar a entrega.
 - **Evento.** A execução, a tarefa, a origem e a relação de causa permitem vincular a entrega aos seus checks e ao parecer. Um parecer antigo não autoriza um novo commit.
 - **Veredito.** `verdict` indica aprovação ou pedido de mudanças. `summary` resume a decisão e `items` contém os apontamentos.
+- **Identidade do projeto.** Quando `octryx/projeto.toml` existe (pasta `octryx/` protegida contra escrita por workers), o ID versionado permite compartilhar entregas no daemon e o board local (`state.v1`: rascunhos, cards e delegação) entre clones cujo vínculo foi confirmado por humano na CLI (`octryx projeto status` e `octryx projeto vincular [--confirmar]`, via `require_human()`), sem migrar nem apagar dados existentes. Sem `octryx/projeto.toml`, vale o comportamento por pasta. Clone sem vínculo confirmado fica isolado com `aviso` orientando rodar `octryx projeto vincular`. Se dois clones já tinham `state.v1`, cada um mantém o seu com `aviso` de que o board não está compartilhado. A credencial do board continua por pasta.
 
 ## 8. Máquina de estados da task
 
@@ -258,9 +259,13 @@ O isolamento não separa contas do mesmo usuário do sistema. Não conceda acess
 
 `octryx consumo onda` usa telemetria local compatível. Com `--vigiar`, acompanha as faixas de 30%, 20% e 10% de saldo. Registre clientes sem telemetria ao comparar sessões. Contagens locais e tamanho das mensagens não determinam o custo faturado.
 
+O log bruto de terminal (`pty.raw.log`) fica desligado por padrão e só liga na configuração global com `[daemon] raw_pty_log = true` ou com `OCTRYX_RAW_PTY_LOG`; o `octryx.toml` do projeto não pode habilitá-lo. Logs gravados antes desta versão permanecem no disco.
+
+Para uso de disco e limpeza simulada, `clean.list`, `octryx clean` / `octryx clean --dry-run` (padrão sem `--apply`; `--dry-run` com `--apply` são recusados) e a seção somente leitura em Configurações no Desktop exibem o total de `<data_dir>` por categoria (`worktrees`, `sessions`, `database`, `boards`, `runs`, `sandbox`, `other`) e o espaço liberável simulado, preservando todo trabalho não integrado.
+
 ## 17. Configuração
 
-Os padrões internos são combinados com `~/.config/octryx/config.toml` e `octryx.toml` do projeto. Use `octryx config show` para conferir as origens. Uma execução ativa preserva uma cópia das configurações protegidas.
+Os padrões internos são combinados com `~/.config/octryx/config.toml` e `octryx.toml` do projeto. Use `octryx config show` para conferir as origens. Uma execução ativa preserva uma cópia das configurações protegidas. A opção `[daemon] raw_pty_log` (padrão `false`) é exclusiva da configuração global ou da variável `OCTRYX_RAW_PTY_LOG` e é recusada em `octryx.toml`. O identificador versionado do projeto fica em `octryx/projeto.toml` (pasta `octryx/` protegida contra escrita por workers).
 
 Para ativar um fluxo, revise o [exemplo](workflows.example.toml), adapte os perfis e as concessões do sandbox global e defina `workflow = "entrega"` no topo do arquivo do projeto. Os comandos do exemplo usam `/bin/echo`. Consulte as [regras de configuração](workflows.md#enable-a-workflow) antes de usar um comando real.
 

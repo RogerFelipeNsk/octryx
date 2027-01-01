@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - [Track a delivery across runs](docs/esteira/ondas/entregas.md) in the Desktop and CLI with a project-scoped ID, explicit dependencies and revision evidence.
+- Version project identity in `octryx/projeto.toml` (with `octryx/` protected from worker writes) and confirm local clone links via `octryx projeto status` and `octryx projeto vincular [--confirmar]` (human-only outside sessions and the OS sandbox).
+- Share daemon deliveries and local board state (drafts, cards and delegation) across confirmed clones without migrating or deleting existing data. Unconfirmed clones stay isolated with a warning; if both clones already have their own `state.v1`, each keeps seeing its own with a warning. Projects without `octryx/projeto.toml` keep the per-directory behavior.
+- Report `<data_dir>` disk usage by category (`worktrees`, `sessions`, `database`, `boards`, `runs`, `sandbox`, `other`) and simulated removable space via `clean.list`, `octryx clean --dry-run` (default without `--apply`; `--dry-run` and `--apply` together are refused) and a read-only Desktop Settings section, preserving all unintegrated work.
 
 - Report per-run token and credit totals, session coverage and the configured token budget in the delivery view.
 - Protect local board drafts with the system vault on request. Expire renewable board cache entries after a configurable interval.
@@ -23,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Disable raw terminal logging (`pty.raw.log`) by default. Opt in only via global `[daemon] raw_pty_log = true` or `OCTRYX_RAW_PTY_LOG`; project `octryx.toml` cannot enable it. Pre-existing raw logs stay on disk.
 - Update thiserror, uuid, tokio, ureq, toml_edit and the pinned installer used by the audit workflow.
 
 ## [0.11.0] - 2027-01-01
