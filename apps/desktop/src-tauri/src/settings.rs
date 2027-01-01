@@ -112,7 +112,7 @@ fn edit(home: &Path, project: Option<&Path>, change: Option<Change>) -> Result<V
         };
     }
     Ok(View {
-        readiness: project.map(octryx_client::readiness::project),
+        readiness: project.map(octryx_client::readiness::implementation),
         path: path.clone(),
         revision,
         workers: cfg.run.max_concurrent,

@@ -70,20 +70,44 @@ try {
       invoke: async (name, args) => {
         if (name === "watch") {
           args.updates.onmessage({
-            runs: [
-              {
-                id: "run-fixture",
-                status: "ACTIVE",
-                path: "/demo/one",
-                agents: [],
-                tasks: [],
-                checkpoint_tasks: [],
-                unconfined: false,
-              },
-            ],
+            runs:
+              location.search === "?empty"
+                ? []
+                : [
+                    {
+                      id: "run-fixture",
+                      status: "ACTIVE",
+                      path: "/demo/one",
+                      agents: [
+                        {
+                          id: "lead-fixture",
+                          role: "Lead",
+                          profile: "Orquestrador",
+                          model: "Modelo local",
+                          state: { state: "busy" },
+                        },
+                      ],
+                      tasks: [],
+                      checkpoint_tasks: [],
+                      unconfined: false,
+                    },
+                  ],
             approvals: [],
           });
           return new Promise(() => {});
+        }
+        if (name === "prerequisites") {
+          return [
+            "contexto",
+            "instruções do agente",
+            "validação declarada",
+          ].map((item, i) => ({
+            item,
+            estado: i === 1 && !window.fixed ? "bloqueado" : "verificado",
+            evidencia:
+              i === 1 ? (window.fixed ? "AGENTS.md" : "") : "README.md",
+            proximo: "Adicione AGENTS.md ao projeto",
+          }));
         }
         if (name === "delivery") {
           const first = {
@@ -224,12 +248,38 @@ try {
   await page.getByText(/Confirmado na origem/).waitFor();
   assert.equal(await page.evaluate(() => window.writes), 1);
   await button("Esteira").click();
+  await page.setViewportSize({ width: 1440, height: 930 });
   await page.getByText(/Revisão comprovada/).waitFor();
+  await page.locator("main").evaluate((el) => (el.scrollTop = 0));
+  if (process.env.OCTRYX_SCREENSHOT)
+    await page.screenshot({ path: process.env.OCTRYX_SCREENSHOT });
+  await page.locator(".launch button").first().click();
+  await page
+    .getByRole("textbox", { name: "Título", exact: true })
+    .fill("Preservar rascunho");
+  await page.locator(".launch button").nth(1).click();
+  await page.getByText("instruções do agente · bloqueado").waitFor();
+  await page.evaluate(() => (window.fixed = true));
+  await button("Validar novamente").click();
+  await page.getByText("instruções do agente · verificado").waitFor();
+  await page.locator(".launch button").first().click();
+  assert.equal(
+    await page
+      .getByRole("textbox", { name: "Título", exact: true })
+      .inputValue(),
+    "Preservar rascunho",
+  );
+  await page.locator(".launch button").last().click();
+  await page.locator("main").evaluate((el) => (el.scrollTop = 0));
+  if (process.env.OCTRYX_SCREENSHOT)
+    await page.screenshot({
+      path: process.env.OCTRYX_SCREENSHOT.replace(".png", "-ready.png"),
+    });
   await button("Verificação").click();
   await page.getByText("2 checks aprovados · cafe123").waitFor();
   await button("Revisão").click();
   await page.getByText("Revisão aprovada por auditor").waitFor();
-  await page.getByText("Exportar resumo").click();
+  await page.locator(".diagram").getByText("Exportar resumo").click();
   await page.getByText("Reserva de T-9 · db:total").waitFor();
   assert.equal(await page.locator(".diagram path").count(), 1);
   await button("Entrega").click();
@@ -238,6 +288,27 @@ try {
   assert.equal(await page.locator(".diagram button").count(), 1);
   console.log(
     "R07–R09 · Dependência, reserva e evidência da revisão selecionada.",
+  );
+  await page.goto("http://octryx.test/?empty");
+  await button("Esteira").click();
+  await page
+    .getByRole("combobox", { name: "Projeto" })
+    .selectOption("/demo/one");
+  await page.getByRole("heading", { name: "Criar tarefa" }).waitFor();
+  await page.getByText("Falha no total · Aberta").click();
+  await button("Importar").click();
+  await page.getByLabel(/Critérios de aceite/).fill("2+2=4");
+  await page.getByRole("textbox", { name: "Escopo", exact: true }).fill("src");
+  await page.getByRole("textbox", { name: "Como validar" }).fill("teste");
+  await button("Salvar e validar").click();
+  await page.getByText("Início bloqueado pelo repositório").waitFor();
+  assert(await button("Iniciar tarefa").isDisabled());
+  await page.evaluate(() => (window.fixed = true));
+  await button("Revalidar projeto").click();
+  await button("Iniciar tarefa").click();
+  await page.getByText(/Nenhum agente foi iniciado/).waitFor();
+  console.log(
+    "Esteira · Sem execução, bloqueio, revalidação e início com o rascunho preservado.",
   );
   assert.deepEqual(errors, []);
   console.log(

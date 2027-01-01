@@ -328,6 +328,39 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_CWD_OUT", "WORKER_STDIN_OUT"]
         Some(req_events[0].event.id)
     );
 
+    if planned {
+        fs::write(
+            repo.join("AGENTS.md"),
+            "Edite apenas o componente autorizado.",
+        )
+        .unwrap();
+        fs::write(repo.join("README.md"), "Projeto de teste\ncargo test").unwrap();
+        let denied = rpc
+            .call(
+                METHOD_AGENT_SPAWN,
+                serde_json::json!({"token":lead_tok,"profile":"claude","task_id":"TASK-WT-1"}),
+            )
+            .await;
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("commit base"),
+            "{denied}"
+        );
+        assert!(!worker_tok_file.exists());
+        assert_eq!(
+            git_in(repo, &["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            1
+        );
+        git_in(repo, &["add", "AGENTS.md", "README.md"]);
+        git_in(
+            repo,
+            &["commit", "--quiet", "-m", "Document worker instructions"],
+        );
+    }
     // 2. Lead chama agent.spawn com task_id e prompt.
     let agent_spawn_resp = rpc
         .call(

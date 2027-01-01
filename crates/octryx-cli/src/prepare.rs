@@ -1,6 +1,8 @@
 //! Diagnóstico local e determinístico. Nunca executar comandos sugeridos pelo projeto.
 use anyhow::{Context, Result, ensure};
-use octryx_client::readiness::{Check, check, project};
+#[cfg(test)]
+use octryx_client::readiness::project;
+use octryx_client::readiness::{Check, check, implementation};
 use octryx_core::{LeadSandboxMode, OctryxConfig, WorkerSandboxMode, config::ConfigSources};
 use std::{
     io::Write,
@@ -144,7 +146,7 @@ pub fn run(args: Args, json: bool) -> Result<()> {
         checks.extend(team(&dir, &args)?);
     }
     if args.somente != Some(Area::Equipe) {
-        checks.extend(project(&dir));
+        checks.extend(implementation(&dir));
     }
     let blocked = checks.iter().any(|c| c.estado == "bloqueado");
     if json {

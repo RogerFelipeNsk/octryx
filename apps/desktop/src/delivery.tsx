@@ -9,6 +9,17 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { states, project, type Row, type Board } from "./board";
+import { Intake, type Check } from "./intake";
+import {
+  FilePlus2,
+  FolderCheck,
+  CheckCircle2,
+  Circle,
+  AlertTriangle,
+  ArrowRight,
+  Activity,
+  ShieldCheck,
+} from "lucide-react";
 import "./delivery.css";
 
 type Node = {
@@ -35,6 +46,19 @@ type Node = {
   history: { kind: string; at: string; round?: number }[];
 };
 type Plan = { run: string; status: string; nodes: Node[] };
+const events: Record<string, string> = {
+  created: "Tarefa criada",
+  assigned: "Worker atribuído",
+  started: "Implementação iniciada",
+  submitted: "Revisão enviada",
+  checking: "Verificando alterações",
+  "checks.passed": "Checks aprovados",
+  "checks.failed": "Falha nos checks",
+  approved: "Revisão aprovada",
+  changes_requested: "Correção solicitada",
+  cancelled: "Tarefa cancelada",
+  resumed: "Trabalho retomado",
+};
 const stages = [
   "Worktree",
   "Implementação",
@@ -123,11 +147,15 @@ function Graph({
   );
 }
 export function Delivery({
+  folder,
+  known,
   runs,
   query,
   snapshot,
   connected,
 }: {
+  folder: string;
+  known: [string, string][];
   runs: Row[];
   query: string;
   snapshot?: Board;
@@ -165,8 +193,42 @@ export function Delivery({
       active = false;
     };
   }, [id, snapshot, connected, attempt]);
-  if (!run)
-    return <p>Abra uma execução e delegue uma tarefa pela aba Tarefas.</p>;
+  const root = folder || run?.path || "";
+  const [panel, open] = useState<"task" | "repo" | "flow" | null>(null);
+  const [scan, update] = useState(0);
+  const [result, record] = useState<{
+    root: string;
+    checks?: Check[];
+    failed?: boolean;
+  }>();
+  const checks = result?.root === root ? result?.checks : undefined;
+  const missing = checks?.filter((c) => c.estado === "bloqueado") ?? [];
+  const scanAgain = () => {
+    record(undefined);
+    update((n) => n + 1);
+  };
+  useEffect(() => {
+    if (!root) return;
+    let active = true;
+    invoke<Check[]>("prerequisites", { folder: root })
+      .then((checks) => {
+        if (!Array.isArray(checks) || !checks.length) throw Error();
+        if (active) record({ root, checks });
+      })
+      .catch(() => {
+        if (active) record({ root, failed: true });
+      });
+    return () => {
+      active = false;
+    };
+  }, [root, scan]);
+  if (!root)
+    return (
+      <p>
+        Selecione um projeto acima. Para cadastrar uma pasta antes da primeira
+        execução, rode <code>octryx board listar</code> na raiz do repositório.
+      </p>
+    );
   const current = plan?.run === id ? plan : undefined;
   const nodes = current?.nodes ?? [];
   const matches = nodes.filter((n) =>
@@ -183,168 +245,426 @@ export function Delivery({
   const stage = task ? phase(task) : 0;
   const selected = step ?? stage;
   const done = nodes.filter((n) => n.ready).length;
-  const agents = run.agents.filter((a) => a.state.state !== "exited");
+  const activePanel =
+    panel ?? (nodes.length ? "flow" : !run || current ? "task" : "flow");
+  const agents = (connected ? (run?.agents ?? []) : []).filter(
+    (a) => a.state.state !== "exited",
+  );
   return (
     <div className="pipeline">
-      <div className="picker">
-        <select
-          aria-label="Execução da esteira"
-          value={id}
-          onChange={(e) => {
-            pick(e.target.value);
-            select("");
-            focus(undefined);
-            fail("");
-          }}
+      <div className="launch">
+        <button
+          aria-pressed={activePanel === "task"}
+          onClick={() => open("task")}
         >
-          {runs.map((r) => (
-            <option value={r.id} key={r.id}>
-              {project(r.path)} · {r.id} · {r.status}
-            </option>
-          ))}
-        </select>
-        <button aria-label="Atualizar plano" onClick={() => retry(attempt + 1)}>
-          <RefreshCw size={16} />
+          <FilePlus2 size={20} />
+          <div>
+            <b>Criar ou importar</b>
+            <small>Tarefa e critérios</small>
+          </div>
+        </button>
+        <ArrowRight size={16} />
+        <button
+          aria-pressed={activePanel === "repo"}
+          onClick={() => open("repo")}
+        >
+          <FolderCheck size={20} />
+          <div>
+            <b>Repositório</b>
+            <small className={missing.length ? "waiting" : ""}>
+              {missing.length
+                ? missing.length === 1
+                  ? "1 bloqueio"
+                  : missing.length + " bloqueios"
+                : checks
+                  ? "Requisitos atendidos"
+                  : result?.failed
+                    ? "Leitura falhou"
+                    : "Validando…"}
+            </small>
+          </div>
+        </button>
+        <ArrowRight size={16} />
+        <button
+          aria-pressed={activePanel === "flow"}
+          onClick={() => open("flow")}
+        >
+          <GitBranch size={20} />
+          <div>
+            <b>Execução</b>
+            <small>
+              {done}/{nodes.length} com provas
+            </small>
+          </div>
         </button>
       </div>
-      {!connected ? (
-        <p>Reconecte o daemon para consultar as evidências.</p>
-      ) : error ? (
-        <p role="alert">{error}</p>
-      ) : !current ? (
-        <p>Carregando plano…</p>
-      ) : (
-        <>
-          <div className="summary">
-            <b>
-              {done}/{nodes.length} com provas
-            </b>{" "}
-            · {agents.length} agentes ·{" "}
-            {current.status === "PAUSED"
-              ? "Execução pausada"
-              : current.status === "ENDED"
-                ? "Histórico"
-                : nodes.filter((t) => t.reserved).length +
-                  " em execução ou reservadas"}
-          </div>
-          {agents.map((a) => (
-            <div className="person" key={a.id}>
-              {a.role} · {a.profile} · {a.model || "modelo padrão"} ·{" "}
-              {a.task_id || states[a.state.state] || a.state.state}
+      <div className="workbench">
+        <div className="canvas">
+          {activePanel === "repo" && (
+            <div className="details">
+              <h2>Preparação do repositório</h2>
+              <p>{root}</p>
+              {checks?.map((c) => (
+                <div className="requirement" key={c.item}>
+                  <b>
+                    {c.item} · {c.estado}
+                  </b>
+                  <p>{c.evidencia || c.proximo}</p>
+                </div>
+              ))}
+              <p>
+                A leitura identifica referências locais. Nenhum comando
+                encontrado foi executado.
+              </p>
+              <button className="link" onClick={scanAgain}>
+                Validar novamente
+              </button>
             </div>
-          ))}
-          {!task ? (
-            <p>
-              {nodes.length
-                ? "Nenhuma tarefa corresponde à busca."
-                : "Crie o primeiro contrato em Tarefas e confirme a delegação."}
-            </p>
-          ) : (
-            <>
-              <h2>Plano de execução</h2>
-              <Graph nodes={matches} selected={task} choose={choose} />
-              <div className="rail">
-                {stages.map((label, i) => {
-                  const Icon = icons[i];
-                  return (
-                    <button
-                      key={label}
-                      data-passed={i < stage || task.ready}
-                      aria-pressed={selected === i}
-                      onClick={() => focus(i)}
-                    >
-                      <Icon size={21} />
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="details">
-                <small>
-                  {task.id} · {states[task.status] || task.status} · Rodada{" "}
-                  {task.rounds_total}/{task.limits.max_rounds} · Limite{" "}
-                  {task.limits.max_total_minutes} min
-                </small>
-                <h2>{task.goal}</h2>
-                {task.wait && <p className="waiting">{task.wait}</p>}
-                {task.depends_on.length > 0 && (
-                  <p>Depende de {task.depends_on.join(", ")}</p>
-                )}
-                {selected === 0 && (
+          )}
+          {root && (
+            <div hidden={activePanel !== "task"}>
+              {(activePanel === "task" || panel !== null) && (
+                <Intake
+                  key={root}
+                  checks={checks}
+                  refresh={scanAgain}
+                  sent={(key, runId) => {
+                    select(key);
+                    pick(runId);
+                    focus(undefined);
+                    retry((a) => a + 1);
+                    open("flow");
+                  }}
+                  folder={root}
+                  query={query}
+                  providers={known
+                    .filter(([p]) => p === root)
+                    .map(([, v]) => v)}
+                  runs={
+                    connected
+                      ? runs
+                          .filter(
+                            (r) => r.path === root && r.status === "ACTIVE",
+                          )
+                          .map((r) => r.id)
+                      : []
+                  }
+                />
+              )}
+            </div>
+          )}
+          {activePanel === "flow" &&
+            (!run ? (
+              <p>
+                Abra uma execução neste projeto para delegar a tarefa validada.
+              </p>
+            ) : (
+              <>
+                <div className="picker">
+                  <select
+                    aria-label="Execução da esteira"
+                    value={id}
+                    onChange={(e) => {
+                      pick(e.target.value);
+                      select("");
+                      focus(undefined);
+                      fail("");
+                    }}
+                  >
+                    {runs.map((r) => (
+                      <option value={r.id} key={r.id}>
+                        {project(r.path)} · {r.id} · {r.status}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    aria-label="Atualizar plano"
+                    onClick={() => retry(attempt + 1)}
+                  >
+                    <RefreshCw size={16} />
+                  </button>
+                </div>
+                {!connected ? (
+                  <p>Reconecte o daemon para consultar as evidências.</p>
+                ) : error ? (
+                  <p role="alert">{error}</p>
+                ) : !current ? (
+                  <p>Carregando plano…</p>
+                ) : (
                   <>
-                    {task.worker && <p>Worktree · {task.worker.worktree}</p>}
-                    <p>Base · {task.base || "Aguardando atribuição"}</p>
-                    <p>
-                      {task.reserved ? "Reserva ativa" : "Escopo previsto"} ·{" "}
-                      {[...task.paths, ...task.resources].join(" · ")}
-                    </p>
+                    {!task ? (
+                      <p>
+                        {nodes.length
+                          ? "Nenhuma tarefa corresponde à busca."
+                          : "Clique em Criar ou importar e confirme a delegação da primeira tarefa."}
+                      </p>
+                    ) : (
+                      <>
+                        <div className="flowTitle">
+                          <b>{task.goal}</b>
+                          <small>Rodada {task.round}</small>
+                        </div>
+                        <div className="flowScroll">
+                          <div className="flowMap">
+                            <div className="legend">
+                              {[
+                                "Isolar",
+                                "Construir",
+                                "Provar",
+                                "Entregar",
+                              ].map((t) => (
+                                <small key={t}>{t}</small>
+                              ))}
+                            </div>
+                            <div className="lanes">
+                              <svg
+                                aria-hidden
+                                viewBox="0 0 600 218"
+                                preserveAspectRatio="none"
+                              >
+                                <path
+                                  d="M90 109H180 M210 109H255 Q268 109 268 96V49 Q268 36 281 36H343 M210 109H343 M210 109H255 Q268 109 268 122V169 Q268 182 281 182H343 M391 36H453 Q465 36 465 49V96 Q465 109 478 109H533 M391 109H533 M391 182H453 Q465 182 465 169V122 Q465 109 478 109H533"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.6"
+                                />
+                              </svg>
+                              {[0, 1, 2, 5, 3, 4].map((i) => {
+                                const Icon = icons[i] ?? ShieldCheck;
+                                const label = stages[i] ?? "Escopo";
+                                const passed = [
+                                  !!task.base,
+                                  !!task.commit,
+                                  !!task.commit,
+                                  !!task.reviewer,
+                                  task.ready,
+                                  !!task.commit,
+                                ][i];
+                                const value = [
+                                  task.base?.slice(0, 8),
+                                  task.worker?.profile ??
+                                    (task.commit ? "Concluída" : undefined),
+                                  task.commit
+                                    ? task.checks + " comandos"
+                                    : null,
+                                  task.reviewer,
+                                  task.ready ? "Com provas" : null,
+                                  task.commit ? "Verificado" : null,
+                                ][i];
+                                return (
+                                  <button
+                                    key={i}
+                                    aria-label={label}
+                                    className={"gate gate" + i}
+                                    data-passed={passed}
+                                    aria-pressed={selected === i}
+                                    onClick={() => focus(i)}
+                                  >
+                                    <Icon size={19} />
+                                    <div>
+                                      <b>{label}</b>
+                                      <small>
+                                        {value ||
+                                          (task.wait && i === 0
+                                            ? "Em espera"
+                                            : stage === i &&
+                                                task.reserved &&
+                                                current.status === "ACTIVE"
+                                              ? "Em curso"
+                                              : "Pendente")}
+                                      </small>
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                        <details className="plan" open={matches.length > 1}>
+                          <summary>
+                            Plano de execução · {matches.length} tarefas
+                          </summary>
+                          <Graph
+                            nodes={matches}
+                            selected={task}
+                            choose={choose}
+                          />
+                        </details>
+                        <div className="details">
+                          <small>
+                            {task.id} · {states[task.status] || task.status} ·
+                            Rodada {task.rounds_total}/{task.limits.max_rounds}{" "}
+                            · Limite {task.limits.max_total_minutes} min
+                          </small>
+                          <h2>{task.goal}</h2>
+                          {task.wait && <p className="waiting">{task.wait}</p>}
+                          {task.depends_on.length > 0 && (
+                            <p>Depende de {task.depends_on.join(", ")}</p>
+                          )}
+                          {selected === 0 && (
+                            <>
+                              {task.worker && (
+                                <p>Worktree · {task.worker.worktree}</p>
+                              )}
+                              <p>
+                                Base · {task.base || "Aguardando atribuição"}
+                              </p>
+                              <p>
+                                {task.reserved
+                                  ? "Reserva ativa"
+                                  : "Escopo previsto"}{" "}
+                                ·{" "}
+                                {[...task.paths, ...task.resources].join(" · ")}
+                              </p>
+                            </>
+                          )}
+                          {selected === 5 && (
+                            <p>
+                              Caminhos permitidos · {task.paths.join(", ")} ·{" "}
+                              {task.commit
+                                ? "Escopo verificado"
+                                : "Verificação pendente"}
+                            </p>
+                          )}
+                          {selected === 1 && (
+                            <p>
+                              {agents.find((a) => a.task_id === task.id)
+                                ?.profile || "Sem worker ativo"}{" "}
+                              · {task.paths.join(", ")}
+                            </p>
+                          )}
+                          {selected === 2 && (
+                            <p>
+                              {task.commit
+                                ? (task.checks
+                                    ? task.checks + " checks aprovados · "
+                                    : "Escopo verificado sem comandos de teste · ") +
+                                  task.commit
+                                : "Sem verificação válida nesta rodada"}
+                            </p>
+                          )}
+                          {selected === 3 && (
+                            <p>
+                              {task.reviewer
+                                ? "Revisão aprovada por " + task.reviewer
+                                : task.issues.length
+                                  ? "Rever critérios " + task.issues.join(", ")
+                                  : "Sem aprovação independente nesta rodada"}
+                            </p>
+                          )}
+                          {selected === 4 && (
+                            <p className={task.ready ? "proved" : "waiting"}>
+                              {task.ready
+                                ? "Revisão comprovada · " + task.commit
+                                : "Entrega pendente de checks e revisão válida"}
+                            </p>
+                          )}
+                          {task.ready && (
+                            <p>
+                              A revisão cobre o contrato completo. A lista
+                              associa os critérios ao mesmo commit.
+                            </p>
+                          )}
+                          <ol>
+                            {task.criteria.map((c, i) => (
+                              <li key={i}>
+                                {c}
+                                {task.ready && (
+                                  <small>
+                                    {" "}
+                                    · {task.commit?.slice(0, 9)} ·{" "}
+                                    {task.reviewer}
+                                  </small>
+                                )}
+                              </li>
+                            ))}
+                          </ol>
+                          <details>
+                            <summary>Eventos recentes</summary>
+                            {task.history.map((e, i) => (
+                              <p key={i}>
+                                {new Date(e.at).toLocaleString("pt-BR")} ·{" "}
+                                {events[e.kind] ?? e.kind}
+                              </p>
+                            ))}
+                          </details>
+                        </div>
+                      </>
+                    )}
                   </>
                 )}
-                {selected === 1 && (
-                  <p>
-                    {agents.find((a) => a.task_id === task.id)?.profile ||
-                      "Sem worker ativo"}{" "}
-                    · {task.paths.join(", ")}
-                  </p>
-                )}
-                {selected === 2 && (
-                  <p>
-                    {task.commit
-                      ? (task.checks
-                          ? task.checks + " checks aprovados · "
-                          : "Escopo verificado sem comandos de teste · ") +
-                        task.commit
-                      : "Sem verificação válida nesta rodada"}
-                  </p>
-                )}
-                {selected === 3 && (
-                  <p>
-                    {task.reviewer
-                      ? "Revisão aprovada por " + task.reviewer
-                      : task.issues.length
-                        ? "Rever critérios " + task.issues.join(", ")
-                        : "Sem aprovação independente nesta rodada"}
-                  </p>
-                )}
-                {selected === 4 && (
-                  <p className={task.ready ? "proved" : "waiting"}>
-                    {task.ready
-                      ? "Revisão comprovada · " + task.commit
-                      : "Entrega pendente de checks e revisão válida"}
-                  </p>
-                )}
-                {task.ready && (
-                  <p>
-                    A revisão cobre o contrato completo. A lista associa os
-                    critérios ao mesmo commit.
-                  </p>
-                )}
-                <ol>
-                  {task.criteria.map((c, i) => (
-                    <li key={i}>
-                      {c}
-                      {task.ready && (
-                        <small>
-                          {" "}
-                          · {task.commit?.slice(0, 9)} · {task.reviewer}
-                        </small>
-                      )}
-                    </li>
-                  ))}
-                </ol>
-                <details>
-                  <summary>Eventos recentes</summary>
-                  {task.history.map((e, i) => (
-                    <p key={i}>
-                      {new Date(e.at).toLocaleString("pt-BR")} · {e.kind}
-                    </p>
-                  ))}
-                </details>
-              </div>
-            </>
-          )}
-        </>
-      )}
+              </>
+            ))}
+        </div>
+        <div className="sidefeed">
+          <div>
+            <h3>
+              <FolderCheck size={17} />
+              Prontidão
+            </h3>
+            {checks ? (
+              <>
+                <progress
+                  value={checks.filter((c) => c.estado === "verificado").length}
+                  max={checks.length}
+                />
+                {checks.map((c) => (
+                  <button
+                    key={c.item}
+                    title={c.evidencia || c.proximo}
+                    onClick={() => open("repo")}
+                  >
+                    {c.estado === "verificado" ? (
+                      <CheckCircle2 size={15} />
+                    ) : c.estado === "bloqueado" ? (
+                      <AlertTriangle className="waiting" size={15} />
+                    ) : (
+                      <Circle size={15} />
+                    )}{" "}
+                    {c.item}
+                  </button>
+                ))}
+              </>
+            ) : (
+              <p>{result?.failed ? "Falha ao ler o projeto" : "Validando…"}</p>
+            )}
+            <button className="link" onClick={scanAgain}>
+              <RefreshCw size={14} /> Revalidar
+            </button>
+          </div>
+          <div>
+            <h3>
+              <Activity size={17} />
+              Equipe · {agents.length}
+            </h3>
+            {agents.map((a) => (
+              <p key={a.id}>
+                <b>
+                  {a.role} · {a.profile}
+                </b>
+                <small>
+                  {a.model || "modelo padrão"} ·{" "}
+                  {a.task_id || states[a.state.state] || a.state.state}
+                </small>
+              </p>
+            ))}
+            {!agents.length && <p>Sem agentes ativos</p>}
+          </div>
+          <div>
+            <h3>Atividade</h3>
+            {task?.history.length ? (
+              task.history.slice(0, 5).map((e, i) => (
+                <p key={i}>
+                  {events[e.kind] ?? e.kind}
+                  <small>{new Date(e.at).toLocaleTimeString("pt-BR")}</small>
+                </p>
+              ))
+            ) : (
+              <p>Aguardando eventos</p>
+            )}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

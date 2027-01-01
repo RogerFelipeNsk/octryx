@@ -43,7 +43,14 @@ type Draft = {
 };
 type Card = { id: string; fields: Fields; status: string; revision: string };
 type Preview = { id: string; from: string; to: string; confirmation: string };
+export type Check = {
+  item: string;
+  estado: string;
+  evidencia: string;
+  proximo: string;
+};
 type View = {
+  readiness?: Check[];
   version: number;
   connection?: {
     name: string;
@@ -67,7 +74,15 @@ type View = {
   last_receipt?: Preview;
   retry_at: number;
 };
+type Embedded = {
+  checks?: Check[];
+  refresh?: () => void;
+  sent?: (id: string, run: string) => void;
+};
 export function Intake({
+  checks,
+  refresh,
+  sent,
   folder,
   query,
   providers,
@@ -77,7 +92,7 @@ export function Intake({
   query: string;
   providers: string[];
   runs: string[];
-}) {
+} & Embedded) {
   const [provider, setProvider] = useState(providers[0] || "local");
   const [name, setName] = useState("");
   if (!folder)
@@ -120,6 +135,9 @@ export function Intake({
         </details>
       </div>
       <Workspace
+        checks={checks}
+        refresh={refresh}
+        sent={sent}
         key={provider}
         runs={runs}
         provider={provider}
@@ -130,6 +148,9 @@ export function Intake({
   );
 }
 function Workspace({
+  checks,
+  refresh,
+  sent,
   runs,
   provider,
   folder,
@@ -139,7 +160,7 @@ function Workspace({
   runs: string[];
   folder: string;
   query: string;
-}) {
+} & Embedded) {
   const [view, setView] = useState<View>();
   const [mapping, map] = useState(initial);
   const [fields, edit] = useState(empty);
@@ -210,6 +231,9 @@ function Workspace({
     (id + " " + t).toLowerCase().includes(query.trim().toLowerCase());
   const pendingCard = cards.find((x) => x.id === view?.pending?.id);
   const blocked = busy || dirty;
+  const missing =
+    (checks ?? view?.readiness)?.filter((c) => c.estado === "bloqueado") ?? [];
+  const hold = missing.length > 0 || (!!refresh && !checks);
   return (
     <>
       {error && <section role="alert">{error}</section>}
@@ -420,18 +444,34 @@ function Workspace({
                 )}
                 {d && (
                   <button
-                    disabled={blocked || d.stage !== "pronta"}
+                    disabled={blocked || hold || d.stage !== "pronta"}
                     onClick={() => act("start", { id: d.id })}
                   >
                     Iniciar tarefa
                   </button>
                 )}
               </div>
+              {hold && (
+                <div role="status" className="waiting">
+                  <b>Início bloqueado pelo repositório</b>
+                  {missing.map((c) => (
+                    <p key={c.item}>{c.proximo}</p>
+                  ))}
+                  <button
+                    disabled={busy}
+                    onClick={() => (refresh ? refresh() : void act("show"))}
+                  >
+                    Revalidar projeto
+                  </button>
+                </div>
+              )}
               {d && !dirty && d.questions.map((q) => <p key={q}>{q}</p>)}
-              {d?.stage === "iniciada" &&
+              {!hold &&
+                d?.stage === "iniciada" &&
                 !blocked &&
                 (runs.length ? (
                   <Delegate
+                    sent={sent}
                     key={JSON.stringify([d.id, view.version, runs])}
                     runs={runs}
                     provider={provider}
@@ -504,6 +544,7 @@ function Workspace({
 }
 
 function Delegate({
+  sent: onSent,
   runs,
   provider,
   id,
@@ -513,7 +554,7 @@ function Delegate({
   provider: string;
   id: string;
   version: number;
-}) {
+} & Embedded) {
   const [run, setRun] = useState(runs[0]);
   const [paths, setPaths] = useState("");
   const [deps, setDeps] = useState("");
@@ -550,6 +591,7 @@ function Delegate({
       if (response.task_id) {
         report("Tarefa registrada na equipe · " + response.task_id);
         finish(true);
+        onSent?.(response.task_id, run);
         review(undefined);
       } else review(response);
     } catch (e) {

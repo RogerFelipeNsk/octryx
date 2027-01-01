@@ -294,6 +294,17 @@ async fn oneshot_reviewer_approves_requests_changes_and_validates_security_bound
     let repo_tmp = TempDir::new().unwrap();
     let repo = repo_tmp.path();
     init_git_repo(repo);
+    fs::write(
+        repo.join("AGENTS.md"),
+        "Edite apenas o componente autorizado.\ncargo test",
+    )
+    .unwrap();
+    fs::write(repo.join("README.md"), "Projeto de teste\ncargo test").unwrap();
+    git_in(repo, &["add", "AGENTS.md", "README.md"]);
+    git_in(
+        repo,
+        &["commit", "--quiet", "-m", "Document worker instructions"],
+    );
 
     let agent_script = repo.join("agent.py");
     write_fake_sleep_agent(&agent_script);

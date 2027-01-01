@@ -130,6 +130,10 @@ def main():
         call("importar", item)
         call("importar", item)
         assert len(state["drafts"]) == 1
+        call("iniciar", item, error="Repositório bloqueado")
+        (root / "README.md").write_text("Projeto de teste\ncargo test")
+        call("iniciar", item, error="instruções do agente")
+        (root / "AGENTS.md").write_text("Altere somente os arquivos da tarefa.")
         call("iniciar", item, error="critério")
         fields = state["drafts"][0]["fields"]
         fields.update(acceptance="7+2=9", scope="src", validation="teste unitário")

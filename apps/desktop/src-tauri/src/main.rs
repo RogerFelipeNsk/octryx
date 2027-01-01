@@ -123,6 +123,7 @@ fn application<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<
             intake::board_action,
             intake::board_handoff,
             intake::delivery,
+            intake::prerequisites,
             intake::board_projects,
             actions::decide,
             settings::settings,

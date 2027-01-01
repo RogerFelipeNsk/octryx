@@ -49,6 +49,7 @@ def pilot(encoding=None):
         (a / "README.md").write_text("Legado")
         cmd = ["--json", "preparar", "--somente", "projeto"]
         assert json.loads(cli(a, *cmd, ok=False))["bloqueado"]
+        (a / "AGENTS.md").write_text("Mantenha a mudança dentro do componente autorizado.")
         proposta = cmd + ["--validacao", "touch jamais"]
         cli(a, *proposta, ok=False)
         assert not (a / "octryx-playbook.md").exists()

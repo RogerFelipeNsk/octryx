@@ -14,12 +14,21 @@ pub(super) async fn board_action<R: tauri::Runtime>(
     request: Request,
 ) -> Result<serde_json::Value, String> {
     let dir = actions::operator(&window).map_err(|_| "operação restrita")?;
-    let known = board::projects(&dir)
+    validate_project(&dir, &folder).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        board::run(&folder, &dir, request).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "falha ao executar a operação".to_string())?
+}
+
+async fn validate_project(dir: &Path, folder: &Path) -> Result<(), String> {
+    let known = board::projects(dir)
         .map_err(|_| "base indisponível")?
         .iter()
-        .any(|(p, _)| p == &folder);
+        .any(|(p, _)| p == folder);
     if !known {
-        let mut client = connect(&dir)
+        let mut client = connect(dir)
             .await
             .map_err(|_| "abra o projeto na CLI com octryx board listar")?;
         let runs = timeout(LIMIT, list_runs(&mut client))
@@ -30,14 +39,21 @@ pub(super) async fn board_action<R: tauri::Runtime>(
             return Err("projeto desconhecido".into());
         }
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        if folder.canonicalize().ok().as_ref() != Some(&folder) {
-            return Err("pasta alterada".into());
-        }
-        board::run(&folder, &dir, request).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|_| "falha ao executar a operação".to_string())?
+    if folder.canonicalize().ok().as_deref() != Some(folder) {
+        return Err("pasta alterada".into());
+    }
+    Ok(())
+}
+#[tauri::command]
+pub(super) async fn prerequisites<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    folder: PathBuf,
+) -> Result<Vec<octryx_client::readiness::Check>, String> {
+    let dir = actions::operator(&window).map_err(|_| "operação restrita")?;
+    validate_project(&dir, &folder).await?;
+    tauri::async_runtime::spawn_blocking(move || octryx_client::readiness::implementation(&folder))
+        .await
+        .map_err(|_| "Falha na leitura do projeto".into())
 }
 
 #[tauri::command]

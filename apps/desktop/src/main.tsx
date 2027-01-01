@@ -189,7 +189,7 @@ function App() {
   const [folder, setFolder] = useState("");
   const [known, setKnown] = useState<[string, string][]>([]);
   useEffect(() => {
-    if (tab === 5)
+    if (tab === 5 || tab === 6)
       void invoke<[string, string][]>("board_projects")
         .then(setKnown)
         .catch(() => setKnown([]));
@@ -211,7 +211,7 @@ function App() {
     ...new Set(
       [
         ...all.runs.map((r) => r.path),
-        ...(tab === 5 ? known.map(([p]) => p) : []),
+        ...(tab === 5 || tab === 6 ? known.map(([p]) => p) : []),
         ...pending.map((a) => a.path),
         folder,
       ].filter(Boolean),
@@ -340,6 +340,8 @@ function App() {
         {tab === 6 ? (
           <Delivery
             key={folder}
+            folder={folder || (paths.length === 1 ? paths[0] : "")}
+            known={known}
             runs={runs}
             query={query}
             snapshot={rows}
