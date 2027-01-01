@@ -108,6 +108,12 @@
   },
   "additionalProperties": false,
   "definitions": {
+    "DeliveryId": {
+      "title": "DeliveryId",
+      "description": "Identificador de uma entrega no projeto, persistente entre execuções.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
     "DeliveryPlan": {
       "description": "Plano imutável. Dependências devem existir antes do consumidor.",
       "type": "object",
@@ -118,6 +124,17 @@
           "items": {
             "$ref": "#/definitions/TaskId"
           }
+        },
+        "id": {
+          "description": "Sem identidade explícita, o plano fica restrito à execução original.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DeliveryId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "resources": {
           "description": "Identificadores exclusivos definidos pelo projeto, como db:users ou port:8080.",
