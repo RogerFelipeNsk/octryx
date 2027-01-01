@@ -15,7 +15,7 @@ use octryx_core::{SessionId, SessionRole, SubjectFilter};
 use octryxd::{DaemonConfig, SessionService, start_daemon};
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 fn write_fake_claude_harness(path: &Path) {
@@ -140,6 +140,60 @@ async fn spawn_claude_fake(
     wait_for_file_content(token_file).await
 }
 
+async fn read_pty_replay(sock: &Path, session_id: &str) -> String {
+    let stream = UnixStream::connect(sock).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": METHOD_SESSION_ATTACH,
+        "params": SessionAttachParams {
+            session_id: SessionId::new(session_id).unwrap(),
+            cols: 80,
+            rows: 24,
+        },
+    });
+    let mut line = serde_json::to_string(&req).unwrap();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await.unwrap();
+    let resp: Value = serde_json::from_str(&resp_line).unwrap();
+    assert!(resp.get("error").is_none(), "attach falhou: {resp:?}");
+
+    let mut pending = Vec::new();
+    let mut collected = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut quiet_deadline = overall_deadline;
+    loop {
+        let now = tokio::time::Instant::now();
+        let deadline = overall_deadline.min(quiet_deadline);
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, reader.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                pending.extend_from_slice(&chunk[..n]);
+                while let Ok(Some((frame, used))) = AttachFrame::decode(&pending) {
+                    pending.drain(..used);
+                    if let AttachFrame::Data(bytes) = frame {
+                        collected.extend_from_slice(&bytes);
+                        quiet_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+                    }
+                }
+            }
+        }
+    }
+    let _ = w.write_all(&AttachFrame::Detach.encode()).await;
+    let _ = w.flush().await;
+    String::from_utf8_lossy(&collected).into_owned()
+}
+
 async fn send_hook(rpc: &mut RpcClient, token: &str, event: &str, payload: Value) {
     let resp = rpc
         .call(
@@ -240,15 +294,24 @@ async fn reactive_delivery_handles_idle_busy_needs_attention_burst_and_all_chann
         !after_idle.contains("SEGREDO_IDLE_NAO_VAZAR"),
         "corpo da mensagem vazou no terminal: {after_idle:?}"
     );
-    let raw_log = fs::read_to_string(
-        data_dir
-            .path()
-            .join("sessions")
-            .join("target-r")
-            .join("pty.raw.log"),
-    )
-    .unwrap_or_default();
-    assert!(!raw_log.contains("SEGREDO_IDLE_NAO_VAZAR"));
+    let raw_log_path = data_dir
+        .path()
+        .join("sessions")
+        .join("target-r")
+        .join("pty.raw.log");
+    assert!(
+        !raw_log_path.exists(),
+        "pty.raw.log não deve ser criado por padrão"
+    );
+    let pty_replay = read_pty_replay(daemon.socket_path(), "target-r").await;
+    assert!(
+        pty_replay.contains("Claude fake ready"),
+        "replay do PTY não contém saída esperada: {pty_replay:?}"
+    );
+    assert!(
+        !pty_replay.contains("SEGREDO_IDLE_NAO_VAZAR"),
+        "corpo da mensagem vazou na saída do PTY: {pty_replay:?}"
+    );
 
     // 2. Target vai para Busy -> 2 mensagens não são injetadas enquanto Busy.
     send_hook(

@@ -516,12 +516,17 @@ impl Default for PauseConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
     pub idle_shutdown_minutes: u32,
+    /// Grava a saída bruta do PTY em `<data_dir>/sessions/<id>/pty.raw.log` para diagnóstico.
+    /// Só pode ser ligado na configuração global ou por `OCTRYX_RAW_PTY_LOG`.
+    #[serde(default)]
+    pub raw_pty_log: bool,
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             idle_shutdown_minutes: 10,
+            raw_pty_log: false,
         }
     }
 }
@@ -926,6 +931,12 @@ fn check_global_security(
         {
             return Err(conflict(&format!("policy.{key}")));
         }
+    }
+    if !baseline.daemon.raw_pty_log && effective.daemon.raw_pty_log {
+        return Err(
+            "octryx.toml cannot enable daemon.raw_pty_log. Set [daemon] raw_pty_log = true in the global config or OCTRYX_RAW_PTY_LOG=1 for diagnostics."
+                .to_string(),
+        );
     }
     let global = &baseline.sandbox.strict;
     let project = &effective.sandbox.strict;
