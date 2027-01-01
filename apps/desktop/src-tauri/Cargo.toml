@@ -1,6 +1,6 @@
 [package]
 name = "octryx-desktop"
-version = "0.11.0-alpha.1"
+version = "0.11.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 

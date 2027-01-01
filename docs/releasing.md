@@ -11,7 +11,7 @@ Os binários saem do workflow [`release.yml`](../.github/workflows/release.yml),
 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04`, container `rust:1.100-bookworm` | glibc 2.36; inclui `octryx-sandbox`. |
 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm`, mesmo container | glibc 2.36; inclui `octryx-sandbox`. |
 
-Cada alvo vira `octryx-v<versão>-<alvo>.tar.gz` com o `.sha256` ao lado, montado por [`scripts/release/package.sh`](../scripts/release/package.sh). O release também leva um `SHA256SUMS` com todos. As notas são geradas pelo GitHub a partir dos commits e PRs desde a tag anterior.
+Cada alvo vira `octryx-v<versão>-<alvo>.tar.gz` com o `.sha256` ao lado, montado por [`scripts/release/package.sh`](../scripts/release/package.sh). O Desktop é distribuído separadamente em ZIP com assinatura ad hoc para macOS e em DEB para Ubuntu 24.04 nas duas arquiteturas. O release também leva um `SHA256SUMS` com todos. As notas são geradas pelo GitHub a partir dos commits e PRs desde a tag anterior.
 
 ## Manutenção da documentação
 
@@ -42,13 +42,13 @@ Se um runner ficar indisponível, verifique a causa em Actions. Para repetir ape
 
 ## Verificar uma versão publicada
 
-Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa uma pasta temporária, o GitHub CLI autenticado e a versão 0.7.0. A troca de diretório acontece em um subshell.
+Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa uma pasta temporária, o GitHub CLI autenticado e a versão 0.11.0. A troca de diretório acontece em um subshell.
 
 ```sh
 (
   set -eu
   repo=RogerFelipeNsk/octryx
-  tag=v0.7.0
+  tag=v0.11.0
   sha=$(git rev-parse "$tag^{commit}")
   tmp=$(mktemp -d)
   gh release download "$tag" -R "$repo" --dir "$tmp"
@@ -57,6 +57,12 @@ Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa
   for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu
   do
     file="octryx-$tag-$target.tar.gz"
+    shasum -a 256 -c "$file.sha256"
+    gh attestation verify "$file" -R "$repo" --source-digest "$sha" \
+      --source-ref "refs/tags/$tag" --signer-workflow "$repo/.github/workflows/release.yml"
+  done
+  for file in *.zip *.deb
+  do
     shasum -a 256 -c "$file.sha256"
     gh attestation verify "$file" -R "$repo" --source-digest "$sha" \
       --source-ref "refs/tags/$tag" --signer-workflow "$repo/.github/workflows/release.yml"

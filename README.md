@@ -32,9 +32,9 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 
 ---
 
-**0.11 local alpha** — Inspect dependencies, exclusive resources, worktrees and revision-bound review evidence from the Desktop or `octryx task plano RUN_ID`. See `docs/esteira/ondas/0.11.md`.
+**0.11 Desktop** — Inspect dependencies, exclusive resources, worktrees and revision-bound review evidence from the Desktop or `octryx task plano RUN_ID`. See `docs/esteira/ondas/0.11.md`.
 
-**0.10 local alpha** — Import and refine tasks from API-backed boards, preview delegation to an active run and confirm status updates. See `connectors/README.md` for the adapter protocol.
+**Board connectors** — Import and refine tasks from API-backed boards, preview delegation to an active run and confirm status updates. See `connectors/README.md` for the adapter protocol.
 
 ## Table of Contents
 
@@ -94,6 +94,9 @@ Guardrails differ per harness; see [Guardrails by harness and role](#guardrails-
 
 ## Install
 
+The [release assets](https://github.com/RogerFelipeNsk/octryx/releases/latest) include a separate Desktop ZIP for macOS (ad hoc signed, not notarized) and DEB for Ubuntu 24.04. Install the matching CLI and daemon for your platform first. Use the same data directory for all three processes. See [Desktop](apps/desktop/README.md) for setup.
+
+
 Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64, glibc 2.36 or newer) are published on [GitHub Releases](https://github.com/RogerFelipeNsk/octryx/releases):
 
 ```bash
@@ -132,7 +135,7 @@ octryx --version
 octryxd --version
 ```
 
-The example assumes `command -v octryx` points to the executable in a writable directory. Keep the binaries together. To pin a release, add `OCTRYX_VERSION=0.7.0` alongside `OCTRYX_INSTALL_DIR`. The next lead launch starts the daemon. Check its version with `octryx status`.
+The example assumes `command -v octryx` points to the executable in a writable directory. Keep the binaries together. To pin a release, add `OCTRYX_VERSION=0.11.0` alongside `OCTRYX_INSTALL_DIR`. The next lead launch starts the daemon. Check its version with `octryx status`.
 
 The installer checks the downloaded checksum. For GitHub build attestations and manual package verification, see the [release guide](docs/releasing.md). macOS packages are not notarized.
 

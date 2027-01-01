@@ -1,6 +1,6 @@
 # Octryx — Arquitetura
 
-Referência da v0.7.0 para macOS e Linux. Consulte o [guia de operação](operacao.md) e as [instruções de instalação](../README.md#install). Para configurar delegação, veja o [guia de funções](workflows.md) e o [exemplo TOML](workflows.example.toml).
+Referência da v0.11.0 para macOS e Linux. Consulte o [guia de operação](operacao.md) e as [instruções de instalação](../README.md#install). Para configurar delegação, veja o [guia de funções](workflows.md) e o [exemplo TOML](workflows.example.toml).
 
 ## Sumário
 

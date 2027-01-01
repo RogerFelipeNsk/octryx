@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-01
+
 ### Added
 
 - Delivery plans with prerequisite checks, exclusive resource reservations and a clickable Desktop graph tracing worktrees through review.
@@ -336,7 +338,8 @@ This release includes the changes from the untagged 0.1.6 and 0.1.7 builds liste
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.7.0...v0.11.0
 [0.7.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.4.0...v0.5.0

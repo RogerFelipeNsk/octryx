@@ -1,6 +1,6 @@
 # Octryx Desktop
 
-Na 0.11 alpha, abra **Esteira** para consultar dependências, reservas, worktrees e provas de revisão. Consulte o [roteiro da 0.11](../../docs/esteira/ondas/0.11.md).
+Na 0.11, abra **Esteira** para consultar dependências, reservas, worktrees e provas de revisão. Consulte o [roteiro da 0.11](../../docs/esteira/ondas/0.11.md).
 
 Na 0.10 alpha, a aba **Tarefas** permite importar de um conector ou criar localmente, validar, delegar e confirmar mudanças de status. Consulte `docs/esteira/ondas/0.10.md` e `connectors/README.md`.
 
