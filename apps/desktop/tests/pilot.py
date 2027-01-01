@@ -1,4 +1,4 @@
-"""Ensaio local da 1.0 com daemon real e cliente de IA simulado em clones descartáveis."""
+"""Ensaio local da 0.12 com daemon real e cliente de IA simulado em clones descartáveis."""
 
 import concurrent.futures
 import json

@@ -32,7 +32,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 
 ---
 
-**1.0 release candidate** — [Run the two-project acceptance tests](docs/esteira/ondas/1.0.md) and review usage reporting, optional local draft encryption and board cache expiry.
+**0.12.0-alpha.1 preview** — [Run the two-project acceptance tests](docs/esteira/ondas/0.12.md) and review usage reporting, optional local draft encryption and board cache expiry.
 
 **0.11 Desktop** — Inspect dependencies, exclusive resources, worktrees and revision-bound review evidence from the Desktop or `octryx task plano RUN_ID`. See `docs/esteira/ondas/0.11.md`.
 

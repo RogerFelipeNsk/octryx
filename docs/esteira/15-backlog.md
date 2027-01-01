@@ -36,7 +36,7 @@ R01 a R03 estão na versão atual do board. Consulte a [retomada da 0.9](ondas/0
 | R07 | 0.11 | Plano, dependências, simulação e reservas | Duas tarefas compatíveis avançam e uma conflitante espera |
 | R08 | 0.11 | Worktrees, execução, eventos e fluxo clicável | Pausa e recuperação mantêm escopo, orçamento e trabalho |
 | R09 | 0.11 | Revisão, provas e entrega | Revisão independente detecta falha e exige nova evidência após correção |
-| R10 | 1.0 | Integração, privacidade e pilotos | Completar o [ensaio de aceite](13-roadmap.md) e registrar limites conhecidos |
+| R10 | [0.12 alpha](ondas/0.12.md) → 1.0 | Integração, privacidade e pilotos | Completar o [ensaio de aceite](13-roadmap.md) e registrar limites conhecidos |
 
 ## Registro no monday.com
 

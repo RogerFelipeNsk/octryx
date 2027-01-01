@@ -11,6 +11,7 @@ import {
   Search,
   Users,
 } from "lucide-react";
+import { version } from "../package.json";
 import "./style.css";
 
 const labels = {
@@ -265,7 +266,7 @@ function App() {
             </button>
           ))}
         </nav>
-        <footer>Desktop 1.0 RC · Local</footer>
+        <footer>Desktop {version} · Local</footer>
       </aside>
       <main>
         <header>
