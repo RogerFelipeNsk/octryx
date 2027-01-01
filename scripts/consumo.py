@@ -258,7 +258,7 @@ def resumir(sessoes, agora, emitidos=None, ausentes=()):
                 leitura=principal.data_limites.isoformat() if principal.data_limites else None)
 
 
-def metricas(registros):
+def metricas(registros, aceitas=None):
     """Agrega uma única fotografia por sessão da mesma execução."""
     grupos, vistos = {}, set()
     if not registros or len({r["run_id"] for r in registros}) != 1:
@@ -293,8 +293,15 @@ def metricas(registros):
             g["entrada_sem_cache"] += t["input"] - t["cached"]
             g["cache"] += t["cached"]
             g["saida"] += t["output"]
-    return dict(grupos=list(grupos.values()), completa=all(
-        not g["sem_telemetria"] for g in grupos.values()))
+    completa = all(not g["sem_telemetria"] for g in grupos.values())
+    resultado = dict(grupos=list(grupos.values()), completa=completa)
+    if aceitas is not None:
+        if type(aceitas) is not int or aceitas < 0:
+            raise ValueError("quantidade de tarefas aceitas inválida")
+        volume = sum(g["entrada_sem_cache"] + g["saida"] for g in grupos.values())
+        resultado.update(aceitas_informadas=aceitas,
+                         volume_por_aceita=round(volume / aceitas, 2) if completa and aceitas else None)
+    return resultado
 
 
 def exportar(resumo):
@@ -352,6 +359,30 @@ def avaliar(pares):
                 tempo_mediano=round(float(median(tempos)), 2) if tempos else None)
 
 
+def orientar(resumo, limite=None, compacto=False):
+    """Só usa contadores locais. Uma medição parcial nunca autoriza gasto."""
+    partes = resumo["sessoes"]
+    total = resumo["volume"]
+    if limite is not None:
+        estado = ("indisponivel" if total is None else
+                  "atingido" if total >= limite else
+                  "atencao" if total * 5 >= limite * 4 else "normal")
+        resumo["orcamento"] = dict(limite=limite, estado=estado,
+                                    restante=None if total is None else max(0, limite - total))
+        if estado == "atingido":
+            resumo["avisos"].append("Limite atingido. Registre a retomada antes de continuar.")
+        elif estado == "atencao":
+            resumo["avisos"].append("80% do orçamento usado. Reduza leituras e prepare a retomada.")
+    if not compacto:
+        return resumo
+    return dict(volume=total, por_papel={p: total if p == "agregado" else resumo["volume_por_papel"][p]
+                                        for p in sorted({s["papel"] for s in partes})},
+                contexto_pct=partes[0]["contexto_percentual"],
+                caracteres_ferramentas=sum(p.get("caracteres", 0) for p in partes),
+                modo=resumo["modo"], max_agentes=resumo["max_agentes_simultaneos"],
+                orcamento=resumo.get("orcamento"), avisos=resumo["avisos"])
+
+
 def arquivo_atual():
     chave = os.environ.get("CODEX_THREAD_ID", "")
     if not re.fullmatch(r"[a-fA-F0-9-]{32,36}", chave):
@@ -367,8 +398,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     comandos = parser.add_subparsers(dest="comando", required=True)
     leitura = comandos.add_parser("metricas", help="agrupa arquivos de sessions metrics")
+    leitura.add_argument("--aceitas", type=int, help="quantidade de tarefas aceitas na mesma execução")
     leitura.add_argument("arquivos", nargs="+", type=Path)
     onda = comandos.add_parser("onda", help="mede a sessão atual ou arquivos explícitos")
+    onda.add_argument("--compacto", action="store_true", help="resumo curto por função para o orquestrador")
+    onda.add_argument("--orcamento", type=int, metavar="TOKENS", help="alertar a 80%% e 100%% do volume sem cache")
     onda.add_argument("--exportar", action="store_true", help="JSON cumulativo para sessions usage")
     onda.add_argument("--sessao", type=Path, help="JSONL do orquestrador")
     onda.add_argument("--agente", type=Path, action="append", default=[])
@@ -386,11 +420,15 @@ def main():
     comparar.add_argument("arquivo", type=Path)
     args = parser.parse_args()
     if args.comando == "metricas":
-        print(json.dumps(metricas([json.loads(p.read_text(encoding="utf-8")) for p in args.arquivos])))
+        print(json.dumps(metricas([json.loads(p.read_text(encoding="utf-8")) for p in args.arquivos], args.aceitas)))
         return
     if args.comando == "avaliar":
         print(json.dumps(avaliar(json.loads(args.arquivo.read_text(encoding="utf-8")))))
         return
+    if args.orcamento is not None and args.orcamento <= 0:
+        parser.error("--orcamento deve ser positivo")
+    if args.exportar and (args.compacto or args.orcamento is not None):
+        parser.error("--exportar não aceita --compacto ou --orcamento")
     if args.exportar and (args.agregado or args.inicio or args.fim or args.vigiar or
                          args.worker or args.revisor or args.agente or args.sem_telemetria):
         parser.error("--exportar exige uma única sessão completa")
@@ -419,11 +457,12 @@ def main():
         if args.exportar:
             print(json.dumps(exportar(resumo)))
             return
+        saida = orientar(resumo, args.orcamento, args.compacto)
         avisos = [a for a in resumo["avisos"] if a not in AVISOS.values()]
         estado = (resumo["modo"], avisos,
                   [(k, v["reinicio"], faixa(v["saldo"])) for k, v in resumo["janelas"].items()])
         if estado != anterior or resumo["alerta"]:
-            print(json.dumps(resumo, ensure_ascii=False), flush=True)
+            print(json.dumps(saida, ensure_ascii=False), flush=True)
             anterior = estado
         if not args.vigiar or (resumo["modo"] == "alerta" and not args.continuo):
             return

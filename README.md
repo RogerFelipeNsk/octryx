@@ -32,6 +32,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 
 ---
 
+**0.10 local alpha** — Import and refine tasks from API-backed boards, preview delegation to an active run and confirm status updates. See `connectors/README.md` for the adapter protocol.
+
 ## Table of Contents
 
 - [Why Octryx?](#why-octryx)
@@ -406,6 +408,16 @@ The launcher owns the lead PTY and intercepts `Ctrl-]` (configurable as `[ui] pr
 | `Ctrl-] Ctrl-]` | Send a literal `Ctrl-]` to the harness |
 
 Closing an overlay restores the session screen. Watching a worker is not take-over; `Ctrl-] t` is the explicit attach.
+
+The 0.9 development CLI includes `octryx preparar` for a read-only project check, `octryx contexto` for bounded local lookups and `octryx consumo onda --compacto` for a short usage report. See `docs/esteira/ondas/0.9.md` for the validation guide.
+
+The 0.8 release candidate adds a native macOS and Linux dashboard for reviewing requests, managing paused runs and changing settings. See `apps/desktop/README.md` for installation and local testing.
+
+Open [`octryx monitor`](docs/central.md) in another terminal to follow all projects on the local daemon. Click a tab or press `1` for pending decisions, `2` for active teams, `3` for paused runs grouped by project, or `4` for ended runs and decisions made in this window. Click a row or press Enter to inspect it. Scroll through the request, choose approve (`a`) or deny (`n`), then confirm (`s`) or cancel (Esc). For a session, press `t` to attach and `Ctrl-] d` to return. Press `q` to quit the monitor.
+
+In Paused, open a run to resume (`r`) or permanently end it (`e`). Click checkboxes or press Space to select several runs, then press `e`. Review the full IDs and confirm with `s`. Ending runs from the monitor requires a daemon that supports `expected_paused_at`.
+
+Use `octryx monitor --bell` for terminal alerts, `octryx monitor --once` for a snapshot or `octryx --json monitor` for structured output.
 
 In another terminal, `octryx attach sess-w1` connects to the same PTY. Detach does not end the session.
 

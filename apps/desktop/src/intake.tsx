@@ -1,0 +1,614 @@
+import { useState, useEffect, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+
+const labels = {
+  title: "Título",
+  objective: "Objetivo",
+  acceptance: "Critérios de aceite",
+  scope: "Escopo",
+  validation: "Como validar",
+  owner: "Responsável",
+};
+const mapLabels = {
+  board: "Board",
+  group: "Grupo",
+  description: "Descrição",
+  acceptance: "Aceite",
+  owner: "Responsável",
+  status: "Status",
+};
+const empty = {
+  title: "",
+  objective: "",
+  acceptance: "",
+  scope: "",
+  validation: "",
+  owner: "",
+};
+const initial = {
+  board: "",
+  group: "",
+  description: "",
+  acceptance: "",
+  owner: "",
+  status: "",
+};
+type Fields = typeof empty;
+type Draft = {
+  id: string;
+  origin?: string;
+  fields: Fields;
+  stage: string;
+  questions: string[];
+};
+type Card = { id: string; fields: Fields; status: string; revision: string };
+type Preview = { id: string; from: string; to: string; confirmation: string };
+type View = {
+  version: number;
+  connection?: {
+    name: string;
+    account: string;
+    user: string;
+    map: typeof initial;
+    write: boolean;
+    can_publish: boolean;
+    missing: string[];
+  };
+  cards: Card[];
+  drafts: Draft[];
+  stale: boolean;
+  last_sync?: number;
+  calls: number;
+  bytes: number;
+  selected?: string;
+  preview?: Preview;
+  pending?: Preview;
+  more: boolean;
+  last_receipt?: Preview;
+  retry_at: number;
+};
+export function Intake({
+  folder,
+  query,
+  providers,
+  runs,
+}: {
+  folder: string;
+  query: string;
+  providers: string[];
+  runs: string[];
+}) {
+  const [provider, setProvider] = useState(providers[0] || "local");
+  const [name, setName] = useState("");
+  if (!folder)
+    return (
+      <section>
+        Selecione o projeto acima. Para cadastrar uma pasta sem execução, rode{" "}
+        <code>octryx board listar</code> na raiz do projeto.
+      </section>
+    );
+  return (
+    <div className="intake">
+      <div className="buttons">
+        <label>
+          Fonte{" "}
+          <select
+            value={provider}
+            onChange={(e) => setProvider(e.target.value)}
+          >
+            {[...new Set(["local", "monday", ...providers, provider])].map(
+              (p) => (
+                <option key={p} value={p}>
+                  {p === "local" ? "Local" : p}
+                </option>
+              ),
+            )}
+          </select>
+        </label>
+        <details>
+          <summary>Outro conector</summary>
+          <label>
+            Identificador do conector instalado
+            <input value={name} onChange={(e) => setName(e.target.value)} />
+          </label>
+          <button
+            disabled={!/^[a-z0-9_-]{1,40}$/.test(name)}
+            onClick={() => setProvider(name)}
+          >
+            Selecionar fonte
+          </button>
+        </details>
+      </div>
+      <Workspace
+        key={provider}
+        runs={runs}
+        provider={provider}
+        folder={folder}
+        query={query}
+      />
+    </div>
+  );
+}
+function Workspace({
+  runs,
+  provider,
+  folder,
+  query,
+}: {
+  provider: string;
+  runs: string[];
+  folder: string;
+  query: string;
+}) {
+  const [view, setView] = useState<View>();
+  const [mapping, map] = useState(initial);
+  const [fields, edit] = useState(empty);
+  const [selected, pick] = useState("");
+  const [busy, lock] = useState(false);
+  const [error, report] = useState("");
+  const [status, change] = useState("");
+  const [preview, show] = useState<Preview>();
+  const [dirty, mark] = useState(false);
+  const running = useRef(false);
+  const [expanded, setExpanded] = useState("");
+  function choose(d?: Draft) {
+    pick(d?.id || "");
+    edit(d?.fields || empty);
+    mark(false);
+    show(undefined);
+    change("");
+  }
+  async function act(action: string, params: Record<string, unknown> = {}) {
+    if (running.current) return;
+    running.current = true;
+    lock(true);
+    report("");
+    show(undefined);
+    const request = {
+      provider,
+      version: view?.version ?? null,
+      operation: { action, ...params },
+    };
+    const read = () =>
+      invoke<View>("board_action", {
+        folder,
+        request: { provider, version: null, operation: { action: "show" } },
+      });
+    try {
+      const v = await invoke<View>("board_action", { folder, request });
+      setView(v);
+      map(v.connection?.map || initial);
+      if (v.selected && action !== "preview")
+        choose(v.drafts.find((d) => d.id === v.selected));
+      else if (selected && !dirty && action !== "preview")
+        choose(v.drafts.find((d) => d.id === selected));
+      show(v.preview);
+    } catch (e) {
+      report(String(e));
+      if (action === "show") setView(undefined);
+      if (action !== "show")
+        try {
+          const fresh = await read();
+          setView(fresh);
+          if (!dirty && selected)
+            choose(fresh.drafts.find((d) => d.id === selected));
+        } catch {
+          setView(undefined);
+        }
+    } finally {
+      running.current = false;
+      lock(false);
+    }
+  }
+  useEffect(() => {
+    void act("show");
+  }, []);
+  const d = view?.drafts.find((d) => d.id === selected);
+  const c = view?.connection;
+  const cards = view?.cards || [];
+  const matches = (id: string, t: string) =>
+    (id + " " + t).toLowerCase().includes(query.trim().toLowerCase());
+  const pendingCard = cards.find((x) => x.id === view?.pending?.id);
+  const blocked = busy || dirty;
+  return (
+    <>
+      {error && <section role="alert">{error}</section>}
+      <div className="buttons">
+        <button disabled={blocked} onClick={() => act("show")}>
+          Recarregar
+        </button>
+        {c && (
+          <button disabled={blocked} onClick={() => act("sync")}>
+            {view?.more ? "Próxima página" : "Sincronizar"}
+          </button>
+        )}
+        {busy && <small role="status">Consultando…</small>}
+      </div>
+      {view && (
+        <>
+          {provider !== "local" && (
+            <details key={String(!!c)} open={!c}>
+              <summary>
+                {c ? c.name + " · " + c.map.group : "Conectar fonte"}
+              </summary>
+              <p>
+                Mapeie pelos IDs do provedor. Campos ausentes podem ser
+                completados localmente.
+              </p>
+              {provider === "monday" && (
+                <small>
+                  Configure o acesso pelo cofre da CLI com o perfil @monday.
+                </small>
+              )}
+              <div className="mapping">
+                {(Object.keys(initial) as (keyof typeof initial)[]).map((k) => (
+                  <label key={k}>
+                    {mapLabels[k]}
+                    <input
+                      disabled={blocked}
+                      value={mapping[k]}
+                      onChange={(e) => map({ ...mapping, [k]: e.target.value })}
+                    />
+                  </label>
+                ))}
+              </div>
+              <button
+                disabled={blocked || !mapping.board}
+                onClick={() => act("connect", { mapping })}
+              >
+                Testar e vincular em leitura
+              </button>
+            </details>
+          )}
+          {c && (
+            <>
+              <p>
+                Conta {c.account} · Usuário {c.user} ·{" "}
+                {c.write ? "Escrita habilitada" : "Somente leitura"}
+              </p>
+              <small>
+                Última sincronização{" "}
+                {view.last_sync
+                  ? new Date(view.last_sync * 1000).toLocaleString("pt-BR")
+                  : "pendente"}{" "}
+                · {view.calls} chamadas · {view.bytes} bytes
+              </small>
+              {view.stale && (
+                <section>
+                  Dados desatualizados. Sincronize todas as páginas antes de
+                  importar.
+                </section>
+              )}
+              {view.retry_at > Date.now() / 1000 && (
+                <p>
+                  Tente novamente após{" "}
+                  {new Date(view.retry_at * 1000).toLocaleTimeString("pt-BR")}.
+                </p>
+              )}
+              {!!c.missing.length && (
+                <p>Campos indisponíveis · {c.missing.join(", ")}</p>
+              )}
+              {c.can_publish && (
+                <button
+                  disabled={blocked}
+                  onClick={() => act("enable", { write: !c.write })}
+                >
+                  {c.write
+                    ? "Desativar escrita"
+                    : "Habilitar escrita de status"}
+                </button>
+              )}
+              {view.pending && (
+                <section>
+                  Resultado pendente · {view.pending.id} → {view.pending.to}
+                  <button disabled={blocked} onClick={() => act("reconcile")}>
+                    Conferir sem reenviar
+                  </button>
+                  {pendingCard &&
+                    !view.stale &&
+                    pendingCard.status !== view.pending.to && (
+                      <button
+                        disabled={blocked}
+                        onClick={() =>
+                          act("keep_remote", { revision: pendingCard.revision })
+                        }
+                      >
+                        Manter status remoto · {pendingCard.status}
+                      </button>
+                    )}
+                </section>
+              )}
+              {view.last_receipt && (
+                <p role="status">
+                  Confirmado na origem · {view.last_receipt.id} →{" "}
+                  {view.last_receipt.to}
+                </p>
+              )}
+            </>
+          )}
+          <div className="taskgrid">
+            <div>
+              <h2>Tarefas · {view.drafts.length}</h2>
+              <button disabled={blocked} onClick={() => choose()}>
+                Nova tarefa local
+              </button>
+              {view.drafts
+                .filter((x) => matches(x.id, x.fields.title))
+                .map((x) => (
+                  <button
+                    key={x.id}
+                    aria-pressed={selected === x.id}
+                    disabled={blocked}
+                    onClick={() => choose(x)}
+                  >
+                    {x.fields.title || "Sem título"}
+                    <small>
+                      {x.stage} ·{" "}
+                      {x.origin
+                        ? cards.find((card) => card.id === x.origin)?.status ||
+                          "origem indisponível"
+                        : "local"}
+                    </small>
+                  </button>
+                ))}
+              {c && <h2>Na origem · {cards.length}</h2>}
+              {cards
+                .filter((x) => matches(x.id, x.fields.title))
+                .map((x) => (
+                  <details
+                    key={x.id}
+                    open={expanded === x.id}
+                    onToggle={(e) => {
+                      if (e.currentTarget.open) setExpanded(x.id);
+                    }}
+                  >
+                    <summary>
+                      {x.fields.title} · {x.status}
+                    </summary>
+                    <small>
+                      {x.id} · {x.revision.slice(0, 12)}
+                    </small>
+                    <p>{x.fields.objective}</p>
+                    <p>{x.fields.acceptance}</p>
+                    <button
+                      disabled={blocked || view.stale}
+                      onClick={() => act("import", { id: x.id })}
+                    >
+                      {view.drafts.some((t) => t.origin === x.id)
+                        ? "Reimportar mantendo ajustes locais"
+                        : "Importar"}
+                    </button>
+                  </details>
+                ))}
+            </div>
+            <div>
+              <h2>{d ? "Refinar tarefa" : "Criar tarefa"}</h2>
+              {d?.origin && (
+                <p>
+                  Origem {d.origin} ·{" "}
+                  {cards.find((x) => x.id === d.origin)?.status} · Entrega{" "}
+                  {d.stage}
+                </p>
+              )}
+              {(Object.keys(empty) as (keyof Fields)[]).map((k) => (
+                <label key={k}>
+                  {labels[k]}
+                  <textarea
+                    rows={k === "title" || k === "owner" ? 1 : 2}
+                    disabled={busy}
+                    value={fields[k]}
+                    onChange={(e) => {
+                      mark(true);
+                      show(undefined);
+                      edit({ ...fields, [k]: e.target.value });
+                    }}
+                  />
+                </label>
+              ))}
+              <div className="buttons">
+                <button
+                  className="primary"
+                  disabled={busy || !dirty}
+                  onClick={() => act("save", { id: selected || null, fields })}
+                >
+                  Salvar e validar
+                </button>
+                {dirty && (
+                  <button disabled={busy} onClick={() => choose(d)}>
+                    Descartar edição
+                  </button>
+                )}
+                {d && (
+                  <button
+                    disabled={blocked || d.stage !== "pronta"}
+                    onClick={() => act("start", { id: d.id })}
+                  >
+                    Iniciar tarefa
+                  </button>
+                )}
+              </div>
+              {d && !dirty && d.questions.map((q) => <p key={q}>{q}</p>)}
+              {d?.stage === "iniciada" &&
+                !blocked &&
+                (runs.length ? (
+                  <Delegate
+                    key={JSON.stringify([d.id, view.version, runs])}
+                    runs={runs}
+                    provider={provider}
+                    id={d.id}
+                    version={view.version}
+                  />
+                ) : (
+                  <small>
+                    Pronta para delegar pela CLI com octryx board delegar.
+                    Nenhum agente foi iniciado.
+                  </small>
+                ))}
+              {c?.write && d?.origin && !view.pending && (
+                <>
+                  <label>
+                    Novo status na origem
+                    <input
+                      disabled={blocked}
+                      value={status}
+                      onChange={(e) => {
+                        change(e.target.value);
+                        show(undefined);
+                      }}
+                    />
+                  </label>
+                  {preview ? (
+                    <section>
+                      <strong>
+                        {provider} · {c.name} / {c.map.group} · {preview.id}
+                      </strong>
+                      <p>
+                        {preview.from} → {preview.to}
+                      </p>
+                      <button
+                        disabled={blocked}
+                        onClick={() => show(undefined)}
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        disabled={blocked}
+                        onClick={(event) =>
+                          event.detail <= 1 &&
+                          act("publish", {
+                            id: d.id,
+                            status,
+                            confirmation: preview.confirmation,
+                          })
+                        }
+                      >
+                        Confirmar publicação
+                      </button>
+                    </section>
+                  ) : (
+                    <button
+                      disabled={blocked || !status || view.stale}
+                      onClick={() => act("preview", { id: d.id, status })}
+                    >
+                      Revisar publicação
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+function Delegate({
+  runs,
+  provider,
+  id,
+  version,
+}: {
+  runs: string[];
+  provider: string;
+  id: string;
+  version: number;
+}) {
+  const [run, setRun] = useState(runs[0]);
+  const [paths, setPaths] = useState("");
+  const [busy, lock] = useState(false);
+  const [proof, review] = useState<{ confirmation: string; task: unknown }>();
+  const [message, report] = useState("");
+  const [sent, finish] = useState(false);
+  async function submit() {
+    if (busy || sent) return;
+    lock(true);
+    report("");
+    try {
+      const response = await invoke<{
+        confirmation: string;
+        task: unknown;
+        task_id?: string;
+      }>("board_handoff", {
+        input: {
+          run,
+          id,
+          version,
+          provider,
+          paths: paths
+            .split("\n")
+            .map((p) => p.trim())
+            .filter(Boolean),
+          confirmation: proof?.confirmation ?? null,
+        },
+      });
+      if (response.task_id) {
+        report("Tarefa registrada na equipe · " + response.task_id);
+        finish(true);
+        review(undefined);
+      } else review(response);
+    } catch (e) {
+      review(undefined);
+      report(String(e));
+    } finally {
+      lock(false);
+    }
+  }
+  return (
+    <section>
+      <strong>Delegar à equipe</strong>
+      {!sent && (
+        <>
+          <label>
+            Execução ativa
+            <select
+              disabled={busy}
+              value={run}
+              onChange={(e) => {
+                setRun(e.target.value);
+                review(undefined);
+              }}
+            >
+              {runs.map((r) => (
+                <option key={r}>{r}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Caminhos permitidos, um por linha
+            <textarea
+              disabled={busy}
+              value={paths}
+              placeholder="src/**"
+              onChange={(e) => {
+                setPaths(e.target.value);
+                review(undefined);
+              }}
+            />
+          </label>
+          {proof ? (
+            <>
+              <pre>{JSON.stringify(proof.task, null, 2)}</pre>
+              <button disabled={busy} onClick={() => review(undefined)}>
+                Cancelar delegação
+              </button>
+              <button
+                disabled={busy}
+                onClick={(e) => {
+                  if (e.detail <= 1) void submit();
+                }}
+              >
+                Confirmar delegação
+              </button>
+            </>
+          ) : (
+            <button disabled={busy || !paths.trim()} onClick={submit}>
+              Revisar delegação
+            </button>
+          )}
+        </>
+      )}
+      {message && <p role="status">{message}</p>}
+    </section>
+  );
+}

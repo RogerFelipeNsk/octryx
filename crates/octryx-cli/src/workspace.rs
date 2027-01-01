@@ -139,7 +139,7 @@ pub struct Permissions {
     apply: bool,
 }
 
-fn within(root: &Path, path: &Path, allowed: &[String]) -> bool {
+pub(crate) fn within(root: &Path, path: &Path, allowed: &[String]) -> bool {
     use std::os::unix::fs::MetadataExt;
     if path.as_os_str().is_empty() || !allowed.iter().any(|p| path.starts_with(p)) {
         return false;

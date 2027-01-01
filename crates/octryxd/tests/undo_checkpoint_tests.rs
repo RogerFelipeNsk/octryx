@@ -243,6 +243,7 @@ impl Ambiente {
             .call(
                 METHOD_APPROVAL_DECIDE,
                 serde_json::to_value(ApprovalDecideParams {
+                    expected_late: None,
                     approval_id,
                     approve,
                     note: None,

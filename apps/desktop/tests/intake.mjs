@@ -1,0 +1,189 @@
+// npm run build && node tests/operations.mjs. O IPC e as preferências são descartáveis.
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+
+const browser = await chromium.launch({
+  channel: process.env.PLAYWRIGHT_CHANNEL || "chrome",
+});
+try {
+  const page = await browser.newPage({
+    viewport: { width: 1000, height: 715 },
+  });
+  page.setDefaultTimeout(4000);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (
+      url.origin !== "http://octryx.test" ||
+      !/^\/(assets\/[\w.-]+)?$/.test(url.pathname)
+    )
+      return route.abort();
+    return route.fulfill({
+      path: fileURLToPath(
+        new URL(
+          "../dist/" +
+            (url.pathname === "/" ? "index.html" : url.pathname.slice(1)),
+          import.meta.url,
+        ),
+      ),
+    });
+  });
+  await page.addInitScript(() => {
+    window.isTauri = true;
+    window.writes = 0;
+    window.ops = [];
+    const fields = {
+      title: "Falha no total",
+      objective: "Somar",
+      acceptance: "",
+      owner: "",
+      validation: "",
+      scope: "",
+    };
+    const v = {
+      version: 1,
+      connection: {
+        account: "sample",
+        user: "sample",
+        name: "Backlog",
+        map: {
+          board: "1",
+          group: "g",
+          owner: "",
+          description: "desc",
+          status: "state",
+          acceptance: "",
+        },
+        write: false,
+        can_publish: true,
+        missing: [],
+      },
+      cards: [{ id: "T-7", fields, status: "Aberta", revision: "rev" }],
+      drafts: [],
+      calls: 0,
+      bytes: 0,
+    };
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (name, args) => {
+        if (name === "watch") {
+          args.updates.onmessage({
+            runs: [
+              {
+                id: "run-fixture",
+                status: "ACTIVE",
+                path: "/demo/one",
+                agents: [],
+                tasks: [],
+                checkpoint_tasks: [],
+                unconfined: false,
+              },
+            ],
+            approvals: [],
+          });
+          return new Promise(() => {});
+        }
+        if (name === "board_handoff") {
+          const input = args.input;
+          if (
+            input.run !== "run-fixture" ||
+            input.paths[0] !== "src/**" ||
+            input.id !== "T-7"
+          )
+            throw Error("contrato divergente");
+          if (input.confirmation === "proof") return { task_id: "board-test" };
+          return {
+            confirmation: "proof",
+            task: { id: "board-test", allowed_paths: input.paths },
+          };
+        }
+        if (name === "board_projects") return [["/demo/one", "fixture"]];
+        if (name !== "board_action") throw Error(name);
+        const { operation: o, provider } = args.request;
+        if (provider !== "fixture") throw Error("provedor incorreto");
+        window.ops.push(o.action);
+        v.selected = null;
+        v.preview = null;
+        if (o.action === "import") {
+          v.drafts = [
+            {
+              id: o.id,
+              origin: o.id,
+              fields,
+              stage: "bloqueada",
+              questions: ["Qual critério comprova o aceite?"],
+            },
+          ];
+          v.selected = o.id;
+        }
+        if (o.action === "save") {
+          v.drafts[0].fields = o.fields;
+          v.selected = o.id;
+          if (o.fields.acceptance && o.fields.scope && o.fields.validation) {
+            v.drafts[0].stage = "pronta";
+            v.drafts[0].questions = [];
+          }
+        }
+        if (o.action === "start") v.drafts[0].stage = "iniciada";
+        if (o.action === "enable") v.connection.write = o.write;
+        if (o.action === "preview")
+          v.preview = {
+            id: o.id,
+            from: "Aberta",
+            to: o.status,
+            confirmation: "sim",
+          };
+        if (o.action === "publish") {
+          if (o.confirmation !== "sim") throw Error("prévia ausente");
+          window.writes++;
+          v.last_receipt = { id: o.id, to: o.status };
+        }
+        return structuredClone(v);
+      },
+    };
+  });
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await page.goto("http://octryx.test/");
+  await button("Tarefas").click();
+  await page
+    .getByRole("combobox", { name: "Projeto" })
+    .selectOption("/demo/one");
+  await page.getByText("Falha no total · Aberta").click();
+  await button("Importar").click();
+  await page.getByText(/Qual critério/).waitFor();
+  assert(await button("Iniciar tarefa").isDisabled());
+  for (const [name, val] of [
+    ["Critérios de aceite", "2+2=4"],
+    ["Escopo", "src"],
+    ["Como validar", "teste"],
+  ]) {
+    await page.getByRole("textbox", { name, exact: true }).fill(val);
+  }
+  await button("Salvar e validar").click();
+  await button("Iniciar tarefa").click();
+  await page.getByLabel(/Caminhos permitidos/).fill("src/**");
+  await button("Revisar delegação").click();
+  await button("Cancelar delegação").click();
+  await button("Revisar delegação").click();
+  await button("Confirmar delegação").click();
+  await page.getByText(/Tarefa registrada na equipe/).waitFor();
+  await button("Habilitar escrita de status").click();
+  await page
+    .getByRole("textbox", { name: "Novo status na origem" })
+    .fill("Feita");
+  await button("Revisar publicação").click();
+  await button("Cancelar").click();
+  assert.equal(await page.evaluate(() => window.writes), 0);
+  await button("Revisar publicação").click();
+  await button("Confirmar publicação").click();
+  await page.getByText(/Confirmado na origem/).waitFor();
+  assert.equal(await page.evaluate(() => window.writes), 1);
+  assert.deepEqual(errors, []);
+  console.log(
+    "R04–R06 · Fonte externa, validação, início, cancelamento e confirmação única.",
+  );
+} finally {
+  await browser.close();
+}

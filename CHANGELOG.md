@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Shared CLI and Desktop task intake with validation, delegation previews, a board connector protocol, Monday integration and a reference REST adapter.
+- On-demand synchronization, encrypted connected caches and explicit status publication with conflict handling and reconciliation.
+
+- Local project readiness checks in the CLI and Desktop, with an explicit preview and exclusive playbook creation for legacy repositories.
+- Optional profile credentials scoped to the worktree in Keychain or Secret Service, plus a local expiry check.
+- Bounded Markdown and symbol lookup, compact usage reports, budget alerts and average uncached volume per accepted task.
+
+- Octryx Desktop for macOS and Linux, with per-project queues, agent and task details, individual pause controls, decision history, optional notifications and startup preferences.
+- Shared Rust client for the CLI and Desktop. Recheck approval deadlines and pause timestamps before applying a decision, and detect conflicting configuration edits.
+
+- Separate active teams, paused runs and history. Resume a checkpoint or confirm a batch of paused runs to end. The daemon checks the pause timestamp before ending each run.
+- Use `octryx monitor` to review and confirm approvals, open agent terminals and track tasks across projects with mouse or keyboard. Add `--bell` for new alerts, or use `--once` or `--json` for a read-only snapshot.
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

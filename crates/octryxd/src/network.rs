@@ -416,6 +416,7 @@ mod tests {
             assert!(!serde_json::to_string(&req).unwrap().contains(&token));
             service
                 .approval_decide(ApprovalDecideParams {
+                    expected_late: None,
                     approval_id: req.approval_id,
                     approve: true,
                     note: None,

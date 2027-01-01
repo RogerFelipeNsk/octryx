@@ -86,6 +86,17 @@ class Sensitive(unittest.TestCase):
         (self.root / ".gitignore").write_text("")
         self.assertEqual(self.scan("--all").count("[private_path_or_unsupported_file]"), len(paths))
 
+    def test_desktop_icons_are_pinned_by_path_and_content(self):
+        icons = self.root / "apps/desktop/src-tauri/icons"
+        icons.mkdir(parents=True)
+        (icons / "128x128.png").write_bytes(b"\x89PNG\r\n\x1a\n\0modified")
+        (icons / "icon.icns").write_bytes(b"icns\0modified")
+        (icons / "other.icns").write_bytes(b"icns\0other")
+        self.git("add", "apps")
+        output = self.scan()
+        self.assertEqual(output.count("[modified_desktop_icon]"), 2)
+        self.assertIn("[unexpected_binary]", output)
+
     def test_database_exception_binary_and_symlink(self):
         fixture = self.root / "crates/octryx-bus/tests/fixtures/v0_1_0_bus.db"
         fixture.parent.mkdir(parents=True)

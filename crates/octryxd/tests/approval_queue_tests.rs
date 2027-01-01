@@ -264,11 +264,18 @@ env_allow = ["PATH", "TOKEN_OUT"]
             "{notify_raw}"
         );
 
+        // A revisão de um prazo divergente não consome o pedido.
+        let stale = conn_b.call(METHOD_APPROVAL_DECIDE,serde_json::json!({
+            "approval_id":req1.approval_id, "approve":true, "expected_late":true
+        })).await;
+        assert!(stale.get("error").is_some(), "{stale:?}");
+
         // Aprovar o primeiro pedido libera o hook A com Allow.
         let approve_resp = conn_b
             .call(
                 METHOD_APPROVAL_DECIDE,
                 serde_json::to_value(ApprovalDecideParams {
+                    expected_late: Some(false),
                     approval_id: req1.approval_id.clone(),
                     approve: true,
                     note: None,
@@ -291,6 +298,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
             .call(
                 METHOD_APPROVAL_DECIDE,
                 serde_json::to_value(ApprovalDecideParams {
+                    expected_late: None,
                     approval_id: req2.approval_id.clone(),
                     approve: false,
                     note: Some("use git branch -d".to_string()),
@@ -977,6 +985,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
             .call(
                 METHOD_APPROVAL_DECIDE,
                 serde_json::to_value(ApprovalDecideParams {
+                    expected_late: None,
                     approval_id: apr_id.clone(),
                     approve: true,
                     note: Some("uma vez só".into()),
@@ -1374,6 +1383,7 @@ env_allow = ["PATH", "TOKEN_OUT"]
             .call(
                 METHOD_APPROVAL_DECIDE,
                 serde_json::to_value(ApprovalDecideParams {
+                    expected_late: None,
                     approval_id: apr_id.clone(),
                     approve: true,
                     note: Some("só este diretório".into()),

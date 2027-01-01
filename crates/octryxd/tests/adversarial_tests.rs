@@ -334,6 +334,7 @@ async fn decide_command(
                         .call(
                             METHOD_APPROVAL_DECIDE,
                             serde_json::to_value(ApprovalDecideParams {
+                                expected_late: None,
                                 approval_id: req.approval_id.clone(),
                                 approve: false,
                                 note: Some("negado pelo teste".into()),
@@ -1377,6 +1378,7 @@ async fn agent_cannot_approve_deny_or_apply_policy_by_cli_or_api_with_session_to
         .call(
             METHOD_APPROVAL_DECIDE,
             serde_json::to_value(ApprovalDecideParams {
+                expected_late: None,
                 approval_id: id,
                 approve: false,
                 note: Some("negado pelo humano".into()),
@@ -1634,6 +1636,7 @@ async fn hostile_approval_request_is_not_decided_and_reaches_notification_and_cl
             .call(
                 METHOD_APPROVAL_DECIDE,
                 serde_json::to_value(ApprovalDecideParams {
+                    expected_late: None,
                     approval_id: req.approval_id.clone(),
                     approve: false,
                     note: None,

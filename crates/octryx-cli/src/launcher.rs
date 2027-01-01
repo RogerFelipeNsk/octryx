@@ -7,12 +7,13 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+pub(crate) use octryx_client::list_runs;
 use octryx_core::api::{
     ApprovalDecideParams, ApprovalListResult, ApprovalRequest, AttachFrame, METHOD_APPROVAL_DECIDE,
-    METHOD_APPROVAL_LIST, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME,
-    METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, PauseReason, RunInfo, RunPauseParams,
-    RunResumeParams, RunResumeResult, RunStatus, SessionAttachParams, SessionInfo,
-    SessionListParams, SessionSandboxKind, SessionSpawnParams, SessionSpawnResult,
+    METHOD_APPROVAL_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME, METHOD_SESSION_LIST,
+    METHOD_SESSION_SPAWN, PauseReason, RunInfo, RunPauseParams, RunResumeParams, RunResumeResult,
+    RunStatus, SessionAttachParams, SessionInfo, SessionListParams, SessionSandboxKind,
+    SessionSpawnParams, SessionSpawnResult,
 };
 use octryx_core::{Event, OctryxConfig, RunId, SessionId, SessionRole};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -503,11 +504,6 @@ pub(crate) fn run_id_for_lead(lead: &SessionId) -> Result<RunId> {
         .with_context(|| format!("run_id inválido na convenção run-{lead}"))
 }
 
-pub(crate) async fn list_runs(control: &mut ControlClient) -> Result<Vec<RunInfo>> {
-    let res = control.call(METHOD_RUN_LIST, serde_json::json!({})).await?;
-    serde_json::from_value(res).context("resposta de run.list inválida")
-}
-
 fn take_login_flag(args: &mut Vec<String>) -> bool {
     if let Some(index) = args
         .iter()
@@ -695,6 +691,7 @@ pub async fn run(
             renew_claude_login(Path::new("claude"))?;
         }
         let params = RunResumeParams {
+            expected_paused_at: None,
             lead_args: extra_args,
             run_id,
             lead_profile: Some(profile.to_string()),
@@ -920,6 +917,7 @@ pub(crate) async fn mux(
                             PrefixAction::DecideApproval(approve) => {
                                 if let Some(id) = pending_approval.take() {
                                     let params = ApprovalDecideParams {
+                                        expected_late: None,
                                         approval_id: id,
                                         approve,
                                         note: None,

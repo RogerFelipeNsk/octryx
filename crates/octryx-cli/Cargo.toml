@@ -10,16 +10,20 @@ name = "octryx"
 path = "src/main.rs"
 
 [dependencies]
+semver = "1"
 sha2.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-directories.workspace = true
+octryx-client = { path = "../octryx-client" }
 octryx-core.workspace = true
 octryx-adapters.workspace = true
 nix.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+crossterm = "0.29"
+unicode-width = "0.2"
 tokio.workspace = true
 octryx-confinement.workspace = true
 octryx-netproxy = { path = "../octryx-netproxy" }

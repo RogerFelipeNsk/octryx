@@ -1198,6 +1198,9 @@ pub struct RunRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunEndParams {
+    /// Se fornecido, só encerra a mesma pausa revisada pelo operador.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_paused_at: Option<DateTime<Utc>>,
     /// Run (humano).
     #[serde(default)]
     pub run_id: Option<RunId>,
@@ -1225,6 +1228,9 @@ pub struct RunPauseParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunResumeParams {
+    /// Confere o estado revisado pelo operador no momento da transição.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_paused_at: Option<DateTime<Utc>>,
     /// Argumentos transitórios do lead fornecidos pelo humano nesta retomada.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lead_args: Vec<String>,
@@ -1701,6 +1707,9 @@ pub struct ApprovalListResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalDecideParams {
+    /// Confere o estado revisado pelo operador no momento da transição.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_late: Option<bool>,
     /// Pedido.
     pub approval_id: String,
     /// `true` aprova, `false` nega.

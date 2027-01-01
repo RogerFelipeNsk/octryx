@@ -1,0 +1,14 @@
+{
+  "base": "https://example.org/tasks",
+  "board": "area-1",
+  "group": "sprint",
+  "account": "team",
+  "user": "operator",
+  "name": "Piloto",
+  "id": "uuid",
+  "title": "headline",
+  "revision": "etag",
+  "columns": ["description", "criteria", "assignee", "state"],
+  "items": "records",
+  "next": "after"
+}

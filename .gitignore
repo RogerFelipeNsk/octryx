@@ -108,3 +108,7 @@ auth.json
 /docs/reports/
 /docs/research/
 /spikes/
+
+# Desktop
+node_modules/
+/apps/desktop/src-tauri/gen/

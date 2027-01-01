@@ -5,16 +5,17 @@ members = [
   "crates/octryx-bus",
   "crates/octryxd",
   "crates/octryx-cli",
+  "crates/octryx-client",
   "crates/octryx-pty",
   "crates/octryx-adapters",
   "crates/octryx-checks",
   "crates/octryx-confinement",
   "crates/octryx-netproxy",
 ]
-exclude = ["spikes", "spikes/*"]
+exclude = ["apps/desktop/src-tauri", "spikes", "spikes/*"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.10.0-alpha.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = ""

@@ -208,6 +208,7 @@ pub(crate) async fn resume(
                 }
                 let (cols, rows) = term::size();
                 let params = RunResumeParams {
+                    expected_paused_at: None,
                     run_id: id.clone(),
                     lead_profile: profile,
                     lead_args: with,
