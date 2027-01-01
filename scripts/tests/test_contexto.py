@@ -9,6 +9,18 @@ from contexto import Indice
 
 
 class Contexto(unittest.TestCase):
+    def test_invalid_budget_reports_guidance(self):
+        script = Path(__file__).resolve().parents[1] / "contexto.py"
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "README.md").write_text("# Guia")
+            result = subprocess.run(
+                [sys.executable, script, "--raiz", root, "--fonte", "README.md",
+                 "--teto", "0", "guia"],
+                capture_output=True, text=True,
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.strip(), "Confira a worktree, as fontes e a consulta.")
+
     def test_worktrees(self):
         with tempfile.TemporaryDirectory() as d:
             a, b = Path(d, "a"), Path(d, "b")

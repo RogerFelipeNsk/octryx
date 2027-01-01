@@ -84,7 +84,7 @@ jobs:
   desktop-ui:
     name: Desktop · interface e fluxo de entrega
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: apps/desktop
@@ -97,3 +97,8 @@ jobs:
           cargo +"$RUST_TOOLCHAIN" build --locked -p octryx-cli
       - run: npm ci
       - run: npm test
+      - name: Testa a ponte Rust do Desktop
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
+          cargo +"$RUST_TOOLCHAIN" test --locked --manifest-path src-tauri/Cargo.toml
