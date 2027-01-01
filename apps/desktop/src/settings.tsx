@@ -190,6 +190,146 @@ function Editor({ runId }: { runId?: string }) {
   );
 }
 
+type DiskUsageCategory = {
+  category: string;
+  bytes: number;
+  items: number;
+  removable_bytes: number;
+};
+
+type CleanWorktreeEntry = {
+  name: string;
+  path: string;
+  size_bytes: number;
+  removable: boolean;
+  reasons: string[];
+};
+
+type StorageSummary = {
+  worktrees_dir: string;
+  total_bytes: number;
+  removable_bytes: number;
+  data_dir_total_bytes: number;
+  categories: DiskUsageCategory[];
+  entries: CleanWorktreeEntry[];
+  warnings: string[];
+};
+
+const categoryLabels: Record<string, string> = {
+  worktrees: "Worktrees",
+  sessions: "Sessões",
+  database: "Banco de dados",
+  boards: "Quadros",
+  runs: "Execuções",
+  sandbox: "Sandbox",
+  other: "Outros",
+};
+
+function formatBytes(bytes: number): string {
+  const kib = 1024;
+  const mib = kib * 1024;
+  const gib = mib * 1024;
+  if (bytes >= gib) return `${(bytes / gib).toFixed(1)} GiB`;
+  if (bytes >= mib) return `${(bytes / mib).toFixed(1)} MiB`;
+  if (bytes >= kib) return `${(bytes / kib).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+function StorageOverview() {
+  const [summary, setSummary] = useState<StorageSummary>();
+  const [error, setError] = useState("");
+  const [refresh, reload] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve()
+      .then(() => invoke<StorageSummary>("storage_summary"))
+      .then((result) => {
+        if (active) {
+          setSummary(result);
+          setError("");
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setSummary(undefined);
+          setError(
+            "Não foi possível consultar o uso de disco. Confira se o daemon está conectado.",
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [refresh]);
+
+  const removableCount = summary
+    ? summary.entries.filter((entry) => entry.removable).length
+    : 0;
+  const keptCount = summary ? summary.entries.length - removableCount : 0;
+
+  return (
+    <div className="editor">
+      <h2>Uso de disco e limpeza simulada</h2>
+      <p>
+        Simulação somente leitura. A interface não apaga arquivos nem worktrees.
+      </p>
+      {summary && (
+        <>
+          <p>
+            Total em disco: <strong>{formatBytes(summary.data_dir_total_bytes)}</strong>{" "}
+            · Liberável (simulado):{" "}
+            <strong>{formatBytes(summary.removable_bytes)}</strong> · Worktrees:{" "}
+            {removableCount} liberado(s), {keptCount} mantido(s)
+          </p>
+          {summary.warnings.map((warning, index) => (
+            <p key={index} role="status">
+              Aviso: {warning}
+            </p>
+          ))}
+          {summary.categories.length > 0 && (
+            <div className="readiness">
+              {summary.categories.map((cat) => (
+                <div key={cat.category}>
+                  <strong>{categoryLabels[cat.category] ?? cat.category}</strong>{" "}
+                  · {formatBytes(cat.bytes)} · {cat.items} item(ns)
+                  {(cat.category === "worktrees" || cat.removable_bytes > 0) && (
+                    <span>
+                      {" "}
+                      · liberável: {formatBytes(cat.removable_bytes)}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {summary.entries.length > 0 && (
+            <details className="readiness">
+              <summary>
+                Worktrees inspecionados ({summary.entries.length})
+              </summary>
+              {summary.entries.map((entry) => (
+                <div key={entry.name}>
+                  <strong>{entry.name}</strong> · {formatBytes(entry.size_bytes)}{" "}
+                  ·{" "}
+                  {entry.removable
+                    ? "liberado (simulação)"
+                    : `manter: ${entry.reasons.join("; ") || "protegido"}`}
+                </div>
+              ))}
+              <small>Nenhum arquivo ou worktree foi removido.</small>
+            </details>
+          )}
+        </>
+      )}
+      {error && <p role="status">{error}</p>}
+      <button onClick={() => reload((value) => value + 1)}>
+        Atualizar uso de disco
+      </button>
+    </div>
+  );
+}
+
 export function Settings({
   folder,
   runId,
@@ -249,6 +389,7 @@ export function Settings({
         Abrir a central preserva as pausas. Os avisos dependem da permissão do
         sistema.
       </p>
+      <StorageOverview />
     </>
   );
 }

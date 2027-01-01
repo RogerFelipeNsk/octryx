@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use octryx_core::api::{
     CleanApplyParams, CleanApplyResult, CleanListResult, CleanRemovedEntry, CleanWorktreeEntry,
-    RunStatus, SessionInfo, WorktreeRemovedPayload,
+    DiskUsageCategory, RunStatus, SessionInfo, WorktreeRemovedPayload,
 };
 use octryx_core::{
     EventBuilder, EventId, Participant, RunId, SessionId, SessionRole, Subject, TaskId,
@@ -147,6 +147,203 @@ fn check_no_symlink_components(root: &Path, rel: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+const DATA_DIR_CATEGORIES: &[&str] = &[
+    "worktrees",
+    "sessions",
+    "database",
+    "boards",
+    "runs",
+    "sandbox",
+    "other",
+];
+
+fn count_dir_entries(dir: &Path) -> (usize, Option<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            return (
+                0,
+                Some(format!("erro ao listar '{}': {err}", dir.display())),
+            );
+        }
+    };
+    let mut count = 0usize;
+    let mut first_err: Option<String> = None;
+    for entry in entries {
+        match entry {
+            Ok(_) => count = count.saturating_add(1),
+            Err(err) => {
+                first_err.get_or_insert_with(|| format!("erro ao ler '{}': {err}", dir.display()));
+            }
+        }
+    }
+    (count, first_err)
+}
+
+/// Calcula o uso de disco de `<data_dir>` quebrado por categoria, sem seguir links simbólicos.
+fn measure_data_dir_categories(
+    data_dir: &Path,
+    worktrees_removable_bytes: u64,
+) -> (u64, Vec<DiskUsageCategory>, Vec<String>) {
+    let mut buckets: BTreeMap<&'static str, (u64, usize)> = DATA_DIR_CATEGORIES
+        .iter()
+        .map(|&name| (name, (0u64, 0usize)))
+        .collect();
+    let mut warnings = Vec::new();
+
+    let root_meta = match fs::symlink_metadata(data_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let categories = build_categories(&buckets, worktrees_removable_bytes);
+            return (0, categories, warnings);
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "não foi possível ler {}: {err}",
+                data_dir.display()
+            ));
+            let categories = build_categories(&buckets, worktrees_removable_bytes);
+            return (0, categories, warnings);
+        }
+    };
+
+    if root_meta.file_type().is_symlink() {
+        warnings.push(format!(
+            "{} é um link simbólico; recusando medir seu conteúdo",
+            data_dir.display()
+        ));
+        let categories = build_categories(&buckets, worktrees_removable_bytes);
+        return (0, categories, warnings);
+    }
+
+    if !root_meta.is_dir() {
+        warnings.push(format!("{} não é um diretório", data_dir.display()));
+        let categories = build_categories(&buckets, worktrees_removable_bytes);
+        return (0, categories, warnings);
+    }
+
+    let read_dir = match fs::read_dir(data_dir) {
+        Ok(r) => r,
+        Err(err) => {
+            warnings.push(format!(
+                "não foi possível listar {}: {err}",
+                data_dir.display()
+            ));
+            let categories = build_categories(&buckets, worktrees_removable_bytes);
+            return (0, categories, warnings);
+        }
+    };
+
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        match entry {
+            Ok(e) => entries.push((e.file_name().to_string_lossy().into_owned(), e.path())),
+            Err(err) => warnings.push(format!(
+                "erro ao ler entrada em {}: {err}",
+                data_dir.display()
+            )),
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in entries {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                warnings.push(format!(
+                    "erro ao ler metadados de '{}': {err}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            // `scan_worktrees_dir` já emite aviso específico quando `worktrees` é symlink.
+            if name != "worktrees" {
+                warnings.push(format!(
+                    "link simbólico ignorado em {}: {name}",
+                    data_dir.display()
+                ));
+            }
+            continue;
+        }
+
+        let named_dir_category = match name.as_str() {
+            "worktrees" => Some("worktrees"),
+            "sessions" => Some("sessions"),
+            "boards" => Some("boards"),
+            "runs" => Some("runs"),
+            "sandbox" => Some("sandbox"),
+            _ => None,
+        };
+
+        if let Some(cat) = named_dir_category
+            && ft.is_dir()
+        {
+            let (bytes, size_err) = dir_size_no_follow(&path);
+            let (items, count_err) = count_dir_entries(&path);
+            if let Some(err) = size_err {
+                warnings.push(err);
+            }
+            if let Some(err) = count_err {
+                warnings.push(err);
+            }
+            if let Some(slot) = buckets.get_mut(cat) {
+                slot.0 = slot.0.saturating_add(bytes);
+                slot.1 = slot.1.saturating_add(items);
+            }
+            continue;
+        }
+
+        let category = if name.starts_with("octryx.db") && ft.is_file() {
+            "database"
+        } else {
+            "other"
+        };
+        let (bytes, size_err) = dir_size_no_follow(&path);
+        if let Some(err) = size_err {
+            warnings.push(err);
+        }
+        if let Some(slot) = buckets.get_mut(category) {
+            slot.0 = slot.0.saturating_add(bytes);
+            slot.1 = slot.1.saturating_add(1);
+        }
+    }
+
+    let categories = build_categories(&buckets, worktrees_removable_bytes);
+    let data_dir_total_bytes = categories
+        .iter()
+        .fold(0u64, |acc, c| acc.saturating_add(c.bytes));
+
+    (data_dir_total_bytes, categories, warnings)
+}
+
+fn build_categories(
+    buckets: &BTreeMap<&'static str, (u64, usize)>,
+    worktrees_removable_bytes: u64,
+) -> Vec<DiskUsageCategory> {
+    DATA_DIR_CATEGORIES
+        .iter()
+        .map(|&name| {
+            let (bytes, items) = buckets.get(name).copied().unwrap_or((0, 0));
+            let removable_bytes = if name == "worktrees" {
+                worktrees_removable_bytes.min(bytes)
+            } else {
+                0
+            };
+            DiskUsageCategory {
+                category: name.to_string(),
+                bytes,
+                items,
+                removable_bytes,
+            }
+        })
+        .collect()
 }
 
 /// Calcula o tamanho alocado em disco (bytes) sem seguir links simbólicos.
@@ -1389,34 +1586,50 @@ impl SessionService {
         Ok(())
     }
 
-    /// Lista todos os itens em `<data_dir>/worktrees` com diagnóstico sem alterar nada.
+    /// Lista todos os itens em `<data_dir>/worktrees` e o uso de disco por categoria sem alterar nada.
     pub async fn clean_list(&self) -> Result<CleanListResult, SessionError> {
-        let (worktrees_dir, root_canon, items, warnings) = self.scan_worktrees_dir(None).await?;
-        let Some(root_canon) = root_canon else {
-            return Ok(CleanListResult {
-                worktrees_dir,
-                total_bytes: 0,
-                removable_bytes: 0,
-                entries: Vec::new(),
-                warnings,
-            });
-        };
-
-        let snapshot = self.capture_clean_snapshot().await?;
+        let (worktrees_dir, root_canon, items, mut warnings) =
+            self.scan_worktrees_dir(None).await?;
         let mut entries = Vec::with_capacity(items.len());
         let mut total_bytes = 0u64;
         let mut removable_bytes = 0u64;
 
-        for (name, path) in items {
-            let inspected = self
-                .inspect_worktree(name, path, &root_canon, &snapshot)
-                .await;
-            total_bytes = total_bytes.saturating_add(inspected.entry.size_bytes);
-            if inspected.entry.removable {
-                removable_bytes = removable_bytes.saturating_add(inspected.entry.size_bytes);
+        if let Some(root_canon) = root_canon {
+            let snapshot = self.capture_clean_snapshot().await?;
+            for (name, path) in items {
+                let inspected = self
+                    .inspect_worktree(name, path, &root_canon, &snapshot)
+                    .await;
+                total_bytes = total_bytes.saturating_add(inspected.entry.size_bytes);
+                if inspected.entry.removable {
+                    removable_bytes = removable_bytes.saturating_add(inspected.entry.size_bytes);
+                }
+                entries.push(inspected.entry);
             }
-            entries.push(inspected.entry);
         }
+
+        let data_dir = self.inner.data_dir.clone();
+        let (data_dir_total_bytes, categories, disk_warnings) =
+            tokio::task::spawn_blocking(move || {
+                measure_data_dir_categories(&data_dir, removable_bytes)
+            })
+            .await
+            .unwrap_or_else(|err| {
+                (
+                    0,
+                    DATA_DIR_CATEGORIES
+                        .iter()
+                        .map(|&name| DiskUsageCategory {
+                            category: name.to_string(),
+                            bytes: 0,
+                            items: 0,
+                            removable_bytes: 0,
+                        })
+                        .collect(),
+                    vec![format!("erro ao medir uso de disco: {err}")],
+                )
+            });
+        warnings.extend(disk_warnings);
 
         Ok(CleanListResult {
             worktrees_dir,
@@ -1424,6 +1637,8 @@ impl SessionService {
             removable_bytes,
             entries,
             warnings,
+            data_dir_total_bytes,
+            categories,
         })
     }
 

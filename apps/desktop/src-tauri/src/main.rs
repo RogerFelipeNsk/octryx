@@ -22,6 +22,7 @@ mod board;
 mod intake;
 mod native;
 mod settings;
+mod storage;
 use board::{Board, snapshot};
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -127,6 +128,7 @@ fn application<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<
             intake::board_projects,
             actions::decide,
             settings::settings,
+            storage::storage_summary,
             actions::change_pause
         ])
 }
