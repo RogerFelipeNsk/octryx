@@ -152,6 +152,12 @@ define_ident_newtype!(
 );
 
 define_ident_newtype!(
+    DeliveryId,
+    "DeliveryId",
+    "Identificador de uma entrega no projeto, persistente entre execuções."
+);
+
+define_ident_newtype!(
     RunId,
     "RunId",
     "Identificador único de uma run (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, sem ponto)."

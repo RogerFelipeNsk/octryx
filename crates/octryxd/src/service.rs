@@ -7,8 +7,8 @@ use futures::stream::BoxStream;
 use octryx_bus::{Clock, EventBus, SequencedEvent, StateUpdate, SystemClock};
 use octryx_core::api::{TaskChecksPayload, TaskGuardrailPayload, TaskVerdictPayload};
 use octryx_core::{
-    Event, EventBuilder, EventId, Participant, RunId, Subject, SubjectFilter, Task, TaskId,
-    TaskState, TaskStatus, transition,
+    Event, EventBuilder, EventId, FieldError, Participant, RunId, Subject, SubjectFilter, Task,
+    TaskId, TaskState, TaskStatus, TaskValidationError, transition,
 };
 use tracing::warn;
 
@@ -34,6 +34,62 @@ impl CoreService {
         Self { bus, clock }
     }
 
+    // Use a origem gravada pelo daemon, nunca um caminho fornecido na tarefa.
+    async fn delivery_project(&self, id: &RunId) -> Result<std::path::PathBuf, CoreServiceError> {
+        let filter = SubjectFilter::parse(&format!("runs.{id}.started"))
+            .map_err(|e| octryx_bus::BusError::InvalidEvent(e.to_string()))?;
+        let events = self.bus.list(&filter, Some(1), 2).await?;
+        if let [item] = events.as_slice()
+            && item.event.source == Participant::Core
+            && item.event.run_id.as_ref() == Some(id)
+            && let Ok(start) =
+                serde_json::from_value::<crate::runs::RunStartedPayload>(item.event.payload.clone())
+            && &start.run_id == id
+        {
+            return Ok(start.workdir);
+        }
+        Err(CoreServiceError::Config(format!(
+            "projeto da execução {id} indisponível"
+        )))
+    }
+
+    // IDs de tarefas são únicos e os contratos são imutáveis. Referenciar só
+    // tarefas já criadas mantém a ordem topológica entre as execuções.
+    async fn validate_delivery(&self, task: &Task) -> Result<(), CoreServiceError> {
+        let (Some(plan), Some(run)) = (&task.delivery, &task.run_id) else {
+            return Ok(());
+        };
+        let project = match &plan.id {
+            Some(_) => Some(self.delivery_project(run).await?),
+            None => None,
+        };
+        let mut checked = std::collections::HashSet::new();
+        for id in &plan.depends_on {
+            let dependency = self.get_task(id).await?;
+            let incompatible = || {
+                CoreServiceError::ValidationFailed(TaskValidationError::new(vec![FieldError::new(
+                    "delivery.depends_on",
+                    format!("dependência {id} fora do projeto ou da entrega"),
+                )]))
+            };
+            let owner = dependency.run_id.as_ref().ok_or_else(incompatible)?;
+            if !dependency
+                .contract
+                .as_ref()
+                .is_some_and(|dep| task.shares_delivery(dep))
+            {
+                return Err(incompatible());
+            }
+            if owner != run
+                && checked.insert(owner.clone())
+                && project.as_ref() != Some(&self.delivery_project(owner).await?)
+            {
+                return Err(incompatible());
+            }
+        }
+        Ok(())
+    }
+
     /// Valida o contrato da task, registra pedido (`requests.task.create`) e transição na mesma transação.
     pub async fn create_task(&self, task: Task) -> Result<(TaskId, u64), CoreServiceError> {
         self.create_task_from(task, Participant::Human).await
@@ -49,18 +105,6 @@ impl CoreService {
         let req_id = EventId::new();
         let task_id = task.id.clone();
         let run_id = task.run_id.clone();
-        // A ordem de criação é uma ordem topológica. IDs são únicos e contratos imutáveis.
-        if let Some(plan) = &task.delivery {
-            for id in &plan.depends_on {
-                let dependency = self.get_task(id).await?;
-                if dependency.run_id != task.run_id {
-                    return Err(CoreServiceError::Config(format!(
-                        "dependência {id} fora da execução"
-                    )));
-                }
-            }
-        }
-
         if let Err(err) = task.validate() {
             let service_err = CoreServiceError::ValidationFailed(err);
             self.record_rejected_request(
@@ -77,6 +121,8 @@ impl CoreService {
             .await;
             return Err(service_err);
         }
+
+        self.validate_delivery(&task).await?;
 
         let initial_state = TaskState::create(task.clone(), &Participant::Core, now)?;
         let req_event = build_request_event(

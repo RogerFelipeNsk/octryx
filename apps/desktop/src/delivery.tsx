@@ -23,6 +23,9 @@ import {
 import "./delivery.css";
 
 type Node = {
+  delivery_id?: string | null;
+  run_id?: string;
+  run_status?: string;
   id: string;
   goal: string;
   status: string;
@@ -46,6 +49,7 @@ type Node = {
   history: { kind: string; at: string; round?: number }[];
 };
 type Plan = {
+  delivery_id?: string | null;
   usage?: {
     sessions: number;
     with_tokens: number;
@@ -176,6 +180,9 @@ export function Delivery({
   const [rid, pick] = useState("");
   const run = runs.find((r) => r.id === rid) ?? runs[0];
   const id = run?.id;
+  const [scope, setScope] = useState({ run: "", delivery: "" });
+  const delivery = scope.run === id ? scope.delivery : "";
+  const [draft, setDraft] = useState("");
   const [plan, setPlan] = useState<Plan>();
   const [error, fail] = useState("");
   const [attempt, retry] = useState(0);
@@ -184,9 +191,9 @@ export function Delivery({
   useEffect(() => {
     if (!id || !connected) return;
     let active = true;
-    invoke<Plan>("delivery", { run: id })
+    invoke<Plan>("delivery", { run: id, deliveryId: delivery || null })
       .then((p) => {
-        if (!p || p.run !== id || !Array.isArray(p.nodes))
+        if (!p || p.run !== id || (p.delivery_id ?? "") !== delivery || !Array.isArray(p.nodes))
           throw Error("Plano inválido");
         if (active) {
           setPlan(p);
@@ -204,7 +211,7 @@ export function Delivery({
     return () => {
       active = false;
     };
-  }, [id, snapshot, connected, attempt]);
+  }, [id, delivery, snapshot, connected, attempt]);
   const root = folder || run?.path || "";
   const [panel, open] = useState<"task" | "repo" | "flow" | null>(null);
   const [scan, update] = useState(0);
@@ -241,10 +248,19 @@ export function Delivery({
         execução, rode <code>octryx board listar</code> na raiz do repositório.
       </p>
     );
-  const current = plan?.run === id ? plan : undefined;
+  const current = plan?.run === id && (plan?.delivery_id ?? "") === delivery ? plan : undefined;
+  function showScope(value: string) {
+    if (!id) return;
+    setScope({ run: id, delivery: value });
+    setDraft(value);
+    select("");
+    focus(undefined);
+    fail("");
+    open("flow");
+  }
   const nodes = current?.nodes ?? [];
   const matches = nodes.filter((n) =>
-    [n.id, n.goal, ...n.resources, ...n.paths]
+    [n.id, n.goal, n.delivery_id, n.run_id, ...n.resources, ...n.paths]
       .join(" ")
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
@@ -340,7 +356,9 @@ export function Delivery({
                   key={root}
                   checks={checks}
                   refresh={scanAgain}
-                  sent={(key, runId) => {
+                  sent={(key, runId, named) => {
+                    setScope({ run: runId, delivery: named });
+                    setDraft(named);
                     select(key);
                     pick(runId);
                     focus(undefined);
@@ -378,6 +396,8 @@ export function Delivery({
                     value={id}
                     onChange={(e) => {
                       pick(e.target.value);
+                      setDraft("");
+                      setScope({ run: "", delivery: "" });
                       select("");
                       focus(undefined);
                       fail("");
@@ -396,6 +416,25 @@ export function Delivery({
                     <RefreshCw size={16} />
                   </button>
                 </div>
+                <form className="deliveryScope" onSubmit={(e) => {
+                  e.preventDefault();
+                  showScope(draft.trim());
+                }}>
+                  <input
+                    aria-label="Consultar entrega por ID"
+                    value={draft}
+                    maxLength={64}
+                    placeholder="ID da entrega neste projeto"
+                    onChange={(e) => setDraft(e.target.value)}
+                  />
+                  <button type="submit" disabled={!connected || !draft.trim()}>
+                    Ver entrega
+                  </button>
+                  {delivery && (
+                    <button type="button" onClick={() => showScope("")}>Só esta execução</button>
+                  )}
+                </form>
+                {delivery && <p>Entrega <b>{delivery}</b> · Todas as execuções deste projeto</p>}
                 {!connected ? (
                   <p>Reconecte o daemon para consultar as evidências.</p>
                 ) : error ? (
@@ -408,6 +447,7 @@ export function Delivery({
                       <p>
                         {nodes.length
                           ? "Nenhuma tarefa corresponde à busca."
+                          : delivery ? "Nenhuma tarefa nesta entrega. Confira o ID e o projeto."
                           : "Clique em Criar ou importar e confirme a delegação da primeira tarefa."}
                       </p>
                     ) : (
@@ -509,6 +549,14 @@ export function Delivery({
                             · Limite {task.limits.max_total_minutes} min
                           </small>
                           <h2>{task.goal}</h2>
+                          {task.delivery_id && !delivery && (
+                            <button onClick={() => showScope(task.delivery_id!)}>
+                              Abrir entrega {task.delivery_id}
+                            </button>
+                          )}
+                          {delivery && task.run_id && (
+                            <p>Execução de origem · {task.run_id} · {states[task.run_status ?? ""] || task.run_status}</p>
+                          )}
                           {task.wait && <p className="waiting">{task.wait}</p>}
                           {task.depends_on.length > 0 && (
                             <p>Depende de {task.depends_on.join(", ")}</p>
@@ -540,7 +588,7 @@ export function Delivery({
                           )}
                           {selected === 1 && (
                             <p>
-                              {agents.find((a) => a.task_id === task.id)
+                              {task.worker?.profile || agents.find((a) => a.task_id === task.id)
                                 ?.profile || "Sem worker ativo"}{" "}
                               · {task.paths.join(", ")}
                             </p>
@@ -647,7 +695,7 @@ export function Delivery({
           <div>
             <h3>
               <Activity size={17} />
-              Equipe · {agents.length}
+              Equipe da execução · {agents.length}
             </h3>
             {agents.map((a) => (
               <p key={a.id}>
@@ -664,6 +712,7 @@ export function Delivery({
           </div>
           <div>
             <h3>Consumo da execução</h3>
+            {delivery && <small>Somente {id}</small>}
             {connected && current?.usage ? (
               <Consumption usage={current.usage} />
             ) : (

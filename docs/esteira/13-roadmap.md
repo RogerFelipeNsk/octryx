@@ -18,7 +18,7 @@ As versões 0.8 a 0.10 descrevem ondas de desenvolvimento incluídas na publica�
 | Ordem | Entrega | Critério de saída |
 | --- | --- | --- |
 | 1 | Integridade do aceite (Q1, Q79, Q100) | O lead passa pela prontidão mesmo ao omitir o plano. O consumidor precisa do commit aprovado na sua base. A interface exige uma verificação local autorizada e só reconhece provas com resultados. |
-| 2 | Entrega independente (Q36) | Uma identidade de entrega reúne contratos, dependências, reservas e evidências através de execuções. Testar troca de lead e de execução sem duplicar trabalho ou liberar conflitos. Hoje as dependências ficam na mesma execução. |
+| 2 | [Entrega entre execuções](ondas/entregas.md) (Q36) | Uma identidade de entrega reúne contratos, dependências, reservas e evidências através de execuções. Testar troca de lead e de execução sem duplicar trabalho ou liberar conflitos. Sem um ID de entrega explícito, as dependências ficam na mesma execução. |
 | 3 | Dados privados (Q53, Q55, Q56) | Antes de usar dados reais, provar criptografia por padrão, recuperação e revogação do cofre, log bruto desativado por padrão, expiração por categoria e painel de uso de disco. Simular a limpeza e preservar worktrees com alterações. O cache de board cobre apenas parte da retenção. |
 | 4 | Contexto do agente (Q23) | Levar a recuperação para Rust, limitar por sessão, escopo e orçamento, testar negativa entre projetos e medir a economia de tokens. A busca Python atual atende o operador. |
 | 5 | Política e escopo (Q2, Q10, Q39, Q44, Q72) | Congelar versão da equipe, rigor e modo de autonomia. Exibir tamanho XS a XL e suspender a ampliação de escopo até o replanejamento autorizado. |

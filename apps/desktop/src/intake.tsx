@@ -79,7 +79,7 @@ type View = {
 type Embedded = {
   checks?: Check[];
   refresh?: () => void;
-  sent?: (id: string, run: string) => void;
+  sent?: (id: string, run: string, delivery: string) => void;
 };
 export function Intake({
   checks,
@@ -607,6 +607,7 @@ function Delegate({
 } & Embedded) {
   const [run, setRun] = useState(runs[0]);
   const [paths, setPaths] = useState("");
+  const [delivery, setDelivery] = useState("");
   const [deps, setDeps] = useState("");
   const [checks, setChecks] = useState("");
   const [resources, setResources] = useState("");
@@ -630,6 +631,7 @@ function Delegate({
           id,
           version,
           provider,
+          delivery_id: delivery.trim() || null,
           depends_on: split(deps),
           resources: split(resources),
           checks: checks.split("\n").map((c) => c.trim()).filter(Boolean),
@@ -643,7 +645,7 @@ function Delegate({
       if (response.task_id) {
         report("Tarefa registrada na equipe · " + response.task_id);
         finish(true);
-        onSent?.(response.task_id, run);
+        onSent?.(response.task_id, run, delivery.trim());
         review(undefined);
       } else review(response);
     } catch (e) {
@@ -685,6 +687,20 @@ function Delegate({
               }}
             />
           </label>
+          <label>
+            ID da entrega (opcional)
+            <input
+              placeholder="ex. fatura-2027"
+              maxLength={64}
+              disabled={busy}
+              value={delivery}
+              onChange={(e) => {
+                setDelivery(e.target.value);
+                review(undefined);
+              }}
+            />
+          </label>
+          <p>Repita o ID em outra execução deste projeto para reunir tarefas e dependências.</p>
           <label>
             Dependências (IDs separados por vírgula)
             <input

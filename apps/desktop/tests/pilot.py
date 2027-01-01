@@ -257,7 +257,10 @@ env_allow=["PATH","PROBE"]
                 handoff = ["delegar", key, "--run", rid, "--permitir", "src/**", "--recurso", "db:piloto"]
                 intake(3, *handoff, success=False)
                 handoff.extend(["--check", "git diff --check"])
+                intake(3, *handoff, "--entrega", "../fora", success=False)
+                handoff.extend(["--entrega", "piloto-36"])
                 preview = intake(3, *handoff)
+                assert preview["task"]["delivery"]["id"] == "piloto-36"
                 assert preview["task"]["checks"] == ["git diff --check"]
                 intake(3, *handoff, "--check", "false", "--confirmar",
                        preview["confirmation"], success=False)
@@ -280,8 +283,12 @@ env_allow=["PATH","PROBE"]
                 assert report["usage"]["uncached_tokens"] == 50 and report["usage"]["credits_milli"] == 125
                 plan = report["nodes"]
                 assert plan[0]["resources"] == ["db:piloto"] and not plan[0]["reserved"]
+                assert plan[0]["delivery_id"] == "piloto-36"
+                assert plan[0]["run_id"] == rid
                 print("Plano do board confirmado no daemon", flush=True)
                 rpc(data, "run.pause", run_id=rid, reason="user_pause")
+                paused = rpc(data, "run.delivery", run_id=rid)["nodes"]
+                assert paused == [dict(plan[0], run_status="PAUSED")]
                 desktop.terminate()
                 desktop.wait(timeout=10)
                 daemon.terminate()
@@ -292,7 +299,7 @@ env_allow=["PATH","PROBE"]
                 run = rpc(data, "run.get", run_id=rid)
                 assert run["status"] == "PAUSED"
                 recovered = rpc(data, "run.delivery", run_id=rid)
-                assert recovered["nodes"] == plan and recovered["usage"] == report["usage"]
+                assert recovered["nodes"] == paused and recovered["usage"] == report["usage"]
                 stamp = run["manifest"]["paused_at"]
                 rpc(
                     data,
@@ -313,10 +320,48 @@ env_allow=["PATH","PROBE"]
                     rpc(data, "run.end", run_id=rid, expected_paused_at=new)["status"]
                     == "ENDED"
                 )
+                # Mesma entrega após a troca de execução, sem misturar os projetos.
+                next_id = f"pilot-next-{i}"
+                next_run = f"run-{next_id}"
+                rpc(data, "session.spawn", profile="pilot", role="lead",
+                    session_id=next_id, workdir=str(repo), cols=100, rows=30, env=variables)
+                assert not rpc(data, "run.delivery", run_id=next_run)["nodes"]
+                other = json.loads(subprocess.check_output(
+                    [BIN / "octryx", "task", "plano", next_run, "--entrega", "piloto-36"],
+                    cwd=repo, env=env, text=True, timeout=15,
+                ))
+                assert other["run"] == next_run and other["delivery_id"] == "piloto-36"
+                assert [n["id"] for n in other["nodes"]] == [delivered["task_id"]]
+                assert other["nodes"][0]["run_status"] == "ENDED"
+                handoff[handoff.index(rid)] = next_run
+                repeated = intake(3, *handoff)
+                assert repeated["task"]["id"] == delivered["task_id"]
+                assert repeated["confirmation"] != preview["confirmation"]
+                intake(3, *handoff, "--confirmar", repeated["confirmation"], success=False)
+                fields["title"] = "Consumir resultado da primeira tarefa"
+                second = intake(3, "salvar", body=fields)
+                next_key = second["selected"]
+                active = intake(second["version"], "iniciar", next_key)
+                handoff[handoff.index(key)] = next_key
+                handoff.extend(["--depende", delivered["task_id"]])
+                version = active["version"]
+                wrong = ["outra" if arg == "piloto-36" else arg for arg in handoff]
+                intake(version, *wrong, success=False)
+                follow = intake(version, *handoff)
+                second_task = intake(version, *handoff, "--confirmar", follow["confirmation"])
+                joined = rpc(data, "delivery.get", run_id=next_run, delivery_id="piloto-36")
+                nodes = {n["id"]: n for n in joined["nodes"]}
+                assert set(nodes) == {delivered["task_id"], second_task["task_id"]}
+                downstream = nodes[second_task["task_id"]]
+                assert downstream["depends_on"] == [delivered["task_id"]]
+                assert downstream["wait"] and not downstream["ready"]
+                rpc(data, "run.pause", run_id=next_run, reason="user_pause")
+                ended = rpc(data, "run.get", run_id=next_run)["manifest"]["paused_at"]
+                assert rpc(data, "run.end", run_id=next_run, expected_paused_at=ended)["status"] == "ENDED"
                 print(
                     src.resolve().name,
                     revision,
-                    "OK · aprovação, negativa, pausa, reabertura, retomada e fim",
+                    "OK · aprovação, negativa, pausa, retomada e entrega entre execuções",
                     flush=True,
                 )
         finally:

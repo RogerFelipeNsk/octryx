@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FieldError, TaskValidationError};
-use crate::ids::{EventId, Participant, RunId, TaskId};
+use crate::ids::{DeliveryId, EventId, Participant, RunId, TaskId};
 use crate::subject::Subject;
 
 fn default_repo() -> String {
@@ -43,6 +43,9 @@ impl Default for Limits {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryPlan {
+    /// Sem identidade explícita, o plano fica restrito à execução original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<DeliveryId>,
     #[serde(default)]
     pub depends_on: Vec<TaskId>,
     /// Identificadores exclusivos definidos pelo projeto, como db:users ou port:8080.
@@ -102,6 +105,22 @@ impl Task {
     #[must_use]
     pub fn requested_base_ref(&self) -> Option<&str> {
         self.base_ref_explicit.then_some(self.base_ref.as_str())
+    }
+
+    /// A identidade pertence ao projeto. O daemon valida o projeto de cada execução.
+    #[must_use]
+    pub fn delivery_id(&self) -> Option<&DeliveryId> {
+        self.delivery.as_ref()?.id.as_ref()
+    }
+
+    /// Compara apenas o contrato. O projeto é obtido do evento de início da execução.
+    #[must_use]
+    pub fn shares_delivery(&self, other: &Self) -> bool {
+        match (self.delivery_id(), other.delivery_id()) {
+            (Some(id), Some(candidate)) => id == candidate && self.repo == other.repo,
+            (None, None) => self.run_id.is_some() && self.run_id == other.run_id,
+            _ => false,
+        }
     }
 
     /// Valida todas as regras do contrato e retorna todos os problemas encontrados.
