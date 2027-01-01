@@ -1,0 +1,26 @@
+{
+  "name": "octryx-desktop",
+  "private": true,
+  "version": "0.11.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "desktop": "npm run build && cargo run --locked --manifest-path src-tauri/Cargo.toml",
+    "tauri": "tauri",
+    "test": "npm run build && node tests/board.mjs && node tests/decisions.mjs && node tests/operations.mjs && node tests/intake.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "lucide-react": "^0.577.0",
+    "react": "^19",
+    "react-dom": "^19"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "playwright-core": "^1.66.1",
+    "typescript": "^5.9",
+    "vite": "^7"
+  }
+}

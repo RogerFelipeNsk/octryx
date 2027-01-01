@@ -51,6 +51,16 @@
         "null"
       ]
     },
+    "delivery": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DeliveryPlan"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "goal": {
       "type": "string"
     },
@@ -98,6 +108,28 @@
   },
   "additionalProperties": false,
   "definitions": {
+    "DeliveryPlan": {
+      "description": "Plano imutável. Dependências devem existir antes do consumidor.",
+      "type": "object",
+      "properties": {
+        "depends_on": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TaskId"
+          }
+        },
+        "resources": {
+          "description": "Identificadores exclusivos definidos pelo projeto, como db:users ou port:8080.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "Limits": {
       "description": "Limites determinísticos de execução de uma task.",
       "type": "object",

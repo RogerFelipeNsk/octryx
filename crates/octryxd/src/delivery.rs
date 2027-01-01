@@ -1,0 +1,262 @@
+//! Reservas derivadas do log. Pausar ou reiniciar não expira uma reserva.
+use crate::{CoreService, SessionError, SessionService};
+use octryx_core::{Event, Participant, RunId, Task, TaskState, TaskStatus, api::RunStatus};
+use serde_json::{Value, json};
+
+fn prefix(pattern: &str) -> String {
+    let mut parts = Vec::new();
+    for component in pattern.split('/') {
+        if component == ".." {
+            return String::new();
+        }
+        if component.contains(['*', '?', '[', '{', '\\']) {
+            break;
+        }
+        if !matches!(component, "" | ".") {
+            parts.push(component.to_lowercase())
+        }
+    }
+    parts.join("/")
+}
+fn conflict(a: &Task, b: &Task) -> Option<String> {
+    if let (Some(x), Some(y)) = (&a.delivery, &b.delivery)
+        && let Some(key) = x.resources.iter().find(|k| y.resources.contains(k))
+    {
+        return Some(key.clone());
+    }
+    if a.repo != b.repo {
+        return None;
+    }
+    for x in &a.allowed_paths {
+        let p = prefix(x);
+        for y in &b.allowed_paths {
+            let q = prefix(y);
+            if p.is_empty()
+                || q.is_empty()
+                || p == q
+                || p.starts_with(&format!("{q}/"))
+                || q.starts_with(&format!("{p}/"))
+            {
+                return Some(format!("{x} × {y}"));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct Evidence {
+    commit: Option<String>,
+    checks: usize,
+    reviewer: Option<String>,
+    issues: Vec<u64>,
+}
+impl Evidence {
+    fn observe(&mut self, kind: &str, p: &Value, round: u32) {
+        if matches!(
+            kind,
+            "submitted" | "checks.failed" | "assigned" | "changes_requested" | "checks.passed"
+        ) {
+            *self = Self::default();
+        }
+        if p["round"].as_u64() != Some(u64::from(round)) {
+            return;
+        }
+        match kind {
+            "checks.passed"
+                if p["results"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().all(|x| x["ok"] == true))
+                    && ["scope_violations", "sensitive_findings"]
+                        .iter()
+                        .all(|k| p[k].as_array().is_some_and(Vec::is_empty)) =>
+            {
+                self.commit = p["commit"]
+                    .as_str()
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_owned);
+                self.checks = p["results"].as_array().map_or(0, Vec::len);
+            }
+            "approved" if self.commit.is_some() && p["verdict"]["verdict"] == "approved" => {
+                self.reviewer = p["reviewer_profile"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            "changes_requested" => {
+                self.issues = p["verdict"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v["acceptance_ref"].as_u64())
+                    .collect()
+            }
+            _ => (),
+        }
+    }
+    fn from_events(events: &[Event], state: &TaskState) -> Self {
+        let mut proof = Self::default();
+        for e in events.iter().filter(|e| e.source == Participant::Core) {
+            proof.observe(&e.event_type, &e.payload, state.round);
+        }
+        proof
+    }
+    fn ready(&self, status: TaskStatus) -> bool {
+        status == TaskStatus::Approved && self.commit.is_some() && self.reviewer.is_some()
+    }
+}
+
+fn occupied(s: &TaskState) -> bool {
+    !s.status.is_terminal() && s.status != TaskStatus::Created
+}
+
+impl SessionService {
+    // O chamador que efetua a atribuição mantém task_spawn_lock até o CAS.
+    async fn peers(&self, core: &CoreService, id: &RunId) -> Result<Vec<TaskState>, SessionError> {
+        self.ensure_runs_loaded().await?;
+        let related = {
+            let runs = self.inner.runs.read().expect("runs");
+            let Some(run) = runs.get(id) else {
+                return Ok(vec![]);
+            };
+            runs.values()
+                .filter(|r| {
+                    r.run_id == *id || (r.workdir == run.workdir && r.status != RunStatus::Ended)
+                })
+                .map(|r| r.run_id.clone())
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let mut peers = vec![];
+        for tid in core.list_all_task_ids().await? {
+            let s = core.get_task(&tid).await?;
+            if s.run_id.as_ref().is_some_and(|id| related.contains(id)) {
+                peers.push(s);
+            }
+        }
+        Ok(peers)
+    }
+    async fn waiting(
+        core: &CoreService,
+        task: &Task,
+        peers: &[TaskState],
+    ) -> Result<Option<String>, SessionError> {
+        if let Some(plan) = &task.delivery {
+            for id in &plan.depends_on {
+                let Some(dep) = peers
+                    .iter()
+                    .find(|s| s.task_id == *id && s.run_id == task.run_id)
+                else {
+                    return Ok(Some(format!("Dependência indisponível · {id}")));
+                };
+                if dep.status != TaskStatus::Approved
+                    || !Evidence::from_events(&core.list_task_events(id).await?, dep)
+                        .ready(dep.status)
+                {
+                    return Ok(Some(format!("Aguarda revisão e provas de {id}")));
+                }
+            }
+        }
+        for peer in peers.iter().filter(|s| s.task_id != task.id && occupied(s)) {
+            if let Some(other) = &peer.contract
+                && (task.delivery.is_some() || other.delivery.is_some())
+                && let Some(key) = conflict(task, other)
+            {
+                return Ok(Some(format!("Reserva de {} · {key}", peer.task_id)));
+            }
+        }
+        Ok(None)
+    }
+    pub(crate) async fn delivery_wait(&self, task: &Task) -> Result<Option<String>, SessionError> {
+        let Some(id) = &task.run_id else {
+            return Ok(None);
+        };
+        let core = CoreService::new(self.inner.bus.clone());
+        let peers = self.peers(&core, id).await?;
+        Self::waiting(&core, task, &peers).await
+    }
+    pub(crate) async fn delivery_report(
+        &self,
+        core: &CoreService,
+        id: &RunId,
+    ) -> Result<Value, SessionError> {
+        let run = self.run_get(id).await?;
+        let peers = self.peers(core, id).await?;
+        let mut nodes = vec![];
+        let mut wave: Vec<&Task> = vec![];
+        for s in peers.iter().filter(|s| s.run_id.as_ref() == Some(id)) {
+            let Some(task) = &s.contract else { continue };
+            let mut wait = None;
+            if s.status == TaskStatus::Created {
+                wait = Self::waiting(core, task, &peers).await?;
+                if wait.is_none() {
+                    wait = wave.iter().find_map(|t| {
+                        conflict(t, task).map(|key| format!("Simulação · {} · {key}", t.id))
+                    });
+                }
+                if wait.is_none() {
+                    wave.push(task)
+                }
+            }
+            let events = core.list_task_events(&s.task_id).await?;
+            let proof = Evidence::from_events(&events, s);
+            let history: Vec<_> = events
+                .iter()
+                .rev()
+                .filter(|e| e.source == Participant::Core)
+                .take(12)
+                .map(|e| json!({"kind":e.event_type,"at":e.ts,"round":e.round}))
+                .collect();
+            let plan = task.delivery.clone().unwrap_or_default();
+            let worker = if let Some(Participant::Agent(owner)) = &s.assignee
+                && let Ok(sid) = octryx_core::SessionId::new(owner.clone())
+            {
+                self.inner.bus.get_session(&sid).await?.filter(|info|info.task_id.as_ref()==Some(&task.id))
+                    .map(|info|json!({"id":info.session_id,"worktree":info.workdir,"profile":info.profile}))
+            } else {
+                None
+            };
+            nodes.push(json!({"id":s.task_id,"status":s.status,"round":s.round,"revision":s.revision,
+                "worker":worker,"goal":task.goal,"paths":task.allowed_paths,"limits":task.limits,"rounds_total":s.rounds_total,
+                "base":s.base_commit,"criteria":task.acceptance,"depends_on":plan.depends_on,"resources":plan.resources,
+                "planned":task.delivery.is_some(),"reserved":occupied(s) && run.status!=RunStatus::Ended,"wait":wait,
+                "commit":proof.commit,"reviewer":proof.reviewer,"checks":proof.checks,"issues":proof.issues,
+                "ready":proof.ready(s.status),"history":history}));
+        }
+        Ok(json!({"run":id,"status":run.status,"nodes":nodes}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn correction_invalidates_review_and_requires_new_evidence() {
+        let mut e = Evidence::default();
+        let verdict =
+            json!({"round":1,"reviewer_profile":"review","verdict":{"verdict":"approved"}});
+        let checks = json!({"round":1,"results":[{"ok":true}],"scope_violations":[],"sensitive_findings":[],"commit":"abc"});
+        e.observe("checks.passed", &checks, 1);
+        e.observe(
+            "changes_requested",
+            &json!({"round":1,"verdict":{"items":[{"acceptance_ref":1}]}}),
+            1,
+        );
+        assert_eq!(e.issues, [1]);
+        assert!(e.commit.is_none());
+        e.observe("submitted", &Value::Null, 2);
+        e.observe("checks.passed", &checks, 2);
+        e.observe("approved", &verdict, 2);
+        assert!(!e.ready(TaskStatus::Approved));
+        let mut corrected = checks;
+        corrected["round"] = 2.into();
+        corrected["commit"] = "def".into();
+        e.observe("checks.passed", &corrected, 2);
+        let mut approved = verdict;
+        approved["round"] = 2.into();
+        e.observe("approved", &approved, 2);
+        assert!(e.ready(TaskStatus::Approved));
+        assert_eq!(e.commit.as_deref(), Some("def"));
+        e.observe("submitted", &Value::Null, 3);
+        assert!(!e.ready(TaskStatus::Approved));
+    }
+}

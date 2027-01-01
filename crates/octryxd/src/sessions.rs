@@ -3500,6 +3500,7 @@ impl SessionService {
             .as_ref()
             .and_then(|name| config.run.routes.get(name))
             .filter(|r| !r.disabled);
+        let mut planned = false;
         let mut complex = false;
 
         let mut default_prompt: Option<String> = None;
@@ -3516,6 +3517,22 @@ impl SessionService {
                 return Err(SessionError::Core(CoreServiceError::NotFound(tid.clone())));
             };
             lead_entry.verify_project(&task_state)?;
+            if task_state.status == TaskStatus::Created
+                && let Some(task) = &task_state.contract
+            {
+                if task.delivery.is_some() && task.run_id != lead_entry.run_id {
+                    return Err(SessionError::Forbidden(
+                        "plano pertence a outra execução".into(),
+                    ));
+                }
+                if let Some(reason) = self.delivery_wait(task).await? {
+                    return Err(SessionError::Forbidden(reason));
+                }
+            }
+            planned = task_state
+                .contract
+                .as_ref()
+                .is_some_and(|t| t.delivery.is_some());
             complex = task_state.contract.as_ref().is_some_and(|t| {
                 t.acceptance.len() >= 3 || t.checks.len() >= 3 || t.allowed_paths.len() >= 4
             });
@@ -3688,6 +3705,20 @@ impl SessionService {
                 (new_path, new_branch, Some(created))
             };
         let (created_worktree, base_commit) = created_worktree.unzip();
+        // O checkout pode não conter o guia visto na pasta do operador.
+        if planned
+            && let Some(gap) = octryx_core::readiness::implementation(&worktree_path)
+                .into_iter()
+                .find(|c| c.estado == "bloqueado")
+        {
+            if let Some(repo_root) = created_worktree.as_deref() {
+                remove_failed_worktree(repo_root, &worktree_path, &branch, &self.inner.hook_lock);
+            }
+            return Err(SessionError::Forbidden(format!(
+                "Worktree sem {}. {} Confira se a referência está no commit base.",
+                gap.item, gap.proximo
+            )));
+        }
 
         let (cols, rows) = lead_entry.pty.get().map_or((120, 40), |pty| pty.size());
         let spawn_params = SessionSpawnParams {

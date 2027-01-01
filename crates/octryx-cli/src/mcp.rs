@@ -655,6 +655,14 @@ fn catalog_entry(name: &str) -> Option<Value> {
                             "goal": { "type": "string" },
                             "acceptance": { "type": "array", "items": { "type": "string" } },
                             "allowed_paths": { "type": "array", "items": { "type": "string" } },
+                            "delivery": {
+                                "type":"object","additionalProperties":false,
+                                "description":"Plano da entrega. Crie pré-requisitos antes dos consumidores. Se houver reserva, aguarde o responsável.",
+                                "properties":{
+                                    "depends_on":{"type":"array","items":{"type":"string"},"uniqueItems":true,"maxItems":64},
+                                    "resources":{"type":"array","items":{"type":"string","pattern":"^[a-z0-9:_./-]{1,128}$"},"maxItems":64}
+                                }
+                            },
                             "checks": { "type": "array", "items": { "type": "string" } },
                             "context": { "type": "string" },
                             "repo": { "type": "string" },

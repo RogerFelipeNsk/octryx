@@ -14,6 +14,7 @@ O [CI](../.github/workflows/ci.yml) usa Rust 1.100 com rustfmt e Clippy.
 | [`octryx-core`](octryx-core) | lib | Tipos de domínio, subjects, validação de contratos, geração de JSON Schemas, projetos, restrições de acesso e máquina de estados da tarefa. |
 | [`octryx-bus`](octryx-bus) | lib | Trait `EventBus` e implementação embutida em SQLite (WAL): log append-only, dedup, assinatura ao vivo, CAS, consumidores duráveis e transferência transacional das mensagens pendentes. |
 | [`octryxd`](octryxd) | lib e binários `octryxd` e `octryx-sandbox` (Linux) | Daemon do Core: único escritor de estado, Control API em Unix socket e recuperação de projeções. Coordena roteamento, orçamento, revisão, resumos e limpeza das worktrees. |
+| `octryx-client` | lib | Cliente compartilhado pela CLI e pelo Desktop para o socket local, decisões e configurações. |
 | [`octryx-cli`](octryx-cli) | bin (`octryx`) | Interface da Control API, ponte MCP, operações de workspace, atualização e reversão de binários. |
 | [`octryx-pty`](octryx-pty) | lib | Terminais, entrada, captura de saída e conexão a sessões. |
 | [`octryx-adapters`](octryx-adapters) | lib | Integração com clientes, hooks, detecção de estado e geração de regras de isolamento. |

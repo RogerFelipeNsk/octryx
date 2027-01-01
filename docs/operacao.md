@@ -2,6 +2,10 @@
 
 Use este roteiro para atualizar uma instalação, distribuir tarefas e retomar uma execução. A [arquitetura](architecture.md) descreve os componentes internos. O [histórico de versões](../CHANGELOG.md) registra quando cada recurso entrou.
 
+## Experimentar o Desktop 0.8
+
+Use a janela, a CLI e o daemon da mesma candidata. O guia em `apps/desktop/README.md` mostra como separar o diretório de dados da instalação estável. Prefira um clone descartável para testar configurações locais. A janela pode ser fechada durante uma execução. Para conferir o estado fora dela, rode `octryx monitor --once` com o mesmo diretório de dados.
+
 ## Atualizar sem interromper sessões
 
 Desde a versão 0.4.0, instalações feitas pelo instalador de releases incluem `update` e `rollback`. Para migrar da 0.3.0, siga as [instruções para instalações antigas](../README.md#older-releases). Para uma compilação local, siga o [guia de compilação](../README.md#install-from-source).
@@ -189,4 +193,4 @@ Para receber apenas alertas que podem exigir intervenção, ajuste a seção exi
 on = ["needs_attention", "approval.requested", "blocked", "escalated", "hook_failure", "reviewer_unavailable"]
 ```
 
-Veja também a [proposta da central de execução](central.md).
+Veja também a [central de execução](central.md).

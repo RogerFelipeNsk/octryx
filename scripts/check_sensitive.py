@@ -10,6 +10,11 @@ import sys
 import tempfile
 
 
+DESKTOP_ICONS = {
+    b"apps/desktop/src-tauri/icons/128x128.png": "7ecce82e3072655b8d6793f4009ff84224d6a29b70592cac80e33c970b1b268a",
+    b"apps/desktop/src-tauri/icons/icon.icns": "8195415d491d66432dae2c80ad9f753783d21770d8de324ef509071351dfdb66",
+}
+
 RULES = {
     "email": rb"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}",
     "home_macos": rb"/Users/[\w.-]+",
@@ -102,6 +107,9 @@ def local_files(names):
 def check(path, data):
     if data is None:
         yield "private_path_or_unsupported_file", 0
+    elif path in DESKTOP_ICONS:
+        if hashlib.sha256(data).hexdigest() != DESKTOP_ICONS[path]:
+            yield "modified_desktop_icon", 0
     elif os.fsdecode(path) == DB_FIXTURE:
         if hashlib.sha256(data).hexdigest() != DB_DIGEST:
             yield "modified_database", 0

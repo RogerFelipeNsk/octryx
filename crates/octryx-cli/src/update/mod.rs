@@ -37,16 +37,10 @@ fn target() -> Result<String> {
     Ok(format!("{arch}-{os}"))
 }
 
-fn version(s: &str) -> Result<[u64; 3]> {
-    let mut numbers = [0; 3];
-    let mut parts = s.split('.');
-    for n in &mut numbers {
-        let part = parts.next().context("versão incompleta")?;
-        *n = part.parse()?;
-        ensure!(n.to_string() == part, "versão inválida");
-    }
-    ensure!(parts.next().is_none(), "esperada versão estável");
-    Ok(numbers)
+fn version(s: &str) -> Result<semver::Version> {
+    let parsed = semver::Version::parse(s)?;
+    ensure!(parsed.build.is_empty(), "versão inválida");
+    Ok(parsed)
 }
 
 fn latest() -> Result<String> {
@@ -75,7 +69,11 @@ fn latest() -> Result<String> {
         .rsplit_once("/releases/tag/v")
         .context("release inválida")?
         .1;
-    version(tag)?;
+    // Uma candidata instalada pode verificar a própria versão. Downloads continuam estáveis.
+    ensure!(
+        version(tag)?.pre.is_empty() || tag == VERSION,
+        "esperada versão estável"
+    );
     Ok(tag.to_owned())
 }
 

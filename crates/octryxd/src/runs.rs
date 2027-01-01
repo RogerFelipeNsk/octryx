@@ -1572,6 +1572,16 @@ impl SessionService {
             .get(id)
             .cloned()
             .ok_or_else(|| SessionError::RunNotFound(id.clone()))?;
+        // Somente o modelo configurado na abertura. Consultar a central não cria snapshots.
+        let configured = fs::read_to_string(
+            self.inner
+                .data_dir
+                .join("runs")
+                .join(id.as_str())
+                .join("config.toml"),
+        )
+        .ok()
+        .and_then(|text| octryx_core::OctryxConfig::from_toml_str(&text).ok());
         let live = self.live_run_sessions(&run);
         let mut sessions = Vec::new();
         let mut tasks = Vec::new();
@@ -1584,7 +1594,11 @@ impl SessionService {
                 continue;
             };
             let metrics = self.metrics(sid).await?;
-            sessions.push(serde_json::json!({"id":sid,"profile":info.profile,"role":info.role,"state":info.state,
+            let model = configured
+                .as_ref()
+                .and_then(|cfg| cfg.agents.get(&info.profile))
+                .and_then(|agent| agent.model.as_ref());
+            sessions.push(serde_json::json!({"id":sid,"profile":info.profile,"model":model,"task_id":info.task_id,"role":info.role,"state":info.state,
                 "active_ms":metrics.active_ms,"attention_ms":metrics.state_durations_ms.get("needs_attention"),
                 "activity":metrics.timing.as_ref().map(|t|&t["activity"])}));
         }
@@ -1602,7 +1616,7 @@ impl SessionService {
                 && task.status == TaskStatus::InProgress
                 && owner.as_ref().is_none_or(|sid| !live.contains(sid))
                 && !matches!(task.assignee, Some(Participant::Human));
-            tasks.push(serde_json::json!({"id":task.task_id,"status":task.status,"round":task.round,"orphan":orphan}));
+            tasks.push(serde_json::json!({"id":task.task_id,"status":task.status,"round":task.round,"orphan":orphan,"owner":owner}));
             for event in core.list_task_events(&task.task_id).await? {
                 match event.event_type.as_str() {
                     "submitted" => submitted += 1,
@@ -2547,10 +2561,20 @@ impl SessionService {
 
         {
             let mut runs = self.inner.runs.write().expect("runs rwlock poisoned");
-            if let Some(run) = runs.get_mut(&params.run_id) {
-                run.require_paused()?;
-                run.status = RunStatus::Resuming;
+            let run = runs
+                .get_mut(&params.run_id)
+                .ok_or_else(|| SessionError::RunNotFound(params.run_id.clone()))?;
+            run.require_paused()?;
+            if run.manifest.as_ref().map(|m| m.paused_at) != Some(manifest.paused_at)
+                || params
+                    .expected_paused_at
+                    .is_some_and(|stamp| stamp != manifest.paused_at)
+            {
+                return Err(SessionError::InvalidParams(
+                    "a pausa mudou, revise novamente".into(),
+                ));
             }
+            run.status = RunStatus::Resuming;
         }
 
         self.phase(&params.run_id, "conferência dos worktrees");
@@ -3101,20 +3125,22 @@ impl SessionService {
             None
         };
 
-        self.end_run_inner(run_id, caller_lead_sid).await
+        self.end_run_inner(run_id, caller_lead_sid, params.expected_paused_at)
+            .await
     }
 
     /// `run.end`: encerra a run sem intenção de retomar, com handoff (se ativa), resumo final
     /// com métricas por task e sessão (D25), remoção de refs de checkpoint salvo `keep_checkpoints`,
     /// e evento `runs.<run>.ended` (§13).
     pub async fn end_run(&self, run_id: RunId) -> Result<Value, SessionError> {
-        self.end_run_inner(run_id, None).await
+        self.end_run_inner(run_id, None, None).await
     }
 
     async fn end_run_inner(
         &self,
         run_id: RunId,
         defer_kill_session: Option<SessionId>,
+        expected_paused_at: Option<DateTime<Utc>>,
     ) -> Result<Value, SessionError> {
         self.ensure_runs_loaded().await?;
 
@@ -3123,6 +3149,15 @@ impl SessionService {
             let Some(run) = runs.get_mut(&run_id) else {
                 return Err(SessionError::RunNotFound(run_id.clone()));
             };
+            // Conferir sob o mesmo lock que reserva a transição para Ending.
+            if let Some(expected) = expected_paused_at {
+                run.require_paused()?;
+                if run.manifest.as_ref().map(|m| m.paused_at) != Some(expected) {
+                    return Err(SessionError::InvalidParams(
+                        "a pausa mudou desde a seleção".into(),
+                    ));
+                }
+            }
             if !matches!(run.status, RunStatus::Active | RunStatus::Paused) {
                 return Err(SessionError::InvalidParams(format!(
                     "run '{}' está no estado {:?}, esperado ACTIVE ou PAUSED para /end",

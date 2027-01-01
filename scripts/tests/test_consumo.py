@@ -51,6 +51,28 @@ class Medicao(unittest.TestCase):
         self.assertNotIn("privado", result.stdout + result.stderr)
         return json.loads(result.stdout) if sucesso else None
 
+    def test_resumo_curto_e_limites_por_intervalo(self):
+        curto = self.executar("--compacto", "--orcamento", "300")
+        self.assertEqual(curto["por_papel"], {"lead": 240})
+        self.assertEqual(curto["orcamento"], dict(limite=300, restante=60, estado="atencao"))
+        self.assertNotIn("sessoes", curto)
+        self.assertLess(len(json.dumps(curto)), len(json.dumps(self.executar())))
+        self.assertEqual(self.executar("--orcamento", "301")["orcamento"]["estado"], "normal")
+        r = self.executar("--compacto", "--inicio", "2026-01-01T00:00:03Z", "--orcamento", "38")
+        self.assertEqual(r["volume"], 38)
+        self.assertEqual(r["orcamento"]["estado"], "atingido")
+        self.assertEqual(r["orcamento"]["restante"], 0)
+        for args in [("--orcamento", "0"), ("--orcamento", "-1"), ("--exportar", "--compacto")]:
+            self.executar(*args, sucesso=False)
+
+    def test_orcamento_parcial_nao_atribui_zero_ao_agente(self):
+        r = self.executar("--compacto", "--orcamento", "500", "--sem-telemetria", "worker", "local")
+        self.assertEqual(r["por_papel"], {"lead": 240, "worker": None})
+        self.assertIsNone(r["volume"])
+        self.assertIsNone(r["orcamento"]["restante"])
+        self.assertEqual(r["orcamento"]["estado"], "indisponivel")
+        self.assertTrue(r["avisos"])
+
     def test_exportacao_e_grupos(self):
         uso = self.executar("--exportar")
         self.assertEqual(uso["tokens"], dict(input=350, cached=150, output=40))
@@ -60,6 +82,11 @@ class Medicao(unittest.TestCase):
                  attempts=2, rework=1, active_ms=90, state_durations_ms=dict(busy=90))
         m = consumo.metricas([r, dict(r, session_id="b", usage=None)])
         self.assertFalse(m["completa"])
+        self.assertEqual(consumo.metricas([r], 2)["volume_por_aceita"], 120)
+        self.assertIsNone(consumo.metricas([r], 0)["volume_por_aceita"])
+        self.assertIsNone(consumo.metricas([r, dict(r, session_id="b", usage=None)], 1)["volume_por_aceita"])
+        with self.assertRaises(ValueError):
+            consumo.metricas([r], -1)
         self.assertEqual(m["grupos"][0]["entrada_sem_cache"], 200)
         self.assertEqual(m["grupos"][0]["esperas_vazias"], 4)
         with self.assertRaises(ValueError):
@@ -79,6 +106,7 @@ class Medicao(unittest.TestCase):
         self.executar("--agente", str(self.arquivo), sucesso=False)
         self.executar("--agregado", "--agente", str(self.filho), sucesso=False)
         self.assertEqual(self.executar("--agregado")["volume"], 240)
+        self.assertEqual(self.executar("--agregado", "--compacto")["por_papel"], {"agregado": 240})
 
     def test_papeis_e_tentativas(self):
         outra = self.filho.with_name("segunda.jsonl")

@@ -39,6 +39,17 @@ impl Default for Limits {
     }
 }
 
+/// Plano imutável. Dependências devem existir antes do consumidor.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryPlan {
+    #[serde(default)]
+    pub depends_on: Vec<TaskId>,
+    /// Identificadores exclusivos definidos pelo projeto, como db:users ou port:8080.
+    #[serde(default)]
+    pub resources: Vec<String>,
+}
+
 /// Contrato de trabalho de uma task (§7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +71,8 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(skip)]
     pub base_ref_explicit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryPlan>,
     pub goal: String,
     #[serde(default)]
     pub context: Option<String>,
@@ -95,6 +108,40 @@ impl Task {
     pub fn validate(&self) -> Result<(), TaskValidationError> {
         let mut errors = Vec::new();
 
+        if let Some(plan) = &self.delivery {
+            if self.run_id.is_none() || self.assignee.is_some() {
+                errors.push(FieldError::new(
+                    "delivery",
+                    "requer run e atribuição pelo agendador",
+                ));
+            }
+            if plan.depends_on.len() > 64
+                || plan
+                    .depends_on
+                    .iter()
+                    .enumerate()
+                    .any(|(i, d)| d == &self.id || plan.depends_on[..i].contains(d))
+            {
+                errors.push(FieldError::new(
+                    "delivery.depends_on",
+                    "dependência circular, repetida ou limite excedido",
+                ));
+            }
+            if plan.resources.len() > 64
+                || plan.resources.iter().any(|s| {
+                    s.is_empty()
+                        || s.len() > 128
+                        || !s.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b":_.-/".contains(&b)
+                        })
+                })
+            {
+                errors.push(FieldError::new(
+                    "delivery.resources",
+                    "use identificadores minúsculos, como db:users",
+                ));
+            }
+        }
         if self.goal.trim().is_empty() {
             errors.push(FieldError::new("goal", "não pode ser vazio"));
         }

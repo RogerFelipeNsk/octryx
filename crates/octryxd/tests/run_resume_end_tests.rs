@@ -1327,6 +1327,8 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
             .await;
         assert!(p_resp.get("error").is_none());
 
+        let stale=rpc.call(METHOD_RUN_END,serde_json::json!({"run_id":"run-lead-div","expected_paused_at":"2000-01-01T00:00:00Z"})).await;
+        assert!(stale.get("error").is_some());
         // Durante a pausa, altera arquivos no worktree do worker externamente (K4).
         fs::write(
             worker_spawned.worktree.join("README.md"),
@@ -1352,6 +1354,8 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
                 }),
             )
             .await;
+        let during_active=rpc.call(METHOD_RUN_END,serde_json::json!({"run_id":"run-lead-div","expected_paused_at":"2000-01-01T00:00:00Z"})).await;
+        assert!(during_active.get("error").is_some());
         assert!(r_resp.get("error").is_none(), "resume: {r_resp:?}");
         let resumed: RunResumeResult = serde_json::from_value(r_resp["result"].clone()).unwrap();
         assert!(
@@ -1402,8 +1406,10 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
         .await;
         assert!(!refs_before.is_empty());
 
+        let current=rpc.call(METHOD_RUN_GET,serde_json::json!({"run_id":"run-lead-div"})).await;
+        let stamp=current["result"]["manifest"]["paused_at"].as_str().unwrap();
         let end_resp = rpc
-            .call(METHOD_RUN_END, serde_json::json!({ "run_id": "run-lead-div" }))
+            .call(METHOD_RUN_END, serde_json::json!({ "run_id": "run-lead-div","expected_paused_at": stamp }))
             .await;
         assert!(end_resp.get("error").is_none(), "run.end: {end_resp:?}");
         assert_eq!(end_resp["result"]["status"], "ENDED");
@@ -1678,18 +1684,19 @@ env_allow = ["PATH", "WORKER_TOK_OUT"]
         clock.advance(ChronoDuration::minutes(120));
 
         fs::write(&worker_tok_file, "").unwrap();
-        service
-            .resume_run(RunResumeParams {
-                lead_args: Vec::new(),
-                run_id: octryx_core::RunId::new("run-lead-k6").unwrap(),
-                lead_profile: None,
-                env,
-                cols: 80,
-                rows: 24,
-                no_sandbox: None,
-            })
-            .await
-            .unwrap();
+        let mut request = RunResumeParams {
+            expected_paused_at: Some(clock.now()),
+            lead_args: Vec::new(),
+            run_id: octryx_core::RunId::new("run-lead-k6").unwrap(),
+            lead_profile: None,
+            env,
+            cols: 80,
+            rows: 24,
+            no_sandbox: None,
+        };
+        assert!(service.resume_run(request.clone()).await.is_err());
+        request.expected_paused_at = None;
+        service.resume_run(request).await.unwrap();
         let new_worker_tok = wait_for_file(&worker_tok_file).await;
 
         // Mais 2 minutos ativos depois da retomada (total ativo = 6 min < 10 e < 15!).

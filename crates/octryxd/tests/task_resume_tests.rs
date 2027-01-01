@@ -29,6 +29,7 @@ fn task(id: &str) -> Task {
         repo: "/Users/example/project".to_string(),
         base_ref: "main".to_string(),
         base_ref_explicit: false,
+        delivery: None,
         goal: "Resume after a guardrail".to_string(),
         context: None,
         acceptance: vec!["continue".to_string()],

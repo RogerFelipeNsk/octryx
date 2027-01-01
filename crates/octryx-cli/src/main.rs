@@ -1,12 +1,15 @@
 //! CLI `octryx` para inspecionar e operar o daemon `octryxd`.
 
 mod attach;
+mod board;
 mod clean;
 mod client;
 mod doctor;
 mod launcher;
 mod mcp;
+mod monitor;
 mod prefix;
+mod prepare;
 mod raw;
 mod runtime;
 mod sandbox_setup;
@@ -16,6 +19,7 @@ mod stop;
 mod term;
 mod undo;
 mod update;
+mod vault;
 mod workspace;
 
 use std::collections::BTreeMap;
@@ -30,15 +34,15 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use octryx_adapters::{
     CLAUDE_READ_GUARD_EVENT, HookOutput, adapter_for_harness, claude_read_guard,
 };
+use octryx_client::list_runs;
 use octryx_core::api::{
     ApprovalDecideParams, ApprovalListResult, ApprovalRequest, HookReportParams, HookReportResult,
     METHOD_APPROVAL_DECIDE, METHOD_APPROVAL_LIST, METHOD_HOOK_REPORT, METHOD_RUN_END,
-    METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_SESSION_GET, METHOD_SESSION_KILL,
-    METHOD_SESSION_LIST, METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_SIGNAL,
-    PauseReason, RunInfo, RunPauseParams, RunRef, RunStatus, SESSION_TOKEN_ENV, SessionInfo,
-    SessionKillParams, SessionListParams, SessionRef, SessionSpawnParams, SessionSpawnResult,
-    SystemPingResult, TaskChecksPayload, TaskSignal, TaskSignalParams, TaskSignalResult,
-    TaskVerdictPayload,
+    METHOD_RUN_PAUSE, METHOD_SESSION_GET, METHOD_SESSION_KILL, METHOD_SESSION_LIST,
+    METHOD_SESSION_SPAWN, METHOD_SYSTEM_STOP_ALL, METHOD_TASK_SIGNAL, PauseReason, RunInfo,
+    RunPauseParams, RunRef, RunStatus, SESSION_TOKEN_ENV, SessionInfo, SessionKillParams,
+    SessionListParams, SessionRef, SessionSpawnParams, SessionSpawnResult, SystemPingResult,
+    TaskChecksPayload, TaskSignal, TaskSignalParams, TaskSignalResult, TaskVerdictPayload,
 };
 use octryx_core::{
     Event, OctryxConfig, RunId, SessionId, SessionRole, Task, TaskId, TaskState, TaskStatus,
@@ -103,6 +107,14 @@ enum Commands {
         /// Dono/repositório do origin no github.com, ou off.
         repo: String,
     },
+    /// Diagnostica o projeto e a equipe sem executar comandos do repositório.
+    Preparar(prepare::Args),
+    /// Gerencia tarefas locais e sincroniza o board do conector selecionado.
+    Board(board::Args),
+    /// Guarda, confere ou revoga uma credencial por projeto e perfil.
+    Cofre(vault::Args),
+    /// Busca seções ou símbolos nas fontes escolhidas pelo operador.
+    Contexto(prepare::Search),
     /// Mede consumo local do Codex e compara ondas (requer Python 3).
     #[command(disable_help_flag = true)]
     Consumo {
@@ -260,6 +272,15 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
+    /// Central de acompanhamento com aprovações e acesso aos terminais.
+    Monitor {
+        /// Toca o sinal do terminal ao surgir uma pendência.
+        #[arg(long)]
+        bell: bool,
+        /// Exibe uma única atualização, como em --json ou saída redirecionada.
+        #[arg(long)]
+        once: bool,
+    },
     /// Lista as runs conhecidas.
     Runs {
         #[command(subcommand)]
@@ -326,6 +347,8 @@ struct TaskCmd {
 
 #[derive(Debug, Subcommand)]
 enum TaskSubcommand {
+    /// Simula a próxima onda e apresenta reservas e evidências por revisão.
+    Plano { run: String },
     /// Cria uma task a partir de um arquivo JSON de contrato.
     Create {
         /// Caminho do arquivo JSON da task.
@@ -428,6 +451,21 @@ enum PolicyAction {
     },
 }
 
+// Incorporar apenas programas fixos. -I exclui o projeto e o PYTHONPATH.
+fn local_python(
+    name: &'static str,
+    script: &'static str,
+    args: Vec<std::ffi::OsString>,
+) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let program = format!("import sys; sys.argv[0] = 'octryx {name}'\n{script}");
+    let err = std::process::Command::new("python3")
+        .args(["-I", "-B", "-c", &program])
+        .args(args)
+        .exec();
+    Err(err).with_context(|| format!("octryx {name} requer python3 no PATH"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     if std::env::args_os().len() == 1 && io::stdin().is_terminal() && io::stderr().is_terminal() {
@@ -466,6 +504,9 @@ async fn main() -> Result<()> {
         );
     }
     match cli.command {
+        Commands::Monitor { once, bell } => {
+            return monitor::run(&resolve_data_dir(cli.data_dir)?, once, cli.json, bell).await;
+        }
         Commands::Continue { run, with } => return runtime::resume(cli.data_dir, run, with).await,
         Commands::Doctor {
             action: Some(DoctorAction::Runtime),
@@ -479,22 +520,14 @@ async fn main() -> Result<()> {
             return update::run(cli.data_dir, cli.json, check, false).await;
         }
         Commands::Rollback => return update::run(cli.data_dir, cli.json, false, true).await,
+        Commands::Board(args) => {
+            return board::run(args, &resolve_data_dir(cli.data_dir)?, cli.json).await;
+        }
+        Commands::Preparar(args) => return prepare::run(args, cli.json),
+        Commands::Cofre(args) => return vault::run(args, cli.json),
+        Commands::Contexto(args) => return prepare::search(args),
         Commands::Consumo { args } => {
-            use std::os::unix::process::CommandExt;
-            // Programa fixo incorporado. -I exclui módulos do projeto e PYTHONPATH.
-            let err = std::process::Command::new("python3")
-                .args([
-                    "-I",
-                    "-B",
-                    "-c",
-                    concat!(
-                        "import sys; sys.argv[0] = 'octryx consumo'\n",
-                        include_str!("../../../scripts/consumo.py")
-                    ),
-                ])
-                .args(args)
-                .exec();
-            return Err(err).context("octryx consumo requer python3 no PATH");
+            return local_python("consumo", include_str!("../../../scripts/consumo.py"), args);
         }
         Commands::Setup(args) => return setup::run(args, cli.data_dir, cli.json).await,
         Commands::Config {
@@ -549,10 +582,15 @@ async fn main() -> Result<()> {
     let mut client = ControlClient::connect(&data_dir).await?;
 
     match cli.command {
-        Commands::Continue { .. }
+        Commands::Monitor { .. }
+        | Commands::Continue { .. }
         | Commands::Workspace { .. }
         | Commands::Update { .. }
         | Commands::Rollback
+        | Commands::Board(_)
+        | Commands::Preparar(_)
+        | Commands::Cofre(_)
+        | Commands::Contexto(_)
         | Commands::Consumo { .. }
         | Commands::Setup(_)
         | Commands::Config { .. }
@@ -662,6 +700,12 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Task(task_cmd) => match task_cmd.action {
+            TaskSubcommand::Plano { run } => {
+                let value = client
+                    .call("run.delivery", serde_json::json!({"run_id":run}))
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            }
             TaskSubcommand::Create { file } => {
                 let raw = fs::read_to_string(&file).with_context(|| {
                     format!("falha ao ler arquivo de task '{}'", file.display())
@@ -1474,11 +1518,6 @@ fn run_status_label(status: RunStatus) -> &'static str {
     }
 }
 
-async fn list_runs(client: &mut ControlClient) -> Result<Vec<RunInfo>> {
-    let res = client.call(METHOD_RUN_LIST, serde_json::json!({})).await?;
-    serde_json::from_value(res).context("resposta de run.list inválida")
-}
-
 fn format_session_line(info: &SessionInfo) -> String {
     let pid = info
         .pid
@@ -1564,6 +1603,7 @@ async fn decide_approval(
     note: Option<String>,
 ) -> Result<()> {
     let params = ApprovalDecideParams {
+        expected_late: None,
         approval_id: id.clone(),
         approve,
         note,

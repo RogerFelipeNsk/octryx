@@ -109,6 +109,7 @@ enum BeginApproval {
 }
 
 enum DecisionTakeError {
+    Changed,
     NotFound,
     Truncated,
 }
@@ -219,11 +220,19 @@ impl ApprovalQueue {
         &self,
         approval_id: &str,
         approve: bool,
+        expected_late: Option<bool>,
+        now: DateTime<Utc>,
     ) -> Result<TakenApproval, DecisionTakeError> {
         let mut state = self.state.lock().expect("approval queue mutex poisoned");
         let Some(entry) = state.pending.get(approval_id) else {
             return Err(DecisionTakeError::NotFound);
         };
+        let late = entry.request.waiting_decision
+            || entry.request.expires_at <= now
+            || entry.tx.as_ref().is_none_or(oneshot::Sender::is_closed);
+        if expected_late.is_some_and(|expected| expected != late) {
+            return Err(DecisionTakeError::Changed);
+        }
         if approve && entry.request.command_truncated {
             return Err(DecisionTakeError::Truncated);
         }
@@ -301,7 +310,11 @@ impl ApprovalQueue {
         let mut items: Vec<(DateTime<Utc>, u64, ApprovalRequest)> = state
             .pending
             .values()
-            .map(|p| (p.request.requested_at, p.seq, p.request.clone()))
+            .map(|p| {
+                let mut request = p.request.clone();
+                request.waiting_decision |= p.tx.as_ref().is_none_or(oneshot::Sender::is_closed);
+                (request.requested_at, p.seq, request)
+            })
             .collect();
         items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         items.into_iter().map(|(_, _, req)| req).collect()
@@ -359,12 +372,18 @@ impl SessionService {
         &self,
         params: ApprovalDecideParams,
     ) -> Result<ApprovalOutcome, SessionError> {
-        let taken = match self
-            .inner
-            .approvals
-            .take_for_decision(&params.approval_id, params.approve)
-        {
+        let taken = match self.inner.approvals.take_for_decision(
+            &params.approval_id,
+            params.approve,
+            params.expected_late,
+            self.inner.clock.now(),
+        ) {
             Ok(taken) => taken,
+            Err(DecisionTakeError::Changed) => {
+                return Err(SessionError::InvalidParams(
+                    "prazo do pedido mudou, revise novamente".into(),
+                ));
+            }
             Err(DecisionTakeError::NotFound) => {
                 return Err(SessionError::ApprovalNotFound(params.approval_id));
             }
@@ -408,6 +427,11 @@ impl SessionService {
         // Hook que morreu antes da resposta também não recebe a decisão: vale como tardia.
         let late_decision = taken.tx.as_ref().is_none_or(oneshot::Sender::is_closed);
 
+        if params.approve && late_decision && params.expected_late == Some(false) {
+            return Err(SessionError::InvalidParams(
+                "hook encerrado durante a confirmação".into(),
+            ));
+        }
         if params.approve
             && late_decision
             && !taken.denial_stop
@@ -1344,6 +1368,7 @@ mod tests {
         clock.advance(ChronoDuration::seconds(120));
         let decision = service
             .approval_decide(ApprovalDecideParams {
+                expected_late: None,
                 approval_id: req.approval_id,
                 approve: true,
                 note: None,
@@ -1500,6 +1525,7 @@ mod tests {
         // Aprovar solta o relógio e não cria liberação de comando.
         service
             .approval_decide(ApprovalDecideParams {
+                expected_late: None,
                 approval_id: "apr-stop".to_string(),
                 approve: true,
                 note: None,

@@ -1,0 +1,321 @@
+.pipeline {
+  overflow-wrap: anywhere;
+  --green: #62dfb3;
+}
+.pipeline .picker {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+.pipeline select {
+  min-width: 0;
+  flex: 1;
+}
+.pipeline .summary {
+  margin: 18px 0 8px;
+  color: var(--muted);
+}
+.pipeline .summary b,
+.pipeline .proved {
+  color: var(--green);
+}
+.pipeline .person,
+.pipeline small {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.pipeline .diagram {
+  overflow: auto;
+  padding: 20px;
+  background:
+    radial-gradient(#21344e 1px, transparent 1px) 0 0/16px 16px,
+    #081426;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  max-height: 365px;
+}
+.pipeline .node {
+  background: #0e2036;
+  border: 1px solid #304e6b;
+  border-radius: 10px;
+}
+.pipeline .node {
+  position: absolute;
+  width: 210px;
+  height: 88px;
+  display: grid;
+  text-align: left;
+  padding: 9px 14px;
+  gap: 4px;
+}
+.pipeline .node > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pipeline em {
+  font-size: 12px;
+  color: var(--cyan);
+  font-style: normal;
+}
+.pipeline .waiting {
+  color: #ffca79;
+}
+.pipeline button[aria-pressed="true"],
+.pipeline button:hover {
+  border-color: var(--cyan);
+  color: var(--cyan);
+  background: #102f45;
+}
+.pipeline .details {
+  padding: 18px 20px;
+  border-radius: 12px;
+  background: #0b192b;
+  border: 1px solid var(--line);
+}
+.pipeline .details h2 {
+  margin-top: 8px;
+}
+.pipeline summary {
+  cursor: pointer;
+  color: var(--cyan);
+}
+.shell:has(.pipeline) {
+  grid-template-columns: clamp(170px, 17vw, 226px) minmax(0, 1fr);
+}
+main:has(.pipeline) {
+  padding: clamp(16px, 2.2vw, 36px);
+}
+.pipeline .launch,
+.pipeline .workbench,
+.pipeline .legend,
+.pipeline .lanes {
+  display: grid;
+  gap: 14px;
+}
+.pipeline .launch {
+  grid-template-columns: 1fr auto 1fr auto 1fr;
+  align-items: center;
+  margin: 20px 0;
+  color: var(--muted);
+}
+.launch button,
+.sidefeed h3,
+.pipeline .link,
+.sidefeed button,
+.flowTitle {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.pipeline .launch button {
+  padding: 12px 14px;
+  text-align: left;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  font-size: 14px;
+}
+.pipeline .launch button[aria-pressed="true"] {
+  border-color: var(--cyan);
+}
+.pipeline .launch svg,
+.sidefeed svg {
+  flex: none;
+}
+.pipeline small {
+  display: block;
+  font-size: 12px;
+}
+.pipeline .workbench {
+  grid-template-columns: minmax(0, 1fr) clamp(205px, 20vw, 260px);
+  align-items: start;
+}
+.pipeline .canvas,
+.pipeline .sidefeed {
+  min-width: 0;
+}
+.sidefeed {
+  display: grid;
+  gap: 14px;
+}
+.sidefeed > div,
+.canvas > .intake,
+.pipeline .flowScroll {
+  border: 1px solid var(--line);
+  background: #0b192b;
+  border-radius: 12px;
+  padding: 15px;
+}
+.sidefeed h3 {
+  font-size: 15px;
+  margin: 0 0 12px;
+}
+.sidefeed button,
+.sidefeed p {
+  font-size: 13px;
+  text-align: left;
+  color: #c8d9eb;
+  padding: 6px 0;
+  margin: 0;
+}
+.sidefeed button svg {
+  color: var(--green);
+}
+.pipeline .link,
+.sidefeed h3 svg {
+  color: var(--cyan);
+}
+.pipeline progress {
+  width: 100%;
+  height: 9px;
+  accent-color: var(--green);
+  margin: 0 0 12px;
+}
+.pipeline .requirement {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.pipeline .flowTitle {
+  justify-content: space-between;
+  margin: 20px 0 12px;
+}
+.pipeline .flowTitle small {
+  white-space: nowrap;
+}
+.pipeline .flowScroll {
+  overflow: auto;
+  background:
+    radial-gradient(#21344e 1px, transparent 1px) 0 0/15px 15px,
+    #091627;
+}
+.pipeline .flowMap {
+  min-width: 555px;
+}
+.pipeline .lanes,
+.pipeline .legend {
+  grid-template-columns: 19% 21% 27% 19%;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0;
+}
+.pipeline .legend {
+  text-align: center;
+  margin: 5px 0 12px;
+  letter-spacing: 0.05em;
+}
+.pipeline .lanes {
+  position: relative;
+  grid-template-rows: repeat(3, 73px);
+}
+.pipeline .lanes > svg {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+  color: #457b91;
+}
+.pipeline .gate {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  justify-content: center;
+  position: relative;
+  background: #102139;
+  border: 1px solid #354a64;
+  border-radius: 10px;
+  font-size: 12px;
+  height: 102px;
+  min-width: 0;
+  grid-row: 2;
+}
+.gate0 {
+  grid-column: 1;
+}
+.gate1 {
+  grid-column: 2;
+}
+.gate4 {
+  grid-column: 4;
+}
+.pipeline .gate2,
+.pipeline .gate3,
+.pipeline .gate5 {
+  grid-column: 3;
+  height: 57px;
+  flex-direction: row;
+}
+.pipeline .gate2 {
+  grid-row: 1;
+}
+.pipeline .gate3 {
+  grid-row: 3;
+}
+.pipeline .gate[data-passed="true"] {
+  color: #86f3cf;
+  background: #0c302f;
+  border-color: #286c64;
+}
+.pipeline .gate[aria-pressed="true"] {
+  outline: 2px solid #76d9ff;
+  outline-offset: 2px;
+}
+.pipeline .plan {
+  margin: 16px 0;
+}
+.pipeline .plan summary {
+  margin-bottom: 10px;
+}
+.pipeline .taskgrid {
+  grid-template-columns: minmax(126px, 1fr) minmax(0, 2fr);
+}
+.pipeline .intake {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #0b192b;
+}
+@media (max-width: 1040px) {
+  .pipeline .workbench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pipeline .sidefeed {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 840px) {
+  .pipeline .launch > svg {
+    display: none;
+  }
+  .pipeline .launch,
+  .pipeline .sidefeed {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .pipeline .launch button {
+    padding: 8px;
+    display: block;
+  }
+  .pipeline .taskgrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 660px) {
+  .pipeline .sidefeed {
+    grid-template-columns: 1fr;
+  }
+}
+.pipeline summary {
+  display: list-item;
+  padding: 11px 4px;
+}
+.pipeline .gate small {
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pipeline .gate > div {
+  min-width: 0;
+}

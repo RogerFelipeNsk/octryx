@@ -8,6 +8,7 @@ pub mod error;
 mod functions;
 pub mod git_snapshot;
 pub mod ids;
+pub mod readiness;
 pub mod schemas;
 pub mod session;
 pub mod state;

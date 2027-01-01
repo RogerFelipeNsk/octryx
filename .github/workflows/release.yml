@@ -89,9 +89,61 @@ jobs:
           path: dist/*.tar.gz*
           if-no-files-found: error
 
+  desktop:
+    name: Desktop (${{ matrix.target }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Preparar o Desktop
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
+          test "$(node -p 'require("./package.json").version')" = "$VERSION"
+          grep -Fx "version = \"$VERSION\"" src-tauri/Cargo.toml
+          npm ci
+          mkdir -p packages
+      - if: runner.os == 'macOS'
+        run: |
+          npm run tauri -- build --ci --bundles app --target "$TARGET"
+          app="src-tauri/target/$TARGET/release/bundle/macos/Octryx.app"
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" "packages/octryx-desktop-v$VERSION-$TARGET.zip"
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
+          npm run build
+          sh package-deb.sh
+          deb=$(find dist -name '*.deb' -print -quit)
+          dpkg-deb --info "$deb"
+          cp "$deb" packages/
+      - run: cd packages && for f in *; do shasum -a 256 "$f" > "$f.sha256"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-desktop-${{ matrix.target }}
+          path: apps/desktop/packages/*
+          if-no-files-found: error
+
   publish:
     name: publica o release
-    needs: [version, build-macos, build-linux]
+    needs: [version, build-macos, build-linux, desktop]
     # Só uma tag publica; o ensaio manual para nos artefatos dos builds.
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
@@ -110,7 +162,10 @@ jobs:
       - name: Gera atestado de origem dos pacotes
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.zip
       - name: Cria o release
         env:
           GH_TOKEN: ${{ github.token }}

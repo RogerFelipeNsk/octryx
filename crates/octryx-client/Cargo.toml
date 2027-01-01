@@ -1,0 +1,29 @@
+[package]
+name = "octryx-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+anyhow.workspace = true
+directories.workspace = true
+octryx-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+octryx-confinement.workspace = true
+tempfile.workspace = true
+
+zeroize = "1.8"
+sha2.workspace = true
+uuid.workspace = true
+ring = "0.17"
+ureq = { version = "3.6", features = ["json"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+[lints]
+workspace = true
