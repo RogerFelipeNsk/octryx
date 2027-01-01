@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Update thiserror, uuid, toml_edit and the pinned installer used by the audit workflow.
+- Update thiserror, uuid, tokio, ureq, toml_edit and the pinned installer used by the audit workflow.
 
 ## [0.11.0] - 2027-01-01
 
