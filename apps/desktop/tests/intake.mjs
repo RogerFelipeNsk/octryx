@@ -112,6 +112,9 @@ try {
         if (name === "delivery") {
           const first = {
             id: "T-7",
+            delivery_id: "fatura-7",
+            run_id: args.deliveryId ? "run-primeira" : args.run,
+            run_status: args.deliveryId ? "ENDED" : "ACTIVE",
             goal: "Somar a fatura",
             status: "APPROVED",
             ready: true,
@@ -132,6 +135,7 @@ try {
           };
           return {
             run: args.run,
+            delivery_id: args.deliveryId,
             status: "ACTIVE",
             usage: {
               with_tokens: 1,
@@ -166,6 +170,7 @@ try {
             input.run !== "run-fixture" ||
             input.paths[0] !== "src/**" ||
             input.checks[0] !== "cargo test" ||
+            input.delivery_id !== "fatura-7" ||
             input.id !== "T-7"
           )
             throw Error("contrato divergente");
@@ -241,6 +246,7 @@ try {
   await button("Iniciar tarefa").click();
   await page.getByLabel(/Caminhos permitidos/).fill("src/**");
   if (await button("Revisar delegação").isEnabled()) throw Error("Falta check local");
+  await page.getByLabel(/ID da entrega/).fill("fatura-7");
   await page.getByLabel(/Comandos de validação locais/).fill("cargo test");
   await button("Revisar delegação").click();
   await button("Cancelar delegação").click();
@@ -289,6 +295,13 @@ try {
     await page.screenshot({
       path: process.env.OCTRYX_SCREENSHOT.replace(".png", "-ready.png"),
     });
+  await button("Abrir entrega fatura-7").click();
+  await page.getByText(/Execução de origem · run-primeira/).waitFor();
+  await button("Só esta execução").click();
+  await page.getByLabel("Consultar entrega por ID").fill("fatura-7");
+  await button("Ver entrega").click();
+  await page.getByText(/Execução de origem · run-primeira/).waitFor();
+  await button("Só esta execução").click();
   await button("Verificação").click();
   await page.getByText("2 checks aprovados · cafe123").waitFor();
   await button("Revisão").click();

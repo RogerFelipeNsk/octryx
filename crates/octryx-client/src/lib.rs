@@ -292,6 +292,31 @@ impl ControlClient {
     }
 }
 
+/// A execução identifica o projeto e delimita a medição de consumo.
+pub async fn delivery_plan(
+    client: &mut ControlClient,
+    run: &str,
+    delivery: Option<&str>,
+) -> Result<Value> {
+    match delivery {
+        Some(id) => {
+            client
+                .call(
+                    "delivery.get",
+                    serde_json::json!({
+                        "run_id":run, "delivery_id":id
+                    }),
+                )
+                .await
+        }
+        None => {
+            client
+                .call("run.delivery", serde_json::json!({"run_id":run}))
+                .await
+        }
+    }
+}
+
 pub async fn list_runs(client: &mut ControlClient) -> Result<Vec<RunInfo>> {
     let res = client.call(METHOD_RUN_LIST, serde_json::json!({})).await?;
     serde_json::from_value(res).context("resposta de run.list inválida")

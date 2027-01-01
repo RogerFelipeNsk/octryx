@@ -87,12 +87,13 @@ pub(super) async fn board_handoff<R: tauri::Runtime>(
 pub(super) async fn delivery<R: tauri::Runtime>(
     window: tauri::Window<R>,
     run: String,
+    delivery_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let dir = actions::operator(&window).map_err(|_| "operação restrita")?;
     let mut client = connect(&dir).await.map_err(|_| "daemon indisponível")?;
     timeout(
         LIMIT,
-        client.call("run.delivery", serde_json::json!({"run_id":run})),
+        octryx_client::delivery_plan(&mut client, &run, delivery_id.as_deref()),
     )
     .await
     .map_err(|_| "tempo excedido")?

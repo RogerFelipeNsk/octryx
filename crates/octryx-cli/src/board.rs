@@ -72,6 +72,9 @@ enum Cmd {
         id: String,
         #[arg(long)]
         run: String,
+        /// Identificador da entrega no projeto, compartilhado entre execuções.
+        #[arg(long)]
+        entrega: Option<String>,
         #[arg(long, required = true)]
         permitir: Vec<String>,
         #[arg(long)]
@@ -91,6 +94,7 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
         Delegar {
             id,
             run,
+            entrega,
             permitir,
             depende,
             recurso,
@@ -105,6 +109,7 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
                     provider: args.provedor,
                     id,
                     run,
+                    delivery_id: entrega,
                     paths: permitir,
                     depends_on: depende,
                     resources: recurso,

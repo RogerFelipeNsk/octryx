@@ -38,6 +38,19 @@ R01 a R03 estão na versão atual do board. Consulte a [retomada da 0.9](ondas/0
 | R09 | 0.11 | Revisão, provas e entrega | Revisão independente detecta falha e exige nova evidência após correção |
 | R10 | [0.12 alpha](ondas/0.12.md) → 1.0 | Integração, privacidade e pilotos | Completar o [ensaio de aceite](13-roadmap.md) e registrar limites conhecidos |
 
+## Ondas de validação antes da 1.0
+
+R10 acompanha o aceite completo. Os itens abaixo dividem as pendências em entregas revisáveis. A ordem segue a [revisão de escopo](13-roadmap.md). As versões das próximas ondas serão definidas depois da validação da 0.12 alpha.
+
+| ID | Foco | Evidência de saída |
+|---|---|---|
+| R11 | [Entrega entre execuções](ondas/entregas.md) · Q36 | Reabrir o plano em outra execução, sem perder dependências ou duplicar o card, e recusar acesso cruzado |
+| R12 | Retenção, log bruto e espaço em disco · Q55–Q56 | Desligar captura bruta por padrão e simular expiração por categoria sem remover trabalho pendente |
+| R13 | Proteção dos dados privados · Q53 | Validar cofre, rotação, perda da chave e ausência de marcadores privados em banco, WAL, índices e backups |
+| R14 | Recuperação de contexto em Rust · Q23 | Restringir busca à sessão autorizada, medir tokens e bloquear leitura entre projetos |
+| R15 | Política, escopo e equipes · Q2, Q10, Q39, Q44 e Q72 | Registrar versão da equipe, autonomia e tamanho, com intervenção antes de ampliar o escopo |
+| R16 | Pilotos reais · Q77 e Q103 | Registrar duas tarefas reais até o aceite humano com custo, provas e reconciliação no board |
+
 ## Registro no monday.com
 
 O board estava vazio no início do cadastro. As 12 tarefas receberam versão v0.8.0, tipo, prioridade, dependências, tamanho relativo e critérios de aceite. O campo numérico de estimativa aguarda definição de unidade. P0 corresponde a Alta e P1 a Média neste lote. O board ainda não tem componente Desktop. Usamos apenas opções existentes quando aplicáveis. Responsáveis e prazos continuam em aberto.

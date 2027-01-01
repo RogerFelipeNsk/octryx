@@ -659,7 +659,8 @@ fn catalog_entry(name: &str) -> Option<Value> {
                                 "type":"object","additionalProperties":false,
                                 "description":"Plano da entrega. Crie pré-requisitos antes dos consumidores. Se houver reserva, aguarde o responsável.",
                                 "properties":{
-                                    "depends_on":{"type":"array","items":{"type":"string"},"uniqueItems":true,"maxItems":64},
+                                    "id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$","description":"ID da entrega neste projeto. Reutilize em outra execução para continuar a entrega."},
+                                    "depends_on":{"type":"array","description":"IDs de tarefas anteriores da mesma entrega. Sem delivery.id, use apenas tarefas desta execução.","items":{"type":"string"},"uniqueItems":true,"maxItems":64},
                                     "resources":{"type":"array","items":{"type":"string","pattern":"^[a-z0-9:_./-]{1,128}$"},"maxItems":64}
                                 }
                             },
@@ -942,6 +943,12 @@ mod tests {
             assert_eq!(entry["name"], *name);
             assert_eq!(entry["inputSchema"]["type"], "object");
         }
+        let create = catalog_entry(tools::CREATE_TASK).unwrap();
+        let delivery = &create["inputSchema"]["properties"]["task"]["properties"]["delivery"];
+        assert_eq!(
+            delivery["properties"]["id"]["pattern"],
+            "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        );
         assert!(catalog_entry(tools::SUBMIT).is_some());
         assert!(catalog_entry(tools::REPORT_PROGRESS).is_some());
         assert!(catalog_entry("publish").is_none());
