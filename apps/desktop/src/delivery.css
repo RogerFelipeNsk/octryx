@@ -1,0 +1,113 @@
+.pipeline {
+  overflow-wrap: anywhere;
+  --green: #62dfb3;
+}
+.pipeline .picker {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+.pipeline select {
+  min-width: 0;
+  flex: 1;
+}
+.pipeline .summary {
+  margin: 18px 0 8px;
+  color: var(--muted);
+}
+.pipeline .summary b,
+.pipeline .proved {
+  color: var(--green);
+}
+.pipeline .person,
+.pipeline small {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.pipeline .diagram {
+  overflow: auto;
+  padding: 20px;
+  background:
+    radial-gradient(#21344e 1px, transparent 1px) 0 0/16px 16px,
+    #081426;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  max-height: 365px;
+}
+.pipeline .node,
+.pipeline .rail button {
+  background: #0e2036;
+  border: 1px solid #304e6b;
+  border-radius: 10px;
+}
+.pipeline .node {
+  position: absolute;
+  width: 210px;
+  height: 88px;
+  display: grid;
+  text-align: left;
+  padding: 9px 14px;
+  gap: 4px;
+}
+.pipeline .node > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pipeline em {
+  font-size: 12px;
+  color: var(--cyan);
+  font-style: normal;
+}
+.pipeline .waiting {
+  color: #ffca79;
+}
+.pipeline .rail {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(101px, 1fr));
+  overflow: auto;
+  gap: 14px;
+  padding: 18px 0;
+}
+.pipeline .rail button {
+  display: grid;
+  place-items: center;
+  padding: 14px 3px;
+  gap: 9px;
+  font-size: 12px;
+  position: relative;
+  color: var(--muted);
+}
+.pipeline .rail button + button:before {
+  content: "";
+  position: absolute;
+  width: 14px;
+  height: 1px;
+  left: -15px;
+  background: #42617e;
+}
+.pipeline .rail button[data-passed="true"] {
+  color: var(--green);
+  border-color: #245d59;
+  background: #0d2a2c;
+}
+.pipeline button[aria-pressed="true"],
+.pipeline button:hover {
+  border-color: var(--cyan);
+  color: var(--cyan);
+  background: #102f45;
+}
+.pipeline .details {
+  padding: 18px 20px;
+  border-radius: 12px;
+  background: #0b192b;
+  border: 1px solid var(--line);
+}
+.pipeline .details h2 {
+  margin-top: 8px;
+}
+.pipeline summary {
+  cursor: pointer;
+  color: var(--cyan);
+}

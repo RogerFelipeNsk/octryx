@@ -85,6 +85,49 @@ try {
           });
           return new Promise(() => {});
         }
+        if (name === "delivery") {
+          const first = {
+            id: "T-7",
+            goal: "Somar a fatura",
+            status: "APPROVED",
+            ready: true,
+            planned: true,
+            round: 2,
+            rounds_total: 2,
+            limits: { max_rounds: 3, max_total_minutes: 120 },
+            base: "abc987",
+            commit: "cafe123",
+            checks: 2,
+            reviewer: "auditor",
+            history: [{ kind: "approved", at: "2026-12-01T10:00:00Z" }],
+            issues: [],
+            criteria: ["2+2=4"],
+            resources: ["db:total"],
+            paths: ["src/**"],
+            depends_on: [],
+          };
+          return {
+            run: args.run,
+            status: "ACTIVE",
+            nodes: [
+              first,
+              {
+                ...first,
+                id: "T-8",
+                goal: "Exportar resumo",
+                depends_on: ["T-7"],
+                ready: false,
+                status: "CREATED",
+                rounds_total: 0,
+                base: null,
+                commit: null,
+                reviewer: null,
+                wait: "Reserva de T-9 · db:total",
+                history: [],
+              },
+            ],
+          };
+        }
         if (name === "board_handoff") {
           const input = args.input;
           if (
@@ -180,6 +223,22 @@ try {
   await button("Confirmar publicação").click();
   await page.getByText(/Confirmado na origem/).waitFor();
   assert.equal(await page.evaluate(() => window.writes), 1);
+  await button("Esteira").click();
+  await page.getByText(/Revisão comprovada/).waitFor();
+  await button("Verificação").click();
+  await page.getByText("2 checks aprovados · cafe123").waitFor();
+  await button("Revisão").click();
+  await page.getByText("Revisão aprovada por auditor").waitFor();
+  await page.getByText("Exportar resumo").click();
+  await page.getByText("Reserva de T-9 · db:total").waitFor();
+  assert.equal(await page.locator(".diagram path").count(), 1);
+  await button("Entrega").click();
+  await page.getByText(/Entrega pendente/).waitFor();
+  await page.getByLabel("Buscar").fill("T-7");
+  assert.equal(await page.locator(".diagram button").count(), 1);
+  console.log(
+    "R07–R09 · Dependência, reserva e evidência da revisão selecionada.",
+  );
   assert.deepEqual(errors, []);
   console.log(
     "R04–R06 · Fonte externa, validação, início, cancelamento e confirmação única.",

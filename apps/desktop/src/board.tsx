@@ -96,7 +96,7 @@ export function alerts({ runs, approvals }: Board) {
   }
   return pending;
 }
-const states: Record<string, string> = {
+export const states: Record<string, string> = {
   busy: "Ocupado",
   idle: "Disponível",
   needs_attention: "Precisa de atenção",
@@ -107,6 +107,8 @@ const states: Record<string, string> = {
   ASSIGNED: "Atribuída",
   REVIEWING: "Em revisão",
   CREATED: "Criada",
+  APPROVED: "Aprovada",
+  CANCELLED: "Cancelada",
   SUBMITTED: "Enviada",
   CHECKING: "Verificando",
   CHANGES_REQUESTED: "Correção solicitada",

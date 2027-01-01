@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-adapters"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 dependencies = [
  "octryx-core",
  "regex",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-bus"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 dependencies = [
  "chrono",
  "futures",
@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-checks"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 dependencies = [
  "globset",
  "octryx-core",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-cli"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1346,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-client"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1367,11 +1367,11 @@ dependencies = [
 
 [[package]]
 name = "octryx-confinement"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 
 [[package]]
 name = "octryx-core"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 dependencies = [
  "chrono",
  "globset",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-netproxy"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "octryx-pty"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 dependencies = [
  "nix 0.32.0",
  "octryx-core",
@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "octryxd"
-version = "0.10.0-alpha.1"
+version = "0.11.0-alpha.1"
 dependencies = [
  "anyhow",
  "chrono",

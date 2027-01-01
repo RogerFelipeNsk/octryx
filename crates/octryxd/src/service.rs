@@ -49,6 +49,17 @@ impl CoreService {
         let req_id = EventId::new();
         let task_id = task.id.clone();
         let run_id = task.run_id.clone();
+        // A ordem de criação é uma ordem topológica. IDs são únicos e contratos imutáveis.
+        if let Some(plan) = &task.delivery {
+            for id in &plan.depends_on {
+                let dependency = self.get_task(id).await?;
+                if dependency.run_id != task.run_id {
+                    return Err(CoreServiceError::Config(format!(
+                        "dependência {id} fora da execução"
+                    )));
+                }
+            }
+        }
 
         if let Err(err) = task.validate() {
             let service_err = CoreServiceError::ValidationFailed(err);

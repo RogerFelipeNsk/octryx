@@ -2821,6 +2821,7 @@ mod check_prompt_tests {
             repo: ".".into(),
             base_ref: "main".into(),
             base_ref_explicit: false,
+            delivery: None,
             goal: "teste".into(),
             context: None,
             acceptance: vec![],

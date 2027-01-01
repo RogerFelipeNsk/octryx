@@ -250,6 +250,7 @@ pub fn method_class(method: &str) -> Option<MethodClass> {
 
         "task.get"
         | "run.inspect"
+        | "run.delivery"
         | "run.progress"
         | "doctor.permissions"
         | "events.list"

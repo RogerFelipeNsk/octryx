@@ -79,6 +79,7 @@ fn sample_task(id: &str, run_id: &str) -> Task {
         repo: ".".to_string(),
         base_ref: "main".to_string(),
         base_ref_explicit: false,
+        delivery: None,
         goal: "Garantir que sessões não chamam ações humanas".to_string(),
         context: None,
         acceptance: vec!["ERR_FORBIDDEN emitido".to_string()],

@@ -66,3 +66,19 @@ pub(super) async fn board_handoff<R: tauri::Runtime>(
     .map_err(|_| "Resposta incerta. Confira a equipe antes de tentar novamente.")?
     .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub(super) async fn delivery<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    run: String,
+) -> Result<serde_json::Value, String> {
+    let dir = actions::operator(&window).map_err(|_| "operação restrita")?;
+    let mut client = connect(&dir).await.map_err(|_| "daemon indisponível")?;
+    timeout(
+        LIMIT,
+        client.call("run.delivery", serde_json::json!({"run_id":run})),
+    )
+    .await
+    .map_err(|_| "tempo excedido")?
+    .map_err(|_| "Não foi possível carregar a entrega".into())
+}

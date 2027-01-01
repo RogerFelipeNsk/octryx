@@ -69,6 +69,10 @@ enum Cmd {
         #[arg(long, required = true)]
         permitir: Vec<String>,
         #[arg(long)]
+        depende: Vec<String>,
+        #[arg(long)]
+        recurso: Vec<String>,
+        #[arg(long)]
         confirmar: Option<String>,
     },
 }
@@ -79,6 +83,8 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
             id,
             run,
             permitir,
+            depende,
+            recurso,
             confirmar,
         } => {
             let root = super::prepare::root()?;
@@ -90,6 +96,8 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
                     id,
                     run,
                     paths: permitir,
+                    depends_on: depende,
+                    resources: recurso,
                     version: args.versao,
                     confirmation: confirmar,
                 },

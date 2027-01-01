@@ -101,7 +101,8 @@ function useRuns(notifications: boolean) {
 
 import { Settings } from "./settings";
 import { Intake } from "./intake";
-import { Settings2, ClipboardList } from "lucide-react";
+import { Delivery } from "./delivery";
+import { Settings2, ClipboardList, Workflow } from "lucide-react";
 const groups = [
   { title: "Fila", icon: Inbox },
   { title: "Equipe", icon: Activity },
@@ -109,6 +110,7 @@ const groups = [
   { title: "Histórico", icon: Archive },
   { title: "Configurações", icon: Settings2 },
   { title: "Tarefas", icon: ClipboardList },
+  { title: "Esteira", icon: Workflow },
 ];
 import { Confirmation, PauseInfo, expired, type Review } from "./actions";
 function RunDetails({
@@ -263,7 +265,7 @@ function App() {
             </button>
           ))}
         </nav>
-        <footer>Desktop 0.10 · Local</footer>
+        <footer>Desktop 0.11 · Local</footer>
       </aside>
       <main>
         <header>
@@ -335,7 +337,15 @@ function App() {
             </label>
           )}
         </div>
-        {tab === 5 ? (
+        {tab === 6 ? (
+          <Delivery
+            key={folder}
+            runs={runs}
+            query={query}
+            snapshot={rows}
+            connected={connected}
+          />
+        ) : tab === 5 ? (
           <Intake
             runs={
               connected

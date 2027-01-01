@@ -3516,6 +3516,18 @@ impl SessionService {
                 return Err(SessionError::Core(CoreServiceError::NotFound(tid.clone())));
             };
             lead_entry.verify_project(&task_state)?;
+            if task_state.status == TaskStatus::Created
+                && let Some(task) = &task_state.contract
+            {
+                if task.delivery.is_some() && task.run_id != lead_entry.run_id {
+                    return Err(SessionError::Forbidden(
+                        "plano pertence a outra execução".into(),
+                    ));
+                }
+                if let Some(reason) = self.delivery_wait(task).await? {
+                    return Err(SessionError::Forbidden(reason));
+                }
+            }
             complex = task_state.contract.as_ref().is_some_and(|t| {
                 t.acceptance.len() >= 3 || t.checks.len() >= 3 || t.allowed_paths.len() >= 4
             });

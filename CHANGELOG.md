@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Delivery plans with prerequisite checks, exclusive resource reservations and a clickable Desktop graph tracing worktrees through review.
+- A read-only `octryx task plano` report with conflict reasons and evidence tied to the verified commit.
+
 - Shared CLI and Desktop task intake with validation, delegation previews, a board connector protocol, Monday integration and a reference REST adapter.
 - On-demand synchronization, encrypted connected caches and explicit status publication with conflict handling and reconciliation.
 

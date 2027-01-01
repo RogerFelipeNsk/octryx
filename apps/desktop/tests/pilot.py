@@ -254,20 +254,23 @@ env_allow=["PATH","PROBE"]
                 fields["acceptance"] = "O agente recebe apenas o contrato"
                 intake(1, "salvar", "--id", key, body=fields)
                 intake(2, "iniciar", key)
-                handoff = ["delegar", key, "--run", rid, "--permitir", "src/**"]
+                handoff = ["delegar", key, "--run", rid, "--permitir", "src/**", "--recurso", "db:piloto"]
                 preview = intake(3, *handoff)
                 assert "checks" not in preview["task"]
                 intake(3, *handoff, "--confirmar", "invalid", success=False)
                 delivered = intake(3, *handoff, "--confirmar", preview["confirmation"])
                 assert delivered["task_id"] == preview["task"]["id"]
                 assert not (repo / "NUNCA_EXECUTAR").exists()
-                print("Contrato do board confirmado no daemon", flush=True)
+                plan = rpc(data, "run.delivery", run_id=rid)["nodes"]
+                assert plan[0]["resources"] == ["db:piloto"] and not plan[0]["reserved"]
+                print("Plano do board confirmado no daemon", flush=True)
                 rpc(data, "run.pause", run_id=rid, reason="user_pause")
                 desktop.terminate()
                 desktop.wait(timeout=10)
                 desktop = launch()
                 run = rpc(data, "run.get", run_id=rid)
                 assert run["status"] == "PAUSED"
+                assert rpc(data, "run.delivery", run_id=rid)["nodes"] == plan
                 stamp = run["manifest"]["paused_at"]
                 rpc(
                     data,

@@ -573,6 +573,24 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
                 Ok(p) => p,
                 Err((code, msg)) => return err_response(id, code, msg, None),
             };
+            let _guard = ctx.sessions.inner.task_spawn_lock.lock().await;
+            if let Ok(state) = ctx.service.get_task(&params.task_id).await
+                && let Some(task) = state.contract
+            {
+                if task.delivery.is_some() {
+                    return err_response(
+                        id,
+                        -32002,
+                        "plano exige worker em worktree gerenciada",
+                        None,
+                    );
+                }
+                match ctx.sessions.delivery_wait(&task).await {
+                    Ok(Some(reason)) => return err_response(id, -32002, reason, None),
+                    Err(e) => return err_response(id, -32002, e.to_string(), None),
+                    Ok(None) => (),
+                }
+            }
             match ctx
                 .service
                 .assign_task(params.task_id, params.assignee)
@@ -671,12 +689,16 @@ async fn dispatch_unary(ctx: &ControlContext, req: RpcRequest) -> RpcResponse {
                 }
             }
         }
-        "run.inspect" | "run.progress" => {
+        "run.inspect" | "run.progress" | "run.delivery" => {
             let params: RunRef = match parse_params(req.params) {
                 Ok(p) => p,
                 Err((code, msg)) => return err_response(id, code, msg, None),
             };
-            let result = if req.method == "run.progress" {
+            let result = if req.method == "run.delivery" {
+                ctx.sessions
+                    .delivery_report(&ctx.service, &params.run_id)
+                    .await
+            } else if req.method == "run.progress" {
                 ctx.sessions.progress_report(&params.run_id).await
             } else {
                 ctx.sessions.inspect_run(&ctx.service, &params.run_id).await
@@ -1467,6 +1489,7 @@ mod tests {
             (METHOD_TASK_RESUME, MethodClass::HumanAction),
             ("task.get", MethodClass::HumanRead),
             ("run.inspect", MethodClass::HumanRead),
+            ("run.delivery", MethodClass::HumanRead),
             ("run.progress", MethodClass::HumanRead),
             ("doctor.permissions", MethodClass::HumanRead),
             ("events.list", MethodClass::HumanRead),

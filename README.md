@@ -32,6 +32,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 
 ---
 
+**0.11 local alpha** — Inspect dependencies, exclusive resources, worktrees and revision-bound review evidence from the Desktop or `octryx task plano RUN_ID`. See `docs/esteira/ondas/0.11.md`.
+
 **0.10 local alpha** — Import and refine tasks from API-backed boards, preview delegation to an active run and confirm status updates. See `connectors/README.md` for the adapter protocol.
 
 ## Table of Contents

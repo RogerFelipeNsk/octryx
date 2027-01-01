@@ -10,6 +10,7 @@ A primeira entrega é o **Octryx Desktop 0.8**. O operador abre uma janela, ente
 |---|---|
 | O que vamos construir primeiro e o que fica de fora? | [Recorte da 0.8](14-mvp.md) |
 | Como dividir o trabalho e verificar cada incremento? | [Ondas da 0.8](ondas/0.8.md) |
+| Como coordenar e verificar uma entrega? | [Esteira da 0.11](ondas/0.11.md) |
 | Como conectar outro board? | `connectors/README.md` e `docs/esteira/ondas/0.10.md` |
 | Quais tarefas estão no monday.com? | [Backlog](15-backlog.md) |
 | Como chegaremos à 1.0? | [Roadmap e prioridades](13-roadmap.md) |

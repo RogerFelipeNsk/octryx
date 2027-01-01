@@ -516,6 +516,9 @@ function Delegate({
 }) {
   const [run, setRun] = useState(runs[0]);
   const [paths, setPaths] = useState("");
+  const [deps, setDeps] = useState("");
+  const [resources, setResources] = useState("");
+  const split = (text: string) => text.split(/[,\s]+/).filter(Boolean);
   const [busy, lock] = useState(false);
   const [proof, review] = useState<{ confirmation: string; task: unknown }>();
   const [message, report] = useState("");
@@ -535,6 +538,8 @@ function Delegate({
           id,
           version,
           provider,
+          depends_on: split(deps),
+          resources: split(resources),
           paths: paths
             .split("\n")
             .map((p) => p.trim())
@@ -582,6 +587,29 @@ function Delegate({
               placeholder="src/**"
               onChange={(e) => {
                 setPaths(e.target.value);
+                review(undefined);
+              }}
+            />
+          </label>
+          <label>
+            Dependências (IDs separados por vírgula)
+            <input
+              disabled={busy}
+              value={deps}
+              onChange={(e) => {
+                setDeps(e.target.value);
+                review(undefined);
+              }}
+            />
+          </label>
+          <label>
+            Recursos exclusivos
+            <input
+              placeholder="db:users, port:8080"
+              disabled={busy}
+              value={resources}
+              onChange={(e) => {
+                setResources(e.target.value);
                 review(undefined);
               }}
             />

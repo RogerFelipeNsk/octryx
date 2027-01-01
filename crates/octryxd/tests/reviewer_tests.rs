@@ -411,7 +411,7 @@ print(json.dumps({{"envelope": verdict}}))
             "token": lead_tok,
             "task": {
                 "id": "T-REV-1",
-                "goal": "Fazer v() retornar 42",
+                "goal": "Fazer v() retornar 42","delivery":{},
                 "acceptance": ["v() retorna 42"],
                 "allowed_paths": ["src/**"],
             }
@@ -475,6 +475,14 @@ print(json.dumps({{"envelope": verdict}}))
         "task deveria ter retomado na rodada 2 após changes_requested"
     );
 
+    let execution = daemon.sessions().run_list(false).await.unwrap()[0]
+        .run_id
+        .clone();
+    let before = rpc
+        .call("run.delivery", serde_json::json!({"run_id":execution}))
+        .await;
+    assert_eq!(before["result"]["nodes"][0]["ready"], false, "{before}");
+    assert!(before["result"]["nodes"][0]["commit"].is_null());
     // Verifica .octryx/feedback.md e mensagem no inbox do worker.
     let fb = fs::read_to_string(spawned.worktree.join(".octryx/feedback.md")).unwrap();
     assert!(fb.contains("Falta implementar retorno 42"));
@@ -523,6 +531,13 @@ print(json.dumps({{"envelope": verdict}}))
 
     let final_st = wait_task_terminal(&daemon, &task_id, TaskStatus::Approved).await;
     assert_eq!(final_st.round, 2);
+    let after = rpc
+        .call("run.delivery", serde_json::json!({"run_id":execution}))
+        .await;
+    let reviewed = &after["result"]["nodes"][0];
+    assert_eq!(reviewed["commit"], c2, "{after}");
+    assert_eq!(reviewed["ready"], true, "{after}");
+    assert_eq!(reviewed["reserved"], false);
 
     // Verifica payloads TaskVerdictPayload nos eventos.
     let cr_evs = daemon

@@ -120,6 +120,13 @@ async fn wait_for_file(path: &Path) -> String {
 
 #[tokio::test]
 async fn agent_spawn_creates_managed_worktree_assigns_task_resolves_lead_and_keeps_worktree() {
+    worktree_scenario(false).await;
+}
+#[tokio::test]
+async fn planned_workers_reserve_before_spawn_and_allow_parallel_disjoint_work() {
+    worktree_scenario(true).await;
+}
+async fn worktree_scenario(planned: bool) {
     let data_dir = TempDir::new().unwrap();
     let out_tmp = TempDir::new().unwrap();
     let repo_tmp = TempDir::new().unwrap();
@@ -277,6 +284,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_CWD_OUT", "WORKER_STDIN_OUT"]
                 "task": {
                     "id": "TASK-WT-1",
                     "goal": "Implementar feature no worktree",
+                    "delivery":planned.then(||serde_json::json!({"resources":["db:user"]})),
                     "acceptance": ["Compila e testa"],
                     "allowed_paths": ["src/**"],
                 }
@@ -495,6 +503,50 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_CWD_OUT", "WORKER_STDIN_OUT"]
     assert_eq!(worker_status.sessions.len(), 2);
     assert_eq!(worker_status.run_id.as_deref(), Some(run_id));
 
+    if planned {
+        for (id, path, resource, deps) in [
+            ("T2", "src/auth/**", "db:auth", vec![]),
+            ("T3", "reports/**", "db:reports", vec![]),
+            ("T4", "docs/**", "db:user", vec![]),
+            ("T5", "other/**", "db:other", vec!["TASK-WT-1"]),
+            ("T6", "other/**", "db:other", vec!["missing"]),
+        ] {
+            let created=rpc.call(METHOD_AGENT_TASK_CREATE,serde_json::json!({"token":lead_tok,"task":{
+                "id":id,"goal":"Teste","acceptance":["ok"],"allowed_paths":[path],"delivery":{"resources":[resource],"depends_on":deps}
+            }})).await;
+            assert_eq!(created.get("error").is_some(), id == "T6", "{created}");
+        }
+        for (id, expected) in [
+            ("T2", "Reserva"),
+            ("T4", "db:user"),
+            ("T5", "revisão"),
+            ("T3", ""),
+        ] {
+            let reply=rpc.call(METHOD_AGENT_SPAWN,serde_json::json!({"token":lead_tok,"profile":"claude","task_id":id,"prompt":"Teste"})).await;
+            if expected.is_empty() {
+                assert!(reply.get("error").is_none(), "{reply}");
+                let second: AgentSpawnResult =
+                    serde_json::from_value(reply["result"].clone()).unwrap();
+                assert_ne!(second.worktree, spawned.worktree);
+                assert!(second.worktree.is_dir() && spawned.worktree.is_dir());
+            } else {
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains(expected)),
+                    "{reply}"
+                );
+            }
+        }
+        let report = rpc
+            .call("run.delivery", serde_json::json!({"run_id":run_id}))
+            .await;
+        let nodes = report["result"]["nodes"].as_array().expect("plano");
+        assert_eq!(nodes.iter().filter(|v| v["reserved"] == true).count(), 2);
+        assert_eq!(nodes.iter().filter(|v| v["wait"].is_string()).count(), 3);
+        daemon.shutdown().await.unwrap();
+        return;
+    }
     // Uma sessão worker iniciada sem run continua sem o campo no JSON.
     let solo_tok_file = out_tmp.path().join("solo-worker.tok");
     let mut solo_env = lead_env.clone();
@@ -644,6 +696,7 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
             repo: repo.display().to_string(),
             base_ref: "main".to_string(),
             base_ref_explicit: false,
+        delivery: None,
             goal: "continue after a guardrail".to_string(),
             context: None,
             acceptance: vec!["preserve both files".to_string()],
@@ -852,6 +905,7 @@ async fn resumed_task_reassigns_to_new_worker_on_same_worktree_and_audits_live_d
             repo: repo.display().to_string(),
             base_ref: "main".to_string(),
             base_ref_explicit: false,
+        delivery: None,
             goal: "continue in a new worktree if the previous one disappeared".to_string(),
             context: None,
             acceptance: vec!["reassignment succeeds".to_string()],

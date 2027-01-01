@@ -347,6 +347,8 @@ struct TaskCmd {
 
 #[derive(Debug, Subcommand)]
 enum TaskSubcommand {
+    /// Simula a próxima onda e apresenta reservas e evidências por revisão.
+    Plano { run: String },
     /// Cria uma task a partir de um arquivo JSON de contrato.
     Create {
         /// Caminho do arquivo JSON da task.
@@ -698,6 +700,12 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Task(task_cmd) => match task_cmd.action {
+            TaskSubcommand::Plano { run } => {
+                let value = client
+                    .call("run.delivery", serde_json::json!({"run_id":run}))
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            }
             TaskSubcommand::Create { file } => {
                 let raw = fs::read_to_string(&file).with_context(|| {
                     format!("falha ao ler arquivo de task '{}'", file.display())

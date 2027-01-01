@@ -122,6 +122,7 @@ fn application<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<
             native::autostart,
             intake::board_action,
             intake::board_handoff,
+            intake::delivery,
             intake::board_projects,
             actions::decide,
             settings::settings,

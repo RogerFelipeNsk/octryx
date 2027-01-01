@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod clean;
 pub mod cycle;
 pub mod daemon;
+mod delivery;
 mod denials;
 pub mod destructive;
 pub mod error;
