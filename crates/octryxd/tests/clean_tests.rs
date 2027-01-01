@@ -1133,3 +1133,185 @@ async fn concurrent_cleanup_retries_locked_item_and_preserves_external_worktrees
     }
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn clean_list_reports_disk_usage_categories_without_following_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(data_dir.join("worktrees")).unwrap();
+    fs::create_dir_all(data_dir.join("sessions/s1")).unwrap();
+    fs::create_dir_all(data_dir.join("boards")).unwrap();
+    fs::create_dir_all(data_dir.join("runs")).unwrap();
+    fs::create_dir_all(data_dir.join("sandbox")).unwrap();
+
+    // Arquivo externo grande para garantir que symlinks nunca são seguidos.
+    let external_dir = tmp.path().join("external");
+    fs::create_dir_all(&external_dir).unwrap();
+    let external_big = external_dir.join("big.bin");
+    fs::write(&external_big, vec![7u8; 4 * 1024 * 1024]).unwrap();
+
+    // Popula cada categoria.
+    fs::write(data_dir.join("sessions/s1/session.log"), vec![1u8; 8192]).unwrap();
+    symlink(&external_big, data_dir.join("sessions/s1/link-externo")).unwrap();
+    fs::write(data_dir.join("octryx.db"), vec![2u8; 8192]).unwrap();
+    fs::write(data_dir.join("octryx.db-wal"), vec![2u8; 4096]).unwrap();
+    fs::write(data_dir.join("octryx.db-shm"), vec![2u8; 4096]).unwrap();
+    fs::write(data_dir.join("boards/default.json"), vec![3u8; 4096]).unwrap();
+    fs::write(data_dir.join("runs/run-1.json"), vec![4u8; 4096]).unwrap();
+    fs::write(data_dir.join("sandbox/profile.sb"), vec![5u8; 4096]).unwrap();
+    fs::write(data_dir.join("octryxd.log"), vec![6u8; 4096]).unwrap();
+    fs::write(data_dir.join("projects.json"), vec![6u8; 4096]).unwrap();
+    symlink(&external_dir, data_dir.join("symlink-externo")).unwrap();
+
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let wt_ok = data_dir.join("worktrees/wt-ok");
+    let wt_dirty = data_dir.join("worktrees/wt-dirty");
+    let wt_unmerged = data_dir.join("worktrees/wt-unmerged");
+    add_worktree(&repo, &wt_ok, "octryx/wt-ok");
+    add_worktree(&repo, &wt_dirty, "octryx/wt-dirty");
+    add_worktree(&repo, &wt_unmerged, "octryx/wt-unmerged");
+    fs::write(wt_dirty.join("README.md"), "alteração local\n").unwrap();
+    fs::write(wt_unmerged.join("extra.txt"), "commit fora\n").unwrap();
+    git(&wt_unmerged, &["add", "extra.txt"]);
+    git(&wt_unmerged, &["commit", "--quiet", "-m", "fora da main"]);
+
+    let (handle, bus) = start_test_daemon(&data_dir).await;
+    publish_session(
+        &bus,
+        "lead-cat",
+        SessionRole::Lead,
+        "run-cat",
+        &repo,
+        None,
+        true,
+    )
+    .await;
+    publish_session_spawned(&bus, "wt-ok", "run-cat", &wt_ok, None, true).await;
+    publish_session_spawned(&bus, "wt-dirty", "run-cat", &wt_dirty, None, true).await;
+    publish_session_spawned(&bus, "wt-unmerged", "run-cat", &wt_unmerged, None, true).await;
+
+    let mut rpc = RpcClient::connect(handle.socket_path()).await;
+    let raw = rpc.call(METHOD_CLEAN_LIST, json!({})).await;
+    assert!(raw.get("error").is_none(), "erro: {raw}");
+    let list: CleanListResult = serde_json::from_value(raw["result"].clone()).unwrap();
+
+    let names: Vec<&str> = list
+        .categories
+        .iter()
+        .map(|c| c.category.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "worktrees",
+            "sessions",
+            "database",
+            "boards",
+            "runs",
+            "sandbox",
+            "other"
+        ]
+    );
+
+    let sum: u64 = list.categories.iter().map(|c| c.bytes).sum();
+    assert_eq!(list.data_dir_total_bytes, sum);
+    // Garante que o arquivo externo de 4 MiB via symlink NÃO entrou no total.
+    assert!(
+        list.data_dir_total_bytes < 4 * 1024 * 1024,
+        "symlink externo parece ter sido seguido: {} bytes (categorias: {:?})",
+        list.data_dir_total_bytes,
+        list.categories
+    );
+    assert!(
+        list.warnings
+            .iter()
+            .any(|w| w.contains("symlink-externo") && w.contains("link simbólico")),
+        "aviso esperado para symlink-externo: {:?}",
+        list.warnings
+    );
+
+    let cat = |name: &str| {
+        list.categories
+            .iter()
+            .find(|c| c.category == name)
+            .unwrap_or_else(|| panic!("categoria '{name}' ausente"))
+    };
+    assert_eq!(cat("worktrees").items, 3);
+    assert_eq!(cat("worktrees").removable_bytes, list.removable_bytes);
+    assert_eq!(cat("sessions").items, 1);
+    assert!(cat("sessions").bytes > 0 && cat("sessions").bytes < 4 * 1024 * 1024);
+    assert_eq!(cat("database").items, 3);
+    assert!(cat("database").bytes >= 16384);
+    assert_eq!(cat("boards").items, 1);
+    assert!(cat("boards").bytes >= 4096);
+    assert_eq!(cat("runs").items, 1);
+    assert!(cat("runs").bytes >= 4096);
+    assert_eq!(cat("sandbox").items, 1);
+    assert!(cat("sandbox").bytes >= 4096);
+    assert!(cat("other").items >= 2);
+    assert!(cat("other").bytes >= 8192);
+
+    // Simulação preserva todos os worktrees e arquivos.
+    assert!(find_entry(&list, "wt-ok").removable);
+    let dirty = find_entry(&list, "wt-dirty");
+    assert!(!dirty.removable);
+    assert!(entry_reasons(dirty).contains("alteração local"));
+    let unmerged = find_entry(&list, "wt-unmerged");
+    assert!(!unmerged.removable);
+    assert!(entry_reasons(unmerged).contains("fora da branch principal"));
+    assert!(wt_ok.exists() && wt_dirty.exists() && wt_unmerged.exists());
+    assert!(external_big.exists());
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn clean_list_measures_categories_even_without_worktrees_dir() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(data_dir.join("sessions")).unwrap();
+    fs::write(data_dir.join("sessions/info.log"), vec![1u8; 4096]).unwrap();
+    fs::write(data_dir.join("octryx.db"), vec![2u8; 4096]).unwrap();
+    fs::write(data_dir.join("octryxd.log"), vec![3u8; 4096]).unwrap();
+    assert!(!data_dir.join("worktrees").exists());
+
+    let (handle, _bus) = start_test_daemon(&data_dir).await;
+    let mut rpc = RpcClient::connect(handle.socket_path()).await;
+    let raw = rpc.call(METHOD_CLEAN_LIST, json!({})).await;
+    assert!(raw.get("error").is_none(), "erro: {raw}");
+    let list: CleanListResult = serde_json::from_value(raw["result"].clone()).unwrap();
+
+    assert!(list.entries.is_empty());
+    assert_eq!(list.categories.len(), 7);
+    let sum: u64 = list.categories.iter().map(|c| c.bytes).sum();
+    assert_eq!(list.data_dir_total_bytes, sum);
+    assert!(list.data_dir_total_bytes >= 12288);
+
+    let wt = list
+        .categories
+        .iter()
+        .find(|c| c.category == "worktrees")
+        .unwrap();
+    assert_eq!(wt.bytes, 0);
+    assert_eq!(wt.items, 0);
+    assert_eq!(wt.removable_bytes, 0);
+
+    let sessions = list
+        .categories
+        .iter()
+        .find(|c| c.category == "sessions")
+        .unwrap();
+    assert_eq!(sessions.items, 1);
+    assert!(sessions.bytes >= 4096);
+
+    let db = list
+        .categories
+        .iter()
+        .find(|c| c.category == "database")
+        .unwrap();
+    assert_eq!(db.items, 1);
+    assert!(db.bytes >= 4096);
+
+    handle.shutdown().await.unwrap();
+}

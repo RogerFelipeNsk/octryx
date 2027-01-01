@@ -157,6 +157,9 @@ enum Commands {
     },
     /// Lista ou remove worktrees gerenciados antigos com segurança.
     Clean {
+        /// Simula a limpeza sem remover nada (padrão quando `--apply` não é informado).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
         /// Remove apenas os worktrees liberados após confirmação.
         #[arg(long)]
         apply: bool,
@@ -685,8 +688,12 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Clean { apply, yes } => {
-            crate::clean::run(&mut client, apply, yes, cli.json).await?;
+        Commands::Clean {
+            dry_run,
+            apply,
+            yes,
+        } => {
+            crate::clean::run(&mut client, dry_run, apply, yes, cli.json).await?;
         }
         Commands::Status => {
             let res = client.call("system.ping", Value::Null).await?;
