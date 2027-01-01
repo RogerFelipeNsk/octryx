@@ -3338,7 +3338,8 @@ impl SessionService {
 
         let requester = Participant::Agent(entry.id.as_str().to_string());
         let core =
-            CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
+            CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock))
+                .with_data_dir(self.inner.data_dir.clone());
         let (task_id, seq) = core.create_task_from(task, requester).await?;
         let unread = self
             .report_unread_with_piggyback(&entry, &inbox_consumer_name(&entry.id))

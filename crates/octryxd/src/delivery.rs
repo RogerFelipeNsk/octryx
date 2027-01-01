@@ -1,9 +1,92 @@
 //! Reservas derivadas do log. Pausar ou reiniciar não expira uma reserva.
 use crate::{CoreService, SessionError, SessionService};
+use octryx_core::project::{BindingStatus, ResolvedProject, authorize_project, resolve_project};
 use octryx_core::{
     DeliveryId, Event, Participant, RunId, Task, TaskState, TaskStatus, api::RunStatus,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Identidade efetiva de projeto de uma execução (pasta de origem e ID vinculado opcional).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectIdentity {
+    pub workdir: PathBuf,
+    pub linked_id: Option<String>,
+}
+
+/// Regra única de identidade de projeto entre execuções:
+/// mesmo projeto quando a pasta (`workdir`) é igual, OU ambas possuem
+/// vínculo `BindingStatus::Linked` no mesmo `project_id`.
+pub(crate) fn same_project(a: &ProjectIdentity, b: &ProjectIdentity) -> bool {
+    a.workdir == b.workdir || matches!((&a.linked_id, &b.linked_id), (Some(x), Some(y)) if x == y)
+}
+
+fn linked_id_from_resolved(resolved: Option<ResolvedProject>) -> Option<String> {
+    resolved.and_then(|project| match project.status {
+        BindingStatus::Linked if !project.managed_worktree => Some(project.id),
+        BindingStatus::Linked
+        | BindingStatus::Unbound
+        | BindingStatus::PendingConfirmation { .. }
+        | BindingStatus::ManagedWorktree => None,
+    })
+}
+
+fn resolve_linked_id_sync(workdir: &Path, data_dir: &Path, authorize: bool) -> Option<String> {
+    let result = if authorize {
+        authorize_project(workdir, data_dir)
+    } else {
+        resolve_project(workdir, data_dir)
+    };
+    match result {
+        Ok(resolved) => linked_id_from_resolved(resolved),
+        Err(err) => {
+            tracing::warn!(
+                workdir = %workdir.display(),
+                data_dir = %data_dir.display(),
+                authorize,
+                error = %err,
+                "falha ao resolver identidade do projeto; usando fallback por pasta"
+            );
+            None
+        }
+    }
+}
+
+/// Resolve a identidade de projeto de uma pasta via `spawn_blocking` para não
+/// bloquear o executor Tokio durante espera da trava `projects.lock`.
+/// Em erro, timeout, ausência de `data_dir`/manifesto ou `ManagedWorktree`,
+/// cai para comparação exclusiva por pasta (`linked_id: None`).
+pub(crate) async fn resolve_project_identity(
+    workdir: PathBuf,
+    data_dir: Option<PathBuf>,
+    authorize: bool,
+) -> ProjectIdentity {
+    let Some(data_dir) = data_dir else {
+        return ProjectIdentity {
+            workdir,
+            linked_id: None,
+        };
+    };
+    let workdir_for_task = workdir.clone();
+    let linked_id = match tokio::task::spawn_blocking(move || {
+        resolve_linked_id_sync(&workdir_for_task, &data_dir, authorize)
+    })
+    .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            tracing::warn!(
+                workdir = %workdir.display(),
+                authorize,
+                error = %err,
+                "tarefa de resolução de projeto falhou; usando fallback por pasta"
+            );
+            None
+        }
+    };
+    ProjectIdentity { workdir, linked_id }
+}
 
 fn prefix(pattern: &str) -> String {
     let mut parts = Vec::new();
@@ -123,16 +206,74 @@ impl SessionService {
     // O chamador que efetua a atribuição mantém task_spawn_lock até o CAS.
     async fn peers(&self, core: &CoreService, id: &RunId) -> Result<ProjectTasks, SessionError> {
         self.ensure_runs_loaded().await?;
-        let related = {
+        let (requester_workdir, candidates) = {
             let runs = self.inner.runs.read().expect("runs");
             let Some(run) = runs.get(id) else {
                 return Err(SessionError::RunNotFound(id.clone()));
             };
-            runs.values()
-                .filter(|r| r.workdir == run.workdir)
-                .map(|r| (r.run_id.clone(), r.status))
-                .collect::<std::collections::HashMap<_, _>>()
+            let candidates: Vec<(RunId, PathBuf, RunStatus)> = runs
+                .values()
+                .map(|r| (r.run_id.clone(), r.workdir.clone(), r.status))
+                .collect();
+            (run.workdir.clone(), candidates)
         };
+        let requester_id =
+            resolve_project_identity(requester_workdir, Some(self.inner.data_dir.clone()), true)
+                .await;
+        let other_ids = if requester_id.linked_id.is_some() {
+            let mut distinct: Vec<PathBuf> = candidates
+                .iter()
+                .filter(|(_, workdir, _)| workdir != &requester_id.workdir)
+                .map(|(_, workdir, _)| workdir.clone())
+                .collect();
+            distinct.sort();
+            distinct.dedup();
+            if distinct.is_empty() {
+                HashMap::new()
+            } else {
+                let data_dir = self.inner.data_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    distinct
+                        .into_iter()
+                        .map(|workdir| {
+                            let linked_id = resolve_linked_id_sync(&workdir, &data_dir, false);
+                            let identity = ProjectIdentity {
+                                workdir: workdir.clone(),
+                                linked_id,
+                            };
+                            (workdir, identity)
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+                .await
+                {
+                    Ok(map) => map,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "tarefa de resolução de projetos relacionados falhou; usando fallback por pasta"
+                        );
+                        HashMap::new()
+                    }
+                }
+            }
+        } else {
+            HashMap::new()
+        };
+        let related = candidates
+            .into_iter()
+            .filter(|(_, workdir, _)| {
+                let other = other_ids
+                    .get(workdir)
+                    .cloned()
+                    .unwrap_or_else(|| ProjectIdentity {
+                        workdir: workdir.clone(),
+                        linked_id: None,
+                    });
+                same_project(&requester_id, &other)
+            })
+            .map(|(run_id, _, status)| (run_id, status))
+            .collect::<HashMap<_, _>>();
         let mut peers = vec![];
         for tid in core.list_all_task_ids().await? {
             let s = core.get_task(&tid).await?;

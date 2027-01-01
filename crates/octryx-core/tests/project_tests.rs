@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use octryx_core::project::{
     BindOutcome, BindingStatus, MAX_MANIFEST_BYTES, PROJECT_DIR, PROJECT_FILE, ProjectError,
     ProjectRegistry, authorize_project, bind_project_confirmed, is_managed_worktree,
-    read_project_id, read_project_manifest, registry_path, resolve_project, validate_project_id,
+    read_project_id, read_project_manifest, registry_lock_path, registry_path, resolve_project,
+    validate_project_id,
 };
 use ulid::Ulid;
 
@@ -199,6 +200,12 @@ fn registro_autoriza_primeira_recusa_segunda_e_libera_apos_confirmacao() {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "projects.json deve ter permissão 0o600");
+        let lock_mode = fs::metadata(registry_lock_path(&data))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600, "projects.lock deve ter permissão 0o600");
     }
 
     // Repetir a mesma pasta segue Linked.
@@ -249,11 +256,12 @@ fn registro_autoriza_primeira_recusa_segunda_e_libera_apos_confirmacao() {
     );
 
     // Verifica que o arquivo JSON não deixou temporários para trás.
-    let entries: Vec<String> = fs::read_dir(&data)
+    let mut entries: Vec<String> = fs::read_dir(&data)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
-    assert_eq!(entries, vec!["projects.json"]);
+    entries.sort();
+    assert_eq!(entries, vec!["projects.json", "projects.lock"]);
 }
 
 #[test]
@@ -366,4 +374,171 @@ fn registro_rejeita_json_invalido_e_so_aceita_id_valido() {
         ProjectRegistry::load(&data),
         Err(ProjectError::InvalidId(_))
     ));
+}
+
+#[test]
+fn gravacoes_simultaneas_preservam_todos_os_vinculos() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    let total = 16usize;
+    let mut repos = Vec::with_capacity(total);
+    let mut expected_dirs = Vec::with_capacity(total);
+    for i in 0..total {
+        let repo = tmp.path().join(format!("clone-{i}"));
+        fs::create_dir_all(&repo).unwrap();
+        write_manifest(&repo, "id = \"proj-concorrente\"\n");
+        expected_dirs.push(fs::canonicalize(&repo).unwrap());
+        repos.push(repo);
+    }
+    expected_dirs.sort();
+
+    // Também mistura IDs distintos para exercitar authorize_project e bind_project_confirmed juntos.
+    let mut distinct_repos = Vec::with_capacity(total);
+    for i in 0..total {
+        let repo = tmp.path().join(format!("distinct-{i}"));
+        fs::create_dir_all(&repo).unwrap();
+        write_manifest(&repo, &format!("id = \"proj-{i}\"\n"));
+        distinct_repos.push((format!("proj-{i}"), repo));
+    }
+
+    let barrier = Arc::new(Barrier::new(total * 2));
+    let mut handles = Vec::new();
+    for repo in repos {
+        let data = data.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            bind_project_confirmed(&repo, &data).unwrap();
+        }));
+    }
+    for (_id, repo) in &distinct_repos {
+        let data = data.clone();
+        let repo = repo.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            authorize_project(&repo, &data).unwrap().unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let reg = ProjectRegistry::load(&data).unwrap();
+    assert_eq!(
+        reg.linked_dirs("proj-concorrente"),
+        expected_dirs.as_slice(),
+        "todos os vínculos simultâneos devem permanecer em projects.json"
+    );
+    for (id, repo) in distinct_repos {
+        assert_eq!(
+            reg.linked_dirs(&id),
+            &[fs::canonicalize(repo).unwrap()],
+            "projeto {id} perdido durante gravação simultânea"
+        );
+    }
+}
+
+#[test]
+fn trava_ocupada_retorna_timeout_sem_gravar() {
+    use std::fs::OpenOptions;
+    use std::thread;
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    let repo1 = tmp.path().join("repo1");
+    let repo2 = tmp.path().join("repo2");
+    fs::create_dir_all(&repo1).unwrap();
+    fs::create_dir_all(&repo2).unwrap();
+    write_manifest(&repo1, "id = \"proj-lock\"\n");
+    write_manifest(&repo2, "id = \"proj-lock\"\n");
+
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(registry_lock_path(&data))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let data_a = data.clone();
+    let data_b = data.clone();
+    let h_auth = thread::spawn(move || authorize_project(&repo1, &data_a));
+    let h_bind = thread::spawn(move || bind_project_confirmed(&repo2, &data_b));
+
+    let err_auth = h_auth.join().unwrap().unwrap_err();
+    let err_bind = h_bind.join().unwrap().unwrap_err();
+
+    assert!(
+        matches!(err_auth, ProjectError::RegistryLockTimeout { .. }),
+        "esperava RegistryLockTimeout em authorize_project, recebeu {err_auth:?}"
+    );
+    assert!(
+        matches!(err_bind, ProjectError::RegistryLockTimeout { .. }),
+        "esperava RegistryLockTimeout em bind_project_confirmed, recebeu {err_bind:?}"
+    );
+    assert!(
+        !registry_path(&data).exists(),
+        "projects.json não pode ser gravado quando a trava expira"
+    );
+
+    drop(lock_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn trava_rejeita_symlink_em_projects_lock_e_barra_final_em_data_dir() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let real_data = tmp.path().join("real-data");
+    fs::create_dir(&real_data).unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    write_manifest(&repo, "id = \"proj-sym\"\n");
+
+    // data_dir symlink com barra final deve continuar sendo rejeitado.
+    let data_link = tmp.path().join("data-link");
+    symlink(&real_data, &data_link).unwrap();
+    let data_link_slash = PathBuf::from(format!("{}/", data_link.display()));
+    assert!(matches!(
+        authorize_project(&repo, &data_link_slash),
+        Err(ProjectError::Symlink(_))
+    ));
+    assert!(matches!(
+        bind_project_confirmed(&repo, &data_link_slash),
+        Err(ProjectError::Symlink(_))
+    ));
+    assert!(matches!(
+        ProjectRegistry::load(&data_link_slash),
+        Err(ProjectError::Symlink(_))
+    ));
+    assert!(matches!(
+        ProjectRegistry::default().save(&data_link_slash),
+        Err(ProjectError::Symlink(_))
+    ));
+
+    // projects.lock symlink deve ser rejeitado sem gravar projects.json.
+    let external_lock = tmp.path().join("external.lock");
+    fs::write(&external_lock, "").unwrap();
+    let data_lock_link = tmp.path().join("data-lock-link");
+    fs::create_dir(&data_lock_link).unwrap();
+    symlink(&external_lock, registry_lock_path(&data_lock_link)).unwrap();
+    assert!(matches!(
+        authorize_project(&repo, &data_lock_link),
+        Err(ProjectError::Symlink(_))
+    ));
+    assert!(matches!(
+        bind_project_confirmed(&repo, &data_lock_link),
+        Err(ProjectError::Symlink(_))
+    ));
+    assert!(!registry_path(&data_lock_link).exists());
 }

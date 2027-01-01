@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,6 +16,11 @@ pub const PROJECT_DIR: &str = "octryx";
 pub const PROJECT_FILE: &str = "octryx/projeto.toml";
 /// Nome do registro local de vínculos em `<data_dir>`.
 pub const REGISTRY_FILE: &str = "projects.json";
+/// Nome do arquivo de trava do registro local em `<data_dir>`.
+pub const REGISTRY_LOCK_FILE: &str = "projects.lock";
+/// Prazo máximo para aguardar a trava de `projects.lock`.
+pub const REGISTRY_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const REGISTRY_LOCK_POLL: Duration = Duration::from_millis(10);
 /// Subpasta de worktrees gerenciados pelo daemon em `<data_dir>`.
 pub const WORKTREES_DIR: &str = "worktrees";
 /// Tamanho máximo do ID de projeto (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`).
@@ -41,6 +47,11 @@ pub enum ProjectError {
     InvalidManifest { path: PathBuf, reason: String },
     #[error("registro inválido em '{path}': {reason}")]
     InvalidRegistry { path: PathBuf, reason: String },
+    #[error(
+        "tempo esgotado ({timeout_ms} ms) ao aguardar trava do registro '{}'",
+        path.display()
+    )]
+    RegistryLockTimeout { path: PathBuf, timeout_ms: u64 },
     #[error(
         "pasta '{workdir}' não está vinculada ao projeto '{project_id}' (já vinculado a: {linked}); confirme com `octryx projeto vincular --confirmar`",
         workdir = workdir.display(),
@@ -146,6 +157,12 @@ pub fn registry_path(data_dir: &Path) -> PathBuf {
     data_dir.join(REGISTRY_FILE)
 }
 
+/// Caminho do arquivo de trava do registro local em `<data_dir>`.
+#[must_use]
+pub fn registry_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(REGISTRY_LOCK_FILE)
+}
+
 /// Lê e valida `<root>/octryx/projeto.toml`, retornando `Ok(None)` quando ausente.
 ///
 /// Rejeita symlinks em `octryx` ou `octryx/projeto.toml`, arquivos maiores que 16 KiB,
@@ -216,14 +233,15 @@ impl ProjectRegistry {
     /// Carrega `<data_dir>/projects.json`. Retorna registro vazio quando o arquivo ou `data_dir`
     /// não existe. Rejeita symlinks em `<data_dir>` ou `projects.json`.
     pub fn load(data_dir: &Path) -> Result<Self, ProjectError> {
-        match fs::symlink_metadata(data_dir) {
+        let data_dir = strip_trailing_separators(data_dir);
+        match fs::symlink_metadata(&data_dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(ProjectError::Symlink(data_dir.to_path_buf()));
+                    return Err(ProjectError::Symlink(data_dir));
                 }
                 if !meta.is_dir() {
                     return Err(ProjectError::InvalidRegistry {
-                        path: data_dir.to_path_buf(),
+                        path: data_dir,
                         reason: "data_dir precisa ser um diretório".to_string(),
                     });
                 }
@@ -231,13 +249,13 @@ impl ProjectRegistry {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => {
                 return Err(ProjectError::Io {
-                    path: data_dir.to_path_buf(),
+                    path: data_dir,
                     source: err,
                 });
             }
         }
 
-        let path = registry_path(data_dir);
+        let path = registry_path(&data_dir);
         let Some(bytes) = read_regular_no_symlink(&path, MAX_REGISTRY_BYTES, false)? else {
             return Ok(Self::default());
         };
@@ -257,8 +275,9 @@ impl ProjectRegistry {
     /// Grava `<data_dir>/projects.json` de forma atômica (arquivo temporário no mesmo diretório
     /// + rename) com permissão `0o600`, sem seguir symlinks em `<data_dir>` ou `projects.json`.
     pub fn save(&self, data_dir: &Path) -> Result<(), ProjectError> {
-        ensure_data_dir(data_dir)?;
-        let target = registry_path(data_dir);
+        let data_dir = strip_trailing_separators(data_dir);
+        ensure_data_dir(&data_dir)?;
+        let target = registry_path(&data_dir);
         reject_symlink_if_exists(&target)?;
 
         for id in self.entries.keys() {
@@ -301,13 +320,13 @@ impl ProjectRegistry {
             })?;
             drop(file);
             // Revalida imediatamente antes do rename para reduzir janela de corrida.
-            reject_symlink_if_exists(data_dir)?;
+            reject_symlink_if_exists(&data_dir)?;
             reject_symlink_if_exists(&target)?;
             fs::rename(&tmp_path, &target).map_err(|source| ProjectError::Io {
                 path: target.clone(),
                 source,
             })?;
-            if let Ok(dir) = File::open(data_dir) {
+            if let Ok(dir) = File::open(&data_dir) {
                 let _ = dir.sync_all();
             }
             Ok(())
@@ -446,6 +465,7 @@ pub fn authorize_project(
     };
     let managed_worktree = is_managed_worktree(workdir, data_dir);
     let canon = canonicalize_dir(workdir)?;
+    let _lock = acquire_registry_lock(data_dir, REGISTRY_LOCK_TIMEOUT)?;
     let mut registry = ProjectRegistry::load(data_dir)?;
     match registry.authorize_or_check(&manifest.id, &canon, data_dir)? {
         BindOutcome::AuthorizedFirst => {
@@ -505,6 +525,7 @@ pub fn bind_project_confirmed(
         });
     }
     let canon = canonicalize_dir(workdir)?;
+    let _lock = acquire_registry_lock(data_dir, REGISTRY_LOCK_TIMEOUT)?;
     let mut registry = ProjectRegistry::load(data_dir)?;
     registry.bind_confirmed(&manifest.id, &canon, data_dir)?;
     registry.save(data_dir)?;
@@ -525,48 +546,135 @@ fn canonicalize_dir(path: &Path) -> Result<PathBuf, ProjectError> {
     })
 }
 
-fn ensure_data_dir(data_dir: &Path) -> Result<(), ProjectError> {
-    match fs::symlink_metadata(data_dir) {
+fn strip_trailing_separators(path: &Path) -> PathBuf {
+    let cleaned: PathBuf = path.components().collect();
+    if cleaned.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        cleaned
+    }
+}
+
+fn acquire_registry_lock(data_dir: &Path, timeout: Duration) -> Result<File, ProjectError> {
+    let clean_data_dir = strip_trailing_separators(data_dir);
+    ensure_data_dir(&clean_data_dir)?;
+    let lock_path = registry_lock_path(&clean_data_dir);
+    let file = open_lock_file(&lock_path)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(ProjectError::RegistryLockTimeout {
+                        path: lock_path,
+                        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
+                std::thread::sleep(REGISTRY_LOCK_POLL.min(deadline.saturating_duration_since(now)));
+            }
+            Err(fs::TryLockError::Error(source)) => {
+                return Err(ProjectError::Io {
+                    path: lock_path,
+                    source,
+                });
+            }
+        }
+    }
+}
+
+fn open_lock_file(path: &Path) -> Result<File, ProjectError> {
+    let meta_before = match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(ProjectError::Symlink(data_dir.to_path_buf()));
+                return Err(ProjectError::Symlink(path.to_path_buf()));
+            }
+            if !meta.is_file() {
+                return Err(ProjectError::InvalidRegistry {
+                    path: path.to_path_buf(),
+                    reason: "arquivo de trava precisa ser um arquivo regular".to_string(),
+                });
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(ProjectError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let file = open_private_rw(path).map_err(|source| ProjectError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let opened_meta = file.metadata().map_err(|source| ProjectError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !opened_meta.is_file() {
+        return Err(ProjectError::Symlink(path.to_path_buf()));
+    }
+    if let Some(before) = meta_before
+        && !same_inode(&before, &opened_meta)
+    {
+        return Err(ProjectError::Symlink(path.to_path_buf()));
+    }
+    let meta_after = fs::symlink_metadata(path).map_err(|source| ProjectError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta_after.file_type().is_symlink() || !same_inode(&meta_after, &opened_meta) {
+        return Err(ProjectError::Symlink(path.to_path_buf()));
+    }
+    set_file_private_mode(&file, path, 0o600)?;
+    Ok(file)
+}
+
+fn ensure_data_dir(data_dir: &Path) -> Result<(), ProjectError> {
+    let data_dir = strip_trailing_separators(data_dir);
+    match fs::symlink_metadata(&data_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ProjectError::Symlink(data_dir));
             }
             if !meta.is_dir() {
                 return Err(ProjectError::InvalidRegistry {
-                    path: data_dir.to_path_buf(),
+                    path: data_dir,
                     reason: "data_dir precisa ser um diretório".to_string(),
                 });
             }
             Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(data_dir).map_err(|source| ProjectError::Io {
-                path: data_dir.to_path_buf(),
+            fs::create_dir_all(&data_dir).map_err(|source| ProjectError::Io {
+                path: data_dir.clone(),
                 source,
             })?;
             // Confere novamente após criar para garantir que não virou link.
-            reject_symlink_if_exists(data_dir)
+            reject_symlink_if_exists(&data_dir)
         }
         Err(source) => Err(ProjectError::Io {
-            path: data_dir.to_path_buf(),
+            path: data_dir,
             source,
         }),
     }
 }
 
 fn reject_symlink_if_exists(path: &Path) -> Result<(), ProjectError> {
-    match fs::symlink_metadata(path) {
+    let path = strip_trailing_separators(path);
+    match fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(ProjectError::Symlink(path.to_path_buf()));
+                return Err(ProjectError::Symlink(path));
             }
             Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(ProjectError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
+        Err(source) => Err(ProjectError::Io { path, source }),
     }
 }
 
@@ -681,6 +789,28 @@ fn open_private_new(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
+fn open_private_rw(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private_rw(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+#[cfg(unix)]
 fn set_private_mode(path: &Path, mode: u32) -> Result<(), ProjectError> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| ProjectError::Io {
@@ -691,6 +821,21 @@ fn set_private_mode(path: &Path, mode: u32) -> Result<(), ProjectError> {
 
 #[cfg(not(unix))]
 fn set_private_mode(_path: &Path, _mode: u32) -> Result<(), ProjectError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_file_private_mode(file: &File, path: &Path, mode: u32) -> Result<(), ProjectError> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|source| ProjectError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+#[cfg(not(unix))]
+fn set_file_private_mode(_file: &File, _path: &Path, _mode: u32) -> Result<(), ProjectError> {
     Ok(())
 }
 

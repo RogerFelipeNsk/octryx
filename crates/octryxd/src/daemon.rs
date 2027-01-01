@@ -305,7 +305,8 @@ async fn start_daemon_inner(
     let ctx = ControlContext {
         admission: Arc::new(tokio::sync::RwLock::new(false)),
         stop_idle: shutdown_tx.clone(),
-        service: CoreService::with_clock(Arc::clone(&bus), Arc::clone(&clock)),
+        service: CoreService::with_clock(Arc::clone(&bus), Arc::clone(&clock))
+            .with_data_dir(data_dir.clone()),
         sessions,
         started_at: Instant::now(),
         data_dir: Arc::new(data_dir),
