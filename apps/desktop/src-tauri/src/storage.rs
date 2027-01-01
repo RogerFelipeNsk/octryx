@@ -3,6 +3,15 @@ use super::*;
 use octryx_core::api::{CleanListResult, METHOD_CLEAN_LIST};
 use serde_json::json;
 
+const STORAGE_LIMIT: Duration = Duration::from_secs(120);
+
+fn require_main_window_label(label: &str) -> Result<(), Failure> {
+    if label != "main" {
+        return Err(Failure::Forbidden);
+    }
+    Ok(())
+}
+
 async fn fetch(dir: &Path) -> Result<CleanListResult, Failure> {
     let mut client = connect(dir).await?;
     let raw = client
@@ -16,8 +25,9 @@ async fn fetch(dir: &Path) -> Result<CleanListResult, Failure> {
 pub(super) async fn storage_summary<R: tauri::Runtime>(
     window: tauri::Window<R>,
 ) -> Result<CleanListResult, Failure> {
+    require_main_window_label(window.label())?;
     let dir = actions::operator(&window)?;
-    timeout(LIMIT, fetch(&dir))
+    timeout(STORAGE_LIMIT, fetch(&dir))
         .await
         .map_err(|_| Failure::Timeout)?
 }
@@ -153,6 +163,14 @@ mod tests {
     }
 
     #[test]
+    fn require_main_window_label_accepts_only_main() {
+        assert_eq!(require_main_window_label("main"), Ok(()));
+        assert_eq!(require_main_window_label("other"), Err(Failure::Forbidden));
+        assert_eq!(require_main_window_label(""), Err(Failure::Forbidden));
+        assert_eq!(require_main_window_label("main2"), Err(Failure::Forbidden));
+    }
+
+    #[test]
     fn storage_summary_rejects_non_main_window() {
         use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
         let app = application(mock_builder())
@@ -173,6 +191,6 @@ mod tests {
                 invoke_key: INVOKE_KEY.to_string(),
             },
         );
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), json!("forbidden"));
     }
 }

@@ -235,27 +235,45 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+const storageErrors: Record<string, string> = {
+  timeout:
+    "A leitura de uso de disco excedeu o tempo limite. Tente novamente em instantes.",
+  offline:
+    "Não foi possível conectar ao daemon para consultar o uso de disco. Confira se o octryxd está em execução.",
+  forbidden:
+    "Consulta de uso de disco permitida apenas na janela principal fora de sessões de agente.",
+  directory:
+    "Verifique o caminho de OCTRYX_DATA_DIR e o limite do socket local.",
+  protocol: "Não foi possível interpretar a resposta de clean.list do daemon.",
+};
+
 function StorageOverview() {
   const [summary, setSummary] = useState<StorageSummary>();
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
   const [refresh, reload] = useState(0);
 
   useEffect(() => {
     let active = true;
+    setLoading(true);
+    setError("");
     Promise.resolve()
       .then(() => invoke<StorageSummary>("storage_summary"))
       .then((result) => {
         if (active) {
           setSummary(result);
           setError("");
+          setLoading(false);
         }
       })
-      .catch(() => {
+      .catch((cause) => {
         if (active) {
+          const code = typeof cause === "string" ? cause : "";
           setSummary(undefined);
           setError(
-            "Não foi possível consultar o uso de disco. Confira se o daemon está conectado.",
+            storageErrors[code] ?? "Não foi possível consultar o uso de disco.",
           );
+          setLoading(false);
         }
       });
     return () => {
@@ -322,9 +340,13 @@ function StorageOverview() {
           )}
         </>
       )}
+      {loading && <p role="status">Consultando uso de disco...</p>}
       {error && <p role="status">{error}</p>}
-      <button onClick={() => reload((value) => value + 1)}>
-        Atualizar uso de disco
+      <button
+        disabled={loading}
+        onClick={() => reload((value) => value + 1)}
+      >
+        {loading ? "Atualizando uso de disco..." : "Atualizar uso de disco"}
       </button>
     </div>
   );
