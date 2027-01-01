@@ -17,6 +17,17 @@ allow = [
   "Zlib",
 ]
 
+# Dependências do cliente HTTPS e do cache cifrado. Rever ao atualizar cada versão.
+exceptions = [
+  { crate = "aws-lc-rs@=1.20.0", allow = ["ISC"] },
+  { crate = "aws-lc-sys@=0.48.0", allow = ["ISC", "BSD-3-Clause"] },
+  { crate = "ring@=0.17.14", allow = ["ISC"] },
+  { crate = "rustls-webpki@=0.103.17", allow = ["ISC"] },
+  { crate = "subtle@=2.6.1", allow = ["BSD-3-Clause"] },
+  { crate = "untrusted@=0.9.0", allow = ["ISC"] },
+  { crate = "webpki-roots@=1.0.11", allow = ["CDLA-Permissive-2.0"] },
+]
+
 [bans]
 # Versões duplicadas aparecem como aviso, sem derrubar o CI.
 multiple-versions = "warn"
