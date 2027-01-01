@@ -81,7 +81,11 @@ async fn init_git_repo_with_commit(dir: &Path, toml_contents: &str) {
     git_in(dir, &["init", "--quiet", "-b", "main"]).await;
     git_in(dir, &["config", "user.name", "Octryx Test"]).await;
     git_in(dir, &["config", "user.email", "octryx@example.com"]).await;
-    fs::write(dir.join("README.md"), "repo inicial\n").unwrap();
+    fs::write(
+        dir.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
     fs::write(dir.join("octryx.toml"), toml_contents).unwrap();
     git_in(dir, &["add", "README.md", "octryx.toml"]).await;
     git_in(dir, &["commit", "--quiet", "-m", "initial"]).await;

@@ -48,7 +48,12 @@ fn init_git_repo(dir: &Path) {
     git_in(dir, &["config", "user.email", "octryx@example.com"]);
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
-    git_in(dir, &["add", "src/lib.rs"]);
+    std::fs::write(
+        dir.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
+    git_in(dir, &["add", "src/lib.rs", "README.md"]);
     git_in(dir, &["commit", "--quiet", "-m", "initial"]);
 }
 
@@ -332,7 +337,7 @@ env_allow = ["PATH", "TOK_OUT"]
                 "id": "T-GR-ROUNDS",
                 "goal": "Testar max_rounds",
                 "acceptance": ["ok"],
-                "allowed_paths": ["src/**"],
+                "allowed_paths": ["src/lib.rs"],
                 "checks": ["grep -q PASS src/lib.rs"],
                 "limits": { "max_rounds": 2, "max_minutes": 45, "max_total_minutes": 120 },
             }
@@ -349,7 +354,7 @@ env_allow = ["PATH", "TOK_OUT"]
     let sp1: AgentSpawnResult = serde_json::from_value(sw1["result"].clone()).unwrap();
     let w1_tok = wait_for_file(&tok_file).await;
 
-    // Rodada 1: falha de escopo (altera fora de src/**).
+    // Rodada 1: falha de escopo (altera fora de src/lib.rs).
     fs::write(sp1.worktree.join("OUT.txt"), "fora").unwrap();
     git_in(&sp1.worktree, &["add", "OUT.txt"]);
     git_in(&sp1.worktree, &["commit", "--quiet", "-m", "r1"]);
@@ -395,8 +400,8 @@ env_allow = ["PATH", "TOK_OUT"]
                 "id": "T-GR-NOPROG",
                 "goal": "Testar no_progress",
                 "acceptance": ["ok"],
-                "allowed_paths": ["src/**"],
-                "checks": ["grep -q PASS src/lib.rs"],
+                "allowed_paths": ["src/progress.rs"],
+                "checks": ["grep -q PASS src/progress.rs"],
             }
         }),
     )
@@ -411,8 +416,12 @@ env_allow = ["PATH", "TOK_OUT"]
     let sp2: AgentSpawnResult = serde_json::from_value(sw2["result"].clone()).unwrap();
     let w2_tok = wait_for_file(&tok_file).await;
 
-    fs::write(sp2.worktree.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
-    git_in(&sp2.worktree, &["add", "src/lib.rs"]);
+    fs::write(
+        sp2.worktree.join("src/progress.rs"),
+        "pub fn v() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git_in(&sp2.worktree, &["add", "src/progress.rs"]);
     git_in(&sp2.worktree, &["commit", "--quiet", "-m", "r1"]);
     let c2_1 = git_in(&sp2.worktree, &["rev-parse", "HEAD"]);
     rpc.call(
@@ -456,7 +465,7 @@ env_allow = ["PATH", "TOK_OUT"]
                 "id": "T-GR-REPF",
                 "goal": "Testar repeated_failure",
                 "acceptance": ["ok"],
-                "allowed_paths": ["src/**"],
+                "allowed_paths": ["src/retry.rs"],
                 "checks": ["echo 'boom stable error' >&2; exit 1"],
             }
         }),
@@ -472,8 +481,12 @@ env_allow = ["PATH", "TOK_OUT"]
     let sp3: AgentSpawnResult = serde_json::from_value(sw3["result"].clone()).unwrap();
     let w3_tok = wait_for_file(&tok_file).await;
 
-    fs::write(sp3.worktree.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
-    git_in(&sp3.worktree, &["add", "src/lib.rs"]);
+    fs::write(
+        sp3.worktree.join("src/retry.rs"),
+        "pub fn v() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git_in(&sp3.worktree, &["add", "src/retry.rs"]);
     git_in(&sp3.worktree, &["commit", "--quiet", "-m", "r1"]);
     let c3_1 = git_in(&sp3.worktree, &["rev-parse", "HEAD"]);
     rpc.call(
@@ -484,8 +497,12 @@ env_allow = ["PATH", "TOK_OUT"]
     let t_repf = TaskId::new("T-GR-REPF").unwrap();
     wait_task_round(&daemon, &t_repf, 2).await;
 
-    fs::write(sp3.worktree.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
-    git_in(&sp3.worktree, &["add", "src/lib.rs"]);
+    fs::write(
+        sp3.worktree.join("src/retry.rs"),
+        "pub fn v() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    git_in(&sp3.worktree, &["add", "src/retry.rs"]);
     git_in(&sp3.worktree, &["commit", "--quiet", "-m", "r2"]);
     let c3_2 = git_in(&sp3.worktree, &["rev-parse", "HEAD"]);
     rpc.call(
@@ -515,7 +532,7 @@ env_allow = ["PATH", "TOK_OUT"]
                 "id": "T-GR-OSC",
                 "goal": "Testar oscillation",
                 "acceptance": ["implementar v()"],
-                "allowed_paths": ["src/**"],
+                "allowed_paths": ["src/oscillation.rs"],
                 "checks": [],
             }
         }),
@@ -532,11 +549,11 @@ env_allow = ["PATH", "TOK_OUT"]
     let w4_tok = wait_for_file(&tok_file).await;
 
     fs::write(
-        sp4.worktree.join("src/lib.rs"),
+        sp4.worktree.join("src/oscillation.rs"),
         "pub fn v() -> i32 { 10 }\n",
     )
     .unwrap();
-    git_in(&sp4.worktree, &["add", "src/lib.rs"]);
+    git_in(&sp4.worktree, &["add", "src/oscillation.rs"]);
     git_in(&sp4.worktree, &["commit", "--quiet", "-m", "r1"]);
     let c4_1 = git_in(&sp4.worktree, &["rev-parse", "HEAD"]);
     rpc.call(
@@ -548,11 +565,11 @@ env_allow = ["PATH", "TOK_OUT"]
     wait_task_round(&daemon, &t_osc, 2).await;
 
     fs::write(
-        sp4.worktree.join("src/lib.rs"),
+        sp4.worktree.join("src/oscillation.rs"),
         "pub fn v() -> i32 { 20 }\n",
     )
     .unwrap();
-    git_in(&sp4.worktree, &["add", "src/lib.rs"]);
+    git_in(&sp4.worktree, &["add", "src/oscillation.rs"]);
     git_in(&sp4.worktree, &["commit", "--quiet", "-m", "r2"]);
     let c4_2 = git_in(&sp4.worktree, &["rev-parse", "HEAD"]);
     rpc.call(
@@ -693,7 +710,7 @@ env_allow = ["PATH", "TOK_OUT"]
                 "id": "T-CLK-RT",
                 "goal": "Testar round_timeout com relógio manual",
                 "acceptance": ["ok"],
-                "allowed_paths": ["src/**"],
+                "allowed_paths": ["src/round.rs"],
                 "limits": { "max_rounds": 3, "max_minutes": 10, "max_total_minutes": 30 },
             }
         }),
@@ -751,7 +768,7 @@ env_allow = ["PATH", "TOK_OUT"]
                     "id": "T-CLK-TT",
                     "goal": "Testar total_time com relógio manual",
                     "acceptance": ["ok"],
-                    "allowed_paths": ["src/**"],
+                    "allowed_paths": ["src/clock.rs"],
                     "limits": { "max_rounds": 3, "max_minutes": 10, "max_total_minutes": 15 },
                 }
             }),
@@ -818,7 +835,7 @@ env_allow = ["PATH", "TOK_OUT"]
                 "id": "T-WATCHDOG",
                 "goal": "Testar timer assíncrono de round_timeout",
                 "acceptance": ["ok"],
-                "allowed_paths": ["src/**"],
+                "allowed_paths": ["src/watchdog.rs"],
             }
         }),
     )

@@ -1362,6 +1362,7 @@ impl SessionService {
         }
 
         let mut function_paths = None;
+        let mut worker_delivery = None;
         let mut should_start_assigned_task = false;
         let mut allowed_ref: Option<String> = None;
         let mut managed_hooks_dir: Option<PathBuf> = None;
@@ -1384,6 +1385,7 @@ impl SessionService {
                     }
                     function_paths = Some(contract.allowed_paths.clone());
                     prepare_worktree_task_files(&params.workdir, &contract)?;
+                    worker_delivery = contract.delivery;
                 }
                 if ts.status == TaskStatus::Assigned {
                     should_start_assigned_task = true;
@@ -1605,6 +1607,18 @@ impl SessionService {
                 let _ = cleanup(&plan, &spec);
                 let _ = fs::remove_dir_all(&session_dir);
                 return Err(SessionError::SpawnFailed(error));
+            }
+        }
+        // Filtros Git podem adiar o checkout até a preparação do sandbox.
+        // Valide a árvore efetiva antes de confiar nela ou iniciar o PTY.
+        if let Some(delivery) = worker_delivery {
+            let result = self
+                .verify_delivery_checkout(&delivery.depends_on, &params.workdir)
+                .await;
+            if let Err(error) = result {
+                let _ = cleanup(&plan, &spec);
+                let _ = fs::remove_dir_all(&session_dir);
+                return Err(error);
             }
         }
         let sanitized_args: Vec<String> = plan
@@ -3306,6 +3320,12 @@ impl SessionService {
         if task.run_id.is_none() {
             task.run_id = entry.run_id.clone();
         }
+        if task.run_id != entry.run_id {
+            return Err(SessionError::Forbidden(
+                "tarefa fora da execução do lead".into(),
+            ));
+        }
+        task.delivery.get_or_insert_with(Default::default);
         entry.bind_project(&mut task)?;
         if let Some(base_ref) = task.requested_base_ref()
             && crate::runs::is_git_repo(&entry.spec.workdir)
@@ -3500,7 +3520,6 @@ impl SessionService {
             .as_ref()
             .and_then(|name| config.run.routes.get(name))
             .filter(|r| !r.disabled);
-        let mut planned = false;
         let mut complex = false;
 
         let mut default_prompt: Option<String> = None;
@@ -3529,10 +3548,6 @@ impl SessionService {
                     return Err(SessionError::Forbidden(reason));
                 }
             }
-            planned = task_state
-                .contract
-                .as_ref()
-                .is_some_and(|t| t.delivery.is_some());
             complex = task_state.contract.as_ref().is_some_and(|t| {
                 t.acceptance.len() >= 3 || t.checks.len() >= 3 || t.allowed_paths.len() >= 4
             });
@@ -3705,21 +3720,6 @@ impl SessionService {
                 (new_path, new_branch, Some(created))
             };
         let (created_worktree, base_commit) = created_worktree.unzip();
-        // O checkout pode não conter o guia visto na pasta do operador.
-        if planned
-            && let Some(gap) = octryx_core::readiness::implementation(&worktree_path)
-                .into_iter()
-                .find(|c| c.estado == "bloqueado")
-        {
-            if let Some(repo_root) = created_worktree.as_deref() {
-                remove_failed_worktree(repo_root, &worktree_path, &branch, &self.inner.hook_lock);
-            }
-            return Err(SessionError::Forbidden(format!(
-                "Worktree sem {}. {} Confira se a referência está no commit base.",
-                gap.item, gap.proximo
-            )));
-        }
-
         let (cols, rows) = lead_entry.pty.get().map_or((120, 40), |pty| pty.size());
         let spawn_params = SessionSpawnParams {
             profile,
@@ -7316,7 +7316,7 @@ fn validate_base_ref_in_repo(repo_dir: &Path, base_ref: &str) -> Result<String, 
         .to_string())
 }
 
-fn git_is_ancestor(
+pub(crate) fn git_is_ancestor(
     repo_dir: &Path,
     ancestor: &str,
     descendant: &str,

@@ -126,7 +126,11 @@ impl Cenario {
         git(&repo, &home, &["init", "--quiet", "-b", "main"]);
         fs::write(repo.join(".gitattributes"), "*.bin filter=fake\n").unwrap();
         fs::write(repo.join("dado.bin"), "PONTEIRO\n").unwrap();
-        fs::write(repo.join("README.md"), "base\n").unwrap();
+        fs::write(
+            repo.join("README.md"),
+            include_str!("fixtures/project-guide.txt"),
+        )
+        .unwrap();
         git(&repo, &home, &["add", "-A"]);
         git(&repo, &home, &["commit", "--quiet", "-m", "inicial"]);
 

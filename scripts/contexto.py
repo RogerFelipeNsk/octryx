@@ -180,5 +180,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.CalledProcessError):
+    except (ValueError, OSError):
         sys.exit("Confira a worktree, as fontes e a consulta.")

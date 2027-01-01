@@ -100,6 +100,10 @@ struct State {
     cards: BTreeMap<String, Card>,
     drafts: BTreeMap<String, Draft>,
     last_sync: Option<i64>,
+    #[serde(default = "default_retention")]
+    retention_days: Option<u16>,
+    #[serde(default)]
+    cache_updated: Option<i64>,
     stale: bool,
     pending: Option<Intent>,
     receipts: Vec<Intent>,
@@ -114,6 +118,10 @@ struct State {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Show,
+    Protect,
+    Retention {
+        days: u16,
+    },
     Connect {
         mapping: Mapping,
     },
@@ -163,7 +171,30 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+fn default_retention() -> Option<u16> {
+    Some(30)
+}
+
 impl State {
+    // Só invalida o material que o conector consegue buscar de novo.
+    fn expire_cache(&mut self, at: i64) -> bool {
+        let Some(updated) = self.cache_updated.or(self.last_sync) else {
+            return false;
+        };
+        let days = i64::from(self.retention_days.unwrap_or(30));
+        if self.connection.is_none()
+            || at.saturating_sub(updated) < days * 86400
+            || (self.cards.is_empty() && self.cursor.is_none())
+        {
+            return false;
+        }
+        self.cards.clear();
+        self.cursor = None;
+        self.seen.clear();
+        self.stale = true;
+        self.version += 1;
+        true
+    }
     fn current(&self, draft: &Draft) -> bool {
         draft
             .origin
@@ -178,7 +209,7 @@ impl State {
             let stage=if changed{"revisar"}else if d.started{"iniciada"}else if !questions.is_empty(){"bloqueada"}else{"pronta"};
             json!({"id":key,"fields":d.fields,"origin":d.origin.as_ref().map(|c|&c.id),"questions":questions,"stage":stage})
         }).collect::<Vec<_>>();
-        json!({"version":self.version,"connection":self.connection,"cards":self.cards.values().collect::<Vec<_>>(),"drafts":drafts,"last_sync":self.last_sync,"stale":self.stale,"more":self.cursor.is_some(),"selected":selected,"preview":preview,"pending":self.pending,"last_receipt":self.receipts.last(),"calls":self.calls,"bytes":self.bytes,"retry_at":self.retry_at})
+        json!({"retention_days":self.retention_days.unwrap_or(30),"version":self.version,"connection":self.connection,"cards":self.cards.values().collect::<Vec<_>>(),"drafts":drafts,"last_sync":self.last_sync,"stale":self.stale,"more":self.cursor.is_some(),"selected":selected,"preview":preview,"pending":self.pending,"last_receipt":self.receipts.last(),"calls":self.calls,"bytes":self.bytes,"retry_at":self.retry_at})
     }
     fn intent(&self, id: &str, status: &str) -> Result<Intent> {
         let conn = self.connection.as_ref().context("conecte um board")?;
@@ -255,6 +286,20 @@ impl State {
         }
         match req.operation {
             Show => unreachable!(),
+            Protect => {
+                ensure!(
+                    req.provider == "local",
+                    "origens conectadas já são protegidas"
+                );
+            }
+            Retention { days } => {
+                ensure!(
+                    self.connection.is_some() && (1..=365).contains(&days),
+                    "conecte o board e escolha entre 1 e 365 dias"
+                );
+                self.retention_days = Some(days);
+                self.expire_cache(now());
+            }
             Connect { mapping } => {
                 ensure!(self.pending.is_none(), "reconcilie o envio anterior");
                 let conn = api.connect(mapping)?;
@@ -296,6 +341,7 @@ impl State {
                     self.seen.push(c.id.clone());
                     self.cards.insert(c.id.clone(), c);
                 }
+                self.cache_updated = Some(now());
                 self.cursor = page.cursor;
                 if self.cursor.is_none() {
                     let seen = std::mem::take(&mut self.seen)
@@ -503,6 +549,9 @@ pub struct Handoff {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub resources: Vec<String>,
+    /// Supplied by the operator, never copied from provider fields.
+    #[serde(default)]
+    pub checks: Vec<String>,
     pub version: Option<u64>,
     pub confirmation: Option<String>,
 }
@@ -562,7 +611,15 @@ pub async fn handoff(root: &Path, data: &Path, input: Handoff) -> Result<serde_j
         &view["connection"]["account"],
         &view["connection"]["map"]["board"],
     ));
-    let task = json!({"id":format!("board-{}",&key[..24]),"run_id":input.run,"repo":repo,
+    ensure!(
+        !input.checks.is_empty()
+            && input
+                .checks
+                .iter()
+                .all(|c| !c.trim().is_empty() && !c.contains(['\n', '\r', '\0'])),
+        "informe um comando de validação local por linha"
+    );
+    let task = json!({"checks":input.checks,"id":format!("board-{}",&key[..24]),"run_id":input.run,"repo":repo,
         "goal":format!("{} — {}",fields.title,fields.objective),
         "acceptance":[fields.acceptance],"allowed_paths":input.paths,
         "delivery":{"depends_on":input.depends_on,"resources":input.resources},
@@ -679,6 +736,29 @@ mod tests {
         invoke(&mut s, &mut m, Action::Sync).unwrap();
         invoke(&mut s, &mut m, Action::Import { id: "item".into() }).unwrap();
         (s, m)
+    }
+    #[test]
+    fn retention_only_expires_remote_cache_and_preserves_reconciliation() {
+        let (mut state, mut api) = fixture();
+        assert!(invoke(&mut state, &mut api, Action::Retention { days: 0 }).is_err());
+        invoke(&mut state, &mut api, Action::Retention { days: 1 }).unwrap();
+        let at = state.cache_updated.unwrap();
+        let revision = state.version;
+        state.pending = Some(Intent {
+            id: "item".into(),
+            revision: "rev".into(),
+            from: "a".into(),
+            to: "b".into(),
+            confirmation: "hash".into(),
+        });
+        assert!(!state.expire_cache(at + 86399));
+        assert!(state.expire_cache(at + 86400));
+        assert!(state.stale && state.cards.is_empty() && state.pending.is_some());
+        assert_eq!(state.drafts.len(), 1);
+        assert_eq!(state.version, revision + 1);
+        assert!(!state.expire_cache(at + 90000));
+        invoke(&mut state, &mut api, Action::Sync).unwrap();
+        assert!(!state.stale && state.cards.contains_key("item"));
     }
     #[test]
     fn incomplete_ticket_and_concurrent_edits_block_start() {

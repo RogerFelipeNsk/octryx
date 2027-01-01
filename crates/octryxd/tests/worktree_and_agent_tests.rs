@@ -49,7 +49,11 @@ fn init_git_repo_with_commit(dir: &Path) {
     git_in(dir, &["init", "--quiet", "-b", "main"]);
     git_in(dir, &["config", "user.name", "Octryx Test"]);
     git_in(dir, &["config", "user.email", "octryx@example.com"]);
-    fs::write(dir.join("README.md"), "repo inicial\n").unwrap();
+    fs::write(
+        dir.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
     git_in(dir, &["add", "README.md"]);
     git_in(dir, &["commit", "--quiet", "-m", "initial"]);
 }
@@ -132,6 +136,8 @@ async fn worktree_scenario(planned: bool) {
     let repo_tmp = TempDir::new().unwrap();
     let repo = repo_tmp.path();
     init_git_repo_with_commit(repo);
+    fs::write(repo.join("README.md"), "Projeto sem instruções").unwrap();
+    git_in(repo, &["commit", "-qam", "Remove guide"]);
 
     // Fake harness para o lead e para o worker (com perfil claude-code para testar managed_worktree).
     let lead_script = repo.join("lead_fake.py");
@@ -328,7 +334,8 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_CWD_OUT", "WORKER_STDIN_OUT"]
         Some(req_events[0].event.id)
     );
 
-    if planned {
+    {
+        // Mesmo sem plano explícito, o lead precisa de instruções versionadas.
         fs::write(
             repo.join("AGENTS.md"),
             "Edite apenas o componente autorizado.",
@@ -1638,7 +1645,7 @@ allow=["review.submit"]
         ];
         for (id, base_ref, expected) in cases {
             let mut task = serde_json::json!({
-                "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
+                "id": id, "goal": "g", "acceptance": ["a"], "allowed_paths": [format!("src/{id}/**")],
             });
             if multi && id=="TASK-FEATURE" {task["acceptance"]=serde_json::json!(["a","b","c"]);}
             if let Some(base_ref) = base_ref {
@@ -1748,7 +1755,7 @@ allow=["review.submit"]
             .call(
                 METHOD_AGENT_TASK_CREATE,
                 serde_json::json!({"token": token, "task": {
-                    "id": "TASK-GONE", "goal": "g", "acceptance": ["a"], "allowed_paths": ["**"],
+                    "id": "TASK-GONE", "goal": "g", "acceptance": ["a"], "allowed_paths": ["gone/**"],
                     "base_ref": "some",
                 }}),
             )

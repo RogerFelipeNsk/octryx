@@ -373,6 +373,11 @@ async fn daemon_worker_and_check_enforce_deny_read_and_allow_read() {
         ),
     )
     .unwrap();
+    std::fs::write(
+        repo.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
     run_process(
         Command::new("git")
             .current_dir(&repo)
@@ -384,6 +389,7 @@ async fn daemon_worker_and_check_enforce_deny_read_and_allow_read() {
         "-c",
         "user.email=test@example.com",
         "add",
+        "README.md",
         "octryx.toml",
         "src/lib.rs",
     ]));
@@ -564,6 +570,11 @@ async fn daemon_checks_network_deny_refuses_check_when_worker_sandbox_none() {
         ),
     )
     .unwrap();
+    std::fs::write(
+        repo.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
     run_process(
         Command::new("git")
             .current_dir(&repo)
@@ -575,6 +586,7 @@ async fn daemon_checks_network_deny_refuses_check_when_worker_sandbox_none() {
         "-c",
         "user.email=test@example.com",
         "add",
+        "README.md",
         "octryx.toml",
         "src/lib.rs",
     ]));
@@ -768,6 +780,11 @@ async fn daemon_checks_network_deny_blocks_tcp_without_affecting_worker() {
         ),
     )
     .unwrap();
+    std::fs::write(
+        repo.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
     run_process(
         Command::new("git")
             .current_dir(&repo)
@@ -779,6 +796,7 @@ async fn daemon_checks_network_deny_blocks_tcp_without_affecting_worker() {
         "-c",
         "user.email=test@example.com",
         "add",
+        "README.md",
         "octryx.toml",
         "src/lib.rs",
     ]));

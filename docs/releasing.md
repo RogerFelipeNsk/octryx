@@ -118,4 +118,4 @@ Confira se o primeiro teste encontra a nova versão, se a reversão restaura a a
 ## Limites
 
 - Binários do macOS sem assinatura nem notarização (veja o README).
-- Sem Homebrew, `.deb` ou `cargo binstall` por enquanto.
+- O pacote `.deb` distribui o Desktop. A CLI e o daemon usam o instalador. Sem Homebrew ou `cargo binstall` por enquanto.

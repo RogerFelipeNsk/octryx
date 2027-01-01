@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Require project readiness for lead-created tasks and verify approved dependencies against the worker checkout.
+- Require operator-supplied checks for board delegation and prevent empty results from counting as evidence.
+- Report invalid context budgets without a Python traceback and run Desktop Rust tests in CI.
+
+### Added
+
+- Report per-run token and credit totals, session coverage and the configured token budget in the delivery view.
+- Protect local board drafts with the system vault on request. Expire renewable board cache entries after a configurable interval.
+- Exercise daemon restart and recovery in the [two-project pilot](docs/esteira/ondas/0.12.md).
+
+### Changed
+
+- Update thiserror, uuid, tokio, ureq, toml_edit and the pinned installer used by the audit workflow.
+
 ## [0.11.0] - 2027-01-01
 
 ### Added

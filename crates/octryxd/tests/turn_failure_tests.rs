@@ -88,9 +88,15 @@ async fn hook(rpc: &mut Rpc, token: &str, event: &str, payload: Value) -> Value 
 fn init_repo(repo: &Path, home: &Path) {
     fs::create_dir_all(repo).unwrap();
     fs::write(repo.join("base"), "base").unwrap();
+    std::fs::write(
+        repo.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
+
     for args in [
         &["init", "-q", "-b", "main"][..],
-        &["add", "base"][..],
+        &["add", "base", "README.md"][..],
         &[
             "-c",
             "user.name=Test",

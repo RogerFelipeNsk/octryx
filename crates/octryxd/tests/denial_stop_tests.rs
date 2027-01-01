@@ -117,7 +117,7 @@ impl Env {
         fs::create_dir_all(&repo).unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
-            &["add", "base"][..],
+            &["add", "base", "README.md"][..],
             &[
                 "-c",
                 "user.name=Test",
@@ -130,6 +130,11 @@ impl Env {
         ] {
             if args[0] == "add" {
                 fs::write(repo.join("base"), "base").unwrap();
+                std::fs::write(
+                    repo.join("README.md"),
+                    include_str!("fixtures/project-guide.txt"),
+                )
+                .unwrap();
             }
             assert!(
                 Command::new("git")

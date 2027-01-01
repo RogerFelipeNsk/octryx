@@ -1,4 +1,4 @@
-"""Ensaio local da 0.10 com daemon real e cliente de IA simulado em clones descartáveis."""
+"""Ensaio local da 0.12 com daemon real e cliente de IA simulado em clones descartáveis."""
 
 import concurrent.futures
 import json
@@ -255,22 +255,44 @@ env_allow=["PATH","PROBE"]
                 intake(1, "salvar", "--id", key, body=fields)
                 intake(2, "iniciar", key)
                 handoff = ["delegar", key, "--run", rid, "--permitir", "src/**", "--recurso", "db:piloto"]
+                intake(3, *handoff, success=False)
+                handoff.extend(["--check", "git diff --check"])
                 preview = intake(3, *handoff)
-                assert "checks" not in preview["task"]
+                assert preview["task"]["checks"] == ["git diff --check"]
+                intake(3, *handoff, "--check", "false", "--confirmar",
+                       preview["confirmation"], success=False)
                 intake(3, *handoff, "--confirmar", "invalid", success=False)
                 delivered = intake(3, *handoff, "--confirmar", preview["confirmation"])
                 assert delivered["task_id"] == preview["task"]["id"]
                 assert not (repo / "NUNCA_EXECUTAR").exists()
-                plan = rpc(data, "run.delivery", run_id=rid)["nodes"]
+                before = rpc(data, "run.delivery", run_id=rid)
+                assert before["usage"]["uncached_tokens"] is None
+                rpc(
+                    data,
+                    "session.usage",
+                    session_id=f"pilot-{i}",
+                    usage=dict(
+                        tokens=dict(input=100, cached=60, output=10),
+                        credits_milli=125,
+                    ),
+                )
+                report = rpc(data, "run.delivery", run_id=rid)
+                assert report["usage"]["uncached_tokens"] == 50 and report["usage"]["credits_milli"] == 125
+                plan = report["nodes"]
                 assert plan[0]["resources"] == ["db:piloto"] and not plan[0]["reserved"]
                 print("Plano do board confirmado no daemon", flush=True)
                 rpc(data, "run.pause", run_id=rid, reason="user_pause")
                 desktop.terminate()
                 desktop.wait(timeout=10)
+                daemon.terminate()
+                daemon.wait(timeout=10)
+                daemon = subprocess.Popen([BIN / "octryxd"], env=env, cwd=root)
+                wait_for(lambda: (data / "octryxd.sock").exists())
                 desktop = launch()
                 run = rpc(data, "run.get", run_id=rid)
                 assert run["status"] == "PAUSED"
-                assert rpc(data, "run.delivery", run_id=rid)["nodes"] == plan
+                recovered = rpc(data, "run.delivery", run_id=rid)
+                assert recovered["nodes"] == plan and recovered["usage"] == report["usage"]
                 stamp = run["manifest"]["paused_at"]
                 rpc(
                     data,
@@ -282,6 +304,8 @@ env_allow=["PATH","PROBE"]
                     env=variables,
                 )
                 assert rpc(data, "run.get", run_id=rid)["status"] == "ACTIVE"
+                resumed = rpc(data, "run.delivery", run_id=rid)["usage"]
+                assert resumed["uncached_tokens"] == 50 and resumed["credits_milli"] == 125
                 rpc(data, "run.pause", run_id=rid, reason="user_pause")
                 new = rpc(data, "run.get", run_id=rid)["manifest"]["paused_at"]
                 assert new != stamp

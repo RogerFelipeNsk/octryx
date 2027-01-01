@@ -47,7 +47,12 @@ fn init_git_repo(dir: &Path) {
     git_in(dir, &["config", "user.email", "octryx@example.com"]);
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
-    git_in(dir, &["add", "src/lib.rs"]);
+    std::fs::write(
+        dir.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
+    git_in(dir, &["add", "src/lib.rs", "README.md"]);
     git_in(dir, &["commit", "--quiet", "-m", "initial"]);
 }
 
@@ -423,6 +428,7 @@ print(json.dumps({{"envelope": verdict}}))
             "task": {
                 "id": "T-REV-1",
                 "goal": "Fazer v() retornar 42","delivery":{},
+                "checks": ["test -s src/lib.rs"],
                 "acceptance": ["v() retorna 42"],
                 "allowed_paths": ["src/**"],
             }
@@ -721,7 +727,7 @@ else:
                 "id": "T-INV-3",
                 "goal": "Testar 3 vereditos inválidos",
                 "acceptance": ["ok"],
-                "allowed_paths": ["src/**"],
+                "allowed_paths": ["src/lib.rs"],
             }
         }),
     )
@@ -786,7 +792,7 @@ else:
                 "id": "T-RETRY-OK",
                 "goal": "Testar retentativa até válido",
                 "acceptance": ["ok"],
-                "allowed_paths": ["src/**"],
+                "allowed_paths": ["src/retry.rs"],
             }
         }),
     )
@@ -802,11 +808,11 @@ else:
     let w2_tok = wait_for_file(&tok_file).await;
 
     fs::write(
-        spawned2.worktree.join("src/lib.rs"),
+        spawned2.worktree.join("src/retry.rs"),
         "pub fn v() -> i32 { 8 }\n",
     )
     .unwrap();
-    git_in(&spawned2.worktree, &["add", "src/lib.rs"]);
+    git_in(&spawned2.worktree, &["add", "src/retry.rs"]);
     git_in(
         &spawned2.worktree,
         &["commit", "--quiet", "-m", "commit retry"],

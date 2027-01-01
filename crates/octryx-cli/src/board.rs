@@ -15,6 +15,12 @@ pub struct Args {
 #[derive(Debug, clap::Subcommand)]
 enum Cmd {
     Listar,
+    /// Cifra rascunhos locais com uma chave no cofre do sistema.
+    Proteger,
+    /// Expira cópias sincronizadas ao acessar o cache após 1 a 365 dias.
+    Retencao {
+        dias: u16,
+    },
     /// Vincula o board por IDs usando --provedor NOME.
     Conectar {
         #[arg(long)]
@@ -72,6 +78,9 @@ enum Cmd {
         depende: Vec<String>,
         #[arg(long)]
         recurso: Vec<String>,
+        /// Comando local autorizado pelo operador. Repita para incluir mais checks.
+        #[arg(long, required = true)]
+        check: Vec<String>,
         #[arg(long)]
         confirmar: Option<String>,
     },
@@ -85,6 +94,7 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
             permitir,
             depende,
             recurso,
+            check,
             confirmar,
         } => {
             let root = super::prepare::root()?;
@@ -98,6 +108,7 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
                     paths: permitir,
                     depends_on: depende,
                     resources: recurso,
+                    checks: check,
                     version: args.versao,
                     confirmation: confirmar,
                 },
@@ -107,6 +118,8 @@ pub async fn run(args: Args, data: &Path, json: bool) -> Result<()> {
             return Ok(());
         }
         Listar => Action::Show,
+        Proteger => Action::Protect,
+        Retencao { dias } => Action::Retention { days: dias },
         Conectar {
             board,
             grupo,

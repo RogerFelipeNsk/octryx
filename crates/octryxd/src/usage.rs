@@ -112,7 +112,75 @@ impl Usage {
     }
 }
 
+#[derive(Default, Serialize)]
+pub(crate) struct DeliveryUsage {
+    sessions: usize,
+    with_tokens: usize,
+    with_credits: usize,
+    uncached_tokens: Option<u64>,
+    credits_milli: Option<u64>,
+    token_budget: Option<u64>,
+}
+impl DeliveryUsage {
+    fn add(&mut self, usage: Option<&Usage>) {
+        self.sessions += 1;
+        let Some(usage) = usage else { return };
+        if usage.tokens.is_some() {
+            self.with_tokens += 1;
+            self.uncached_tokens = Some(
+                self.uncached_tokens
+                    .unwrap_or(0)
+                    .saturating_add(usage.volume()),
+            );
+        }
+        if let Some(credits) = usage.credits_milli {
+            self.with_credits += 1;
+            self.credits_milli = Some(self.credits_milli.unwrap_or(0).saturating_add(credits));
+        }
+    }
+}
+
 impl SessionService {
+    pub(crate) async fn delivery_usage(
+        &self,
+        id: &octryx_core::RunId,
+    ) -> Result<DeliveryUsage, SessionError> {
+        let ids = self
+            .inner
+            .runs
+            .read()
+            .expect("runs")
+            .get(id)
+            .ok_or_else(|| SessionError::RunNotFound(id.clone()))?
+            .all_sessions
+            .clone();
+        let mut totals = DeliveryUsage {
+            token_budget: std::fs::read_to_string(
+                self.inner
+                    .data_dir
+                    .join("runs")
+                    .join(id.as_str())
+                    .join("config.toml"),
+            )
+            .ok()
+            .and_then(|s| OctryxConfig::from_toml_str(&s).ok())
+            .and_then(|cfg| cfg.run.token_budget),
+            ..Default::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for sid in ids {
+            if !seen.insert(sid.clone()) {
+                continue;
+            }
+            match self.metrics(&sid).await {
+                Ok(m) if m.run_id.as_ref() == Some(id) => totals.add(m.usage.as_ref()),
+                Ok(_) | Err(SessionError::NotFound(_)) => totals.add(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(totals)
+    }
+
     pub(crate) async fn report_usage(&self, mut report: Report) -> Result<Value, SessionError> {
         let _lock = self.inner.task_spawn_lock.lock().await;
         let m = self.metrics(&report.session_id).await?;
@@ -238,6 +306,33 @@ impl SessionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delivery_counts_known_zero_and_missing_reports_separately() {
+        let mut totals = DeliveryUsage::default();
+        totals.add(None);
+        assert_eq!(totals.uncached_tokens, None);
+        assert_eq!(totals.credits_milli, None);
+        let credits = serde_json::from_value(json!({"credits_milli":0})).unwrap();
+        totals.add(Some(&credits));
+        assert_eq!(totals.credits_milli, Some(0));
+        assert_eq!(totals.uncached_tokens, None);
+        let tokens = serde_json::from_value(json!({
+            "tokens":{"input":10,"cached":4,"output":1}
+        }))
+        .unwrap();
+        totals.add(Some(&tokens));
+        let both = serde_json::from_value(json!({
+            "tokens":{"input":3,"cached":0,"output":2},"credits_milli":125
+        }))
+        .unwrap();
+        totals.add(Some(&both));
+        assert_eq!(totals.sessions, 4);
+        assert_eq!(totals.with_tokens, 2);
+        assert_eq!(totals.with_credits, 2);
+        assert_eq!(totals.uncached_tokens, Some(12));
+        assert_eq!(totals.credits_milli, Some(125));
+    }
+
     #[test]
     fn cumulative_credits_reject_regressions_and_survive_partial_updates() {
         let old: Usage = serde_json::from_value(json!({"credits_milli":8})).unwrap();

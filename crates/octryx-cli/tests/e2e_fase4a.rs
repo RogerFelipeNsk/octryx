@@ -188,7 +188,7 @@ fn linked_worktree_configured(
     let repo = base.join("main-repo");
     fs::create_dir_all(repo.join("src")).unwrap();
     run_git(&repo, &["init", "--quiet", "-b", "main"]);
-    fs::write(repo.join("README.md"), "fase4a e2e\n").unwrap();
+    fs::write(repo.join("README.md"), "fase4a e2e\n## Desenvolvimento\nEdite somente os arquivos do escopo autorizado.\ncargo test\n").unwrap();
     fs::write(repo.join("src/app.txt"), "initial\n").unwrap();
     run_git(&repo, &["add", "README.md", "src/app.txt"]);
     for (rel, content) in extra_files {
@@ -970,7 +970,7 @@ fn deterministic_max_rounds_escalates_and_stop_all_blocks_with_notification() {
                 "id": "t-c1-stop",
                 "goal": "Testar kill switch stop --all",
                 "acceptance": ["interrompida"],
-                "allowed_paths": ["src/**"],
+                "allowed_paths": ["docs/**"],
                 "checks": [check_ok.display().to_string()]
             }
         }),

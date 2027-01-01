@@ -89,7 +89,12 @@ fn init_git_repo(dir: &Path) {
     git_in(dir, &["config", "user.email", "octryx@example.com"]);
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
-    git_in(dir, &["add", "src/lib.rs"]);
+    std::fs::write(
+        dir.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
+    git_in(dir, &["add", "src/lib.rs", "README.md"]);
     git_in(dir, &["commit", "--quiet", "-m", "initial"]);
 }
 

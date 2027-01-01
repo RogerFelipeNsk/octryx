@@ -47,7 +47,12 @@ fn init_git_repo(dir: &Path) {
     git_in(dir, &["config", "user.email", "octryx@example.com"]);
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.rs"), "pub fn v() -> i32 { 0 }\n").unwrap();
-    git_in(dir, &["add", "src/lib.rs"]);
+    std::fs::write(
+        dir.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
+    git_in(dir, &["add", "src/lib.rs", "README.md"]);
     git_in(dir, &["commit", "--quiet", "-m", "initial"]);
 }
 
@@ -260,7 +265,7 @@ time.sleep(30)
     .unwrap();
     let mut rpc = RpcClient::connect(daemon.socket_path()).await;
 
-    let lead_tok_file = data_dir.path().join("lead.tok");
+    let lead_tok_file = out_tmp.path().join("lead.tok");
     let w_idle_tok_file = out_tmp.path().join("w_idle.tok");
     let w_other_tok_file = out_tmp.path().join("w_other.tok");
     let path_env = std::env::var("PATH").unwrap_or_default();
@@ -336,7 +341,7 @@ time.sleep(30)
     assert!(spawn_no_task.get("error").is_none());
     let w_no_task_tok = wait_for_file(&w_idle_tok_file).await;
 
-    // Atribui T-SIG-1 a um worker criado com agent.spawn (com TOK_OUT herdado? Vamos usar lead com TOK_OUT de w1).
+    // O segundo lead pertence a outra execução e não pode assumir a tarefa.
     let spawn_lead2 = rpc
         .call(
             METHOD_SESSION_SPAWN,
@@ -410,8 +415,18 @@ time.sleep(30)
             }),
         )
         .await;
+    assert_eq!(agent_spawn["error"]["code"], ERR_FORBIDDEN, "{agent_spawn}");
+    fs::write(&lead_tok_file, "").unwrap();
+    let agent_spawn = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            serde_json::json!({
+                "token": lead_tok, "profile": "custom", "task_id": "T-SIG-1"
+            }),
+        )
+        .await;
     assert!(agent_spawn.get("error").is_none(), "spawn: {agent_spawn:?}");
-    let owner_tok = wait_for_file(&w1_tok_file).await;
+    let owner_tok = wait_for_file(&lead_tok_file).await;
 
     // 1. Token inválido -> ERR_INVALID_TOKEN.
     let bad_tok = rpc
@@ -488,7 +503,7 @@ time.sleep(30)
     let lead_messages = daemon
         .bus()
         .list(
-            &octryx_core::SubjectFilter::parse("msgs.lead-sig-2").unwrap(),
+            &octryx_core::SubjectFilter::parse("msgs.lead-sig").unwrap(),
             Some(1),
             50,
         )
