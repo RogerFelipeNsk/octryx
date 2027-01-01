@@ -90,7 +90,11 @@ async fn init_git_repo_with_commit(dir: &Path, toml_contents: &str) {
     git_in(dir, &["init", "--quiet", "-b", "main"]).await;
     git_in(dir, &["config", "user.name", "Octryx Test"]).await;
     git_in(dir, &["config", "user.email", "octryx@example.com"]).await;
-    fs::write(dir.join("README.md"), "repo inicial\n").unwrap();
+    fs::write(
+        dir.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
     fs::write(dir.join("octryx.toml"), toml_contents).unwrap();
     git_in(dir, &["add", "README.md", "octryx.toml"]).await;
     git_in(dir, &["commit", "--quiet", "-m", "initial"]).await;
@@ -992,6 +996,20 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_ARGV_OUT", "WORKER_INPUT_LOG", "W
         assert_eq!(done["limits"], before["result"]["nodes"][0]["limits"]);
         assert_eq!(after["result"]["usage"]["uncached_tokens"], 127);
         assert_eq!(after["result"]["usage"]["credits_milli"], 214);
+        // A tarefa anterior já foi aprovada, mas o HEAD do lead ainda não a contém.
+        let dependent = rpc.call(METHOD_AGENT_TASK_CREATE, serde_json::json!({
+            "token": new_lead_tok,
+            "task": {
+                "id":"TASK-A2-2","goal":"Usar o arquivo aprovado",
+                "acceptance":["consome a implementação"],"allowed_paths":["docs/**"],
+                "delivery":{"depends_on":["TASK-A2-1"]}
+            }
+        })).await;
+        assert!(dependent.get("error").is_none(), "{dependent}");
+        let blocked = rpc.call(METHOD_AGENT_SPAWN, serde_json::json!({
+            "token":new_lead_tok,"profile":"worker_fake","task_id":"TASK-A2-2"
+        })).await;
+        assert!(blocked["error"]["message"].as_str().is_some_and(|m| m.contains("Integre o commit")), "{blocked}");
         assert!(!invasao.exists());
         let avisos = || SubjectFilter::parse("runs.run-lead-a2.policy_changed").unwrap();
         let eventos = daemon.bus().list(&avisos(), Some(1), 100).await.unwrap();

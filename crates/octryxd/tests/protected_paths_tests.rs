@@ -143,7 +143,16 @@ impl Env {
         git(&repo, tmp.path(), &["init", "-q", "-b", "main"]);
         fs::write(repo.join("src/lib.rs"), "pub fn v() {}\n").unwrap();
         fs::write(repo.join(".mcp.json"), "{}\n").unwrap();
-        git(&repo, tmp.path(), &["add", "src/lib.rs", ".mcp.json"]);
+        std::fs::write(
+            repo.join("README.md"),
+            include_str!("fixtures/project-guide.txt"),
+        )
+        .unwrap();
+        git(
+            &repo,
+            tmp.path(),
+            &["add", "src/lib.rs", ".mcp.json", "README.md"],
+        );
         git(&repo, tmp.path(), &["commit", "-qm", "initial"]);
         let script_path = repo.join("fake.py");
         fs::write(&script_path, AGENT_SCRIPT).unwrap();

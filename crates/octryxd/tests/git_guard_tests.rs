@@ -80,7 +80,11 @@ async fn init_repo_on_base_branch(repo: &Path, toml: &str) {
     let out = run_git(repo, &["init", "--quiet", "-b", "main"], &[]).await;
     assert!(out.status.success(), "{:?}", out);
     fs::write(repo.join("octryx.toml"), toml).unwrap();
-    fs::write(repo.join("README.md"), "# repo\n").unwrap();
+    fs::write(
+        repo.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
     let out = run_git(repo, &["add", "octryx.toml", "README.md"], &[]).await;
     assert!(out.status.success());
     let out = run_git(repo, &["commit", "--quiet", "-m", "init"], &[]).await;

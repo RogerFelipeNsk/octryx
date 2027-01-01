@@ -18,6 +18,12 @@ use tokio::net::UnixStream;
 
 fn init_repo(dir: &Path) {
     run_git(dir, ["init", "--quiet", "-b", "main"]);
+    std::fs::write(
+        dir.join("README.md"),
+        include_str!("fixtures/project-guide.txt"),
+    )
+    .unwrap();
+    run_git(dir, ["add", "README.md"]);
     run_git(
         dir,
         [

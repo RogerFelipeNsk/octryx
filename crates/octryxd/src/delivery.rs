@@ -66,7 +66,7 @@ impl Evidence {
             "checks.passed"
                 if p["results"]
                     .as_array()
-                    .is_some_and(|r| r.iter().all(|x| x["ok"] == true))
+                    .is_some_and(|r| !r.is_empty() && r.iter().all(|x| x["ok"] == true))
                     && ["scope_violations", "sensitive_findings"]
                         .iter()
                         .all(|k| p[k].as_array().is_some_and(Vec::is_empty)) =>
@@ -166,6 +166,31 @@ impl SessionService {
         }
         Ok(None)
     }
+    // Check the actual checkout, including a reused worktree. A branch may have
+    // moved since the simulation, so approval alone cannot authorize a spawn.
+    pub(crate) async fn verify_dependencies(
+        &self,
+        dependencies: &[octryx_core::TaskId],
+        checkout: &std::path::Path,
+    ) -> Result<(), SessionError> {
+        let core = CoreService::new(self.inner.bus.clone());
+        for id in dependencies {
+            let dep = core.get_task(id).await?;
+            let proof = Evidence::from_events(&core.list_task_events(id).await?, &dep);
+            if !proof.ready(dep.status)
+                || !crate::sessions::git_is_ancestor(
+                    checkout,
+                    proof.commit.as_deref().unwrap_or_default(),
+                    "HEAD",
+                )?
+            {
+                return Err(SessionError::Forbidden(format!(
+                    "Integre o commit aprovado de {id} na base antes de iniciar"
+                )));
+            }
+        }
+        Ok(())
+    }
     pub(crate) async fn delivery_wait(&self, task: &Task) -> Result<Option<String>, SessionError> {
         let Some(id) = &task.run_id else {
             return Ok(None);
@@ -230,6 +255,26 @@ impl SessionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_results_cannot_attest_a_revision() {
+        let mut evidence = Evidence::default();
+        evidence.observe(
+            "checks.passed",
+            &json!({
+                "round":1,"results":[],"scope_violations":[],"sensitive_findings":[],"commit":"abc"
+            }),
+            1,
+        );
+        evidence.observe(
+            "approved",
+            &json!({
+                "round":1,"reviewer_profile":"review","verdict":{"verdict":"approved"}
+            }),
+            1,
+        );
+        assert!(!evidence.ready(TaskStatus::Approved));
+    }
+
     #[test]
     fn correction_invalidates_review_and_requires_new_evidence() {
         let mut e = Evidence::default();

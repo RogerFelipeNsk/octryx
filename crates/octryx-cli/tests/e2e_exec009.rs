@@ -400,7 +400,7 @@ env_allow = ["PATH"]
             ),
         )
         .unwrap();
-        fs::write(repo.join("README.md"), "# exec009\n").unwrap();
+        fs::write(repo.join("README.md"), "# exec009\n## Desenvolvimento\nEdite somente os arquivos do escopo autorizado.\ncargo test\n").unwrap();
         assert!(run_git(repo, &["add", "."]).status.success());
         assert!(run_git(repo, &["commit", "--quiet", "-m", "init"]).status.success());
         assert!(run_git(repo, &["checkout", "--quiet", "-b", "base"]).status.success());

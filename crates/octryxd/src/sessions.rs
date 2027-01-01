@@ -3306,6 +3306,12 @@ impl SessionService {
         if task.run_id.is_none() {
             task.run_id = entry.run_id.clone();
         }
+        if task.run_id != entry.run_id {
+            return Err(SessionError::Forbidden(
+                "tarefa fora da execução do lead".into(),
+            ));
+        }
+        task.delivery.get_or_insert_with(Default::default);
         entry.bind_project(&mut task)?;
         if let Some(base_ref) = task.requested_base_ref()
             && crate::runs::is_git_repo(&entry.spec.workdir)
@@ -3500,7 +3506,7 @@ impl SessionService {
             .as_ref()
             .and_then(|name| config.run.routes.get(name))
             .filter(|r| !r.disabled);
-        let mut planned = false;
+        let mut plan = None;
         let mut complex = false;
 
         let mut default_prompt: Option<String> = None;
@@ -3529,10 +3535,10 @@ impl SessionService {
                     return Err(SessionError::Forbidden(reason));
                 }
             }
-            planned = task_state
+            plan = task_state
                 .contract
                 .as_ref()
-                .is_some_and(|t| t.delivery.is_some());
+                .and_then(|t| t.delivery.clone());
             complex = task_state.contract.as_ref().is_some_and(|t| {
                 t.acceptance.len() >= 3 || t.checks.len() >= 3 || t.allowed_paths.len() >= 4
             });
@@ -3706,7 +3712,17 @@ impl SessionService {
             };
         let (created_worktree, base_commit) = created_worktree.unzip();
         // O checkout pode não conter o guia visto na pasta do operador.
-        if planned
+        if let Some(plan) = &plan
+            && let Err(err) = self
+                .verify_dependencies(&plan.depends_on, &worktree_path)
+                .await
+        {
+            if let Some(repo_root) = created_worktree.as_deref() {
+                remove_failed_worktree(repo_root, &worktree_path, &branch, &self.inner.hook_lock);
+            }
+            return Err(err);
+        }
+        if plan.is_some()
             && let Some(gap) = octryx_core::readiness::implementation(&worktree_path)
                 .into_iter()
                 .find(|c| c.estado == "bloqueado")
@@ -7316,7 +7332,7 @@ fn validate_base_ref_in_repo(repo_dir: &Path, base_ref: &str) -> Result<String, 
         .to_string())
 }
 
-fn git_is_ancestor(
+pub(crate) fn git_is_ancestor(
     repo_dir: &Path,
     ancestor: &str,
     descendant: &str,

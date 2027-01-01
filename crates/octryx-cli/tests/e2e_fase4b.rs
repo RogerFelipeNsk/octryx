@@ -218,7 +218,7 @@ fn linked_worktree_configured(
     let repo = base.join("main-repo");
     fs::create_dir_all(repo.join("src")).unwrap();
     run_git(&repo, &["init", "--quiet", "-b", "main"]);
-    fs::write(repo.join("README.md"), "fase4b e2e\n").unwrap();
+    fs::write(repo.join("README.md"), "fase4b e2e\n## Desenvolvimento\nEdite somente os arquivos do escopo autorizado.\ncargo test\n").unwrap();
     fs::write(repo.join("src/lib.rs"), "pub fn zero() -> i32 { 0 }\n").unwrap();
     run_git(&repo, &["add", "README.md", "src/lib.rs"]);
     for (rel, content) in extra_files {

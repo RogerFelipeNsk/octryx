@@ -1,0 +1,6 @@
+# Projeto de teste
+
+## Desenvolvimento
+
+Edite somente os arquivos do escopo autorizado.
+cargo test
