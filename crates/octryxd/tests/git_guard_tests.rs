@@ -401,7 +401,7 @@ env_allow = ["PATH", "ENV_DUMP"]
                         "id": tid,
                         "goal": "Testar encadeamento",
                         "acceptance": ["ok"],
-                        "allowed_paths": ["src/**"],
+                        "allowed_paths": [format!("src/{tid}/**")],
                     }
                 }),
             )

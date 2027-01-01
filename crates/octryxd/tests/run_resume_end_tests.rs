@@ -1378,9 +1378,10 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
         let stale=rpc.call(METHOD_RUN_END,serde_json::json!({"run_id":"run-lead-div","expected_paused_at":"2000-01-01T00:00:00Z"})).await;
         assert!(stale.get("error").is_some());
         // Durante a pausa, altera arquivos no worktree do worker externamente (K4).
+        let edited_guide = concat!(include_str!("fixtures/project-guide.txt"), "EDITADO_EXTERNAMENTE_NA_PAUSA\n");
         fs::write(
             worker_spawned.worktree.join("README.md"),
-            "EDITADO_EXTERNAMENTE_NA_PAUSA\n",
+            edited_guide,
         )
         .unwrap();
         fs::write(
@@ -1422,7 +1423,7 @@ env_allow = ["PATH", "WORKER_TOK_OUT", "WORKER_INPUT_LOG", "WORKER_AUTO_HANDOFF"
         // Nada foi sobrescrito no worktree.
         assert_eq!(
             fs::read_to_string(worker_spawned.worktree.join("README.md")).unwrap(),
-            "EDITADO_EXTERNAMENTE_NA_PAUSA\n"
+            edited_guide
         );
         assert_eq!(
             fs::read_to_string(worker_spawned.worktree.join("manual.txt")).unwrap(),

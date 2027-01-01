@@ -168,11 +168,20 @@ impl SessionService {
     }
     // Check the actual checkout, including a reused worktree. A branch may have
     // moved since the simulation, so approval alone cannot authorize a spawn.
-    pub(crate) async fn verify_dependencies(
+    pub(crate) async fn verify_delivery_checkout(
         &self,
         dependencies: &[octryx_core::TaskId],
         checkout: &std::path::Path,
     ) -> Result<(), SessionError> {
+        if let Some(gap) = octryx_core::readiness::implementation(checkout)
+            .into_iter()
+            .find(|c| c.estado == "bloqueado")
+        {
+            return Err(SessionError::Forbidden(format!(
+                "Worktree sem {}. {} Confira se a referência está no commit base.",
+                gap.item, gap.proximo
+            )));
+        }
         let core = CoreService::new(self.inner.bus.clone());
         for id in dependencies {
             let dep = core.get_task(id).await?;

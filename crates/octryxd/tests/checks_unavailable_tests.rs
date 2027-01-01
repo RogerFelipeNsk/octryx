@@ -337,7 +337,18 @@ async fn spawn_lead_and_worker(
 }
 
 async fn commit_and_submit(rpc: &mut RpcClient, worktree: &Path, worker_tok: &str, content: &str) {
-    fs::write(worktree.join("src/lib.rs"), content).unwrap();
+    submit_file(rpc, worktree, worker_tok, "src/lib.rs", content).await;
+}
+
+async fn submit_file(
+    rpc: &mut RpcClient,
+    worktree: &Path,
+    worker_tok: &str,
+    path: &str,
+    content: &str,
+) {
+    fs::write(worktree.join(path), content).unwrap();
+    git_in(worktree, &["add", path]);
     git_in(worktree, &["commit", "--quiet", "-am", "entrega"]);
     let commit = git_in(worktree, &["rev-parse", "HEAD"]);
     let sig = rpc
@@ -653,6 +664,7 @@ async fn real_check_failures_still_spend_round() {
             ("T-FAIL-MISSING", "comando_octryx_inexistente_xyz", false),
             ("T-FAIL-TIMEOUT", "sleep 5", true),
         ] {
+            let path = format!("src/{id}.rs");
             let created = rpc
                 .call(
                     METHOD_AGENT_TASK_CREATE,
@@ -662,7 +674,7 @@ async fn real_check_failures_still_spend_round() {
                             "id": id,
                             "goal": "Check que falha de verdade gasta rodada",
                             "acceptance": ["falha vira checks.failed"],
-                            "allowed_paths": ["src/**"],
+                            "allowed_paths": [path],
                             "checks": [check_cmd],
                         },
                     }),
@@ -686,10 +698,11 @@ async fn real_check_failures_still_spend_round() {
                 serde_json::from_value(spawn_resp["result"].clone()).unwrap();
             let worker_tok = wait_for_file(&tok_out).await;
 
-            commit_and_submit(
+            submit_file(
                 &mut rpc,
                 &spawned.worktree,
                 &worker_tok,
+                &path,
                 &format!("// {id}\n"),
             )
             .await;
@@ -852,7 +865,7 @@ async fn resume_after_checks_unavailable_reruns_checks_or_falls_back() {
                         "id": "T-RES-DIRTY",
                         "goal": "Retomada normal com worktree sujo",
                         "acceptance": ["cai em resumed"],
-                        "allowed_paths": ["src/**"],
+                        "allowed_paths": ["src/lib.rs"],
                         "checks": ["true"],
                     }
                 }),
@@ -920,7 +933,7 @@ async fn resume_after_checks_unavailable_reruns_checks_or_falls_back() {
                         "id": "T-RES-DEAD",
                         "goal": "Retomada normal com worker morto",
                         "acceptance": ["cai em resumed"],
-                        "allowed_paths": ["src/**"],
+                        "allowed_paths": ["src/dead.rs"],
                         "checks": ["true"],
                     }
                 }),
@@ -944,10 +957,11 @@ async fn resume_after_checks_unavailable_reruns_checks_or_falls_back() {
         let worker_tok_dead = wait_for_file(&tok_out).await;
 
         fs::remove_file(&fake_sandbox).unwrap();
-        commit_and_submit(
+        submit_file(
             &mut rpc,
             &spawned_dead.worktree,
             &worker_tok_dead,
+            "src/dead.rs",
             "pub fn v() -> i32 { 30 }\n",
         )
         .await;

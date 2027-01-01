@@ -1362,6 +1362,7 @@ impl SessionService {
         }
 
         let mut function_paths = None;
+        let mut worker_delivery = None;
         let mut should_start_assigned_task = false;
         let mut allowed_ref: Option<String> = None;
         let mut managed_hooks_dir: Option<PathBuf> = None;
@@ -1384,6 +1385,7 @@ impl SessionService {
                     }
                     function_paths = Some(contract.allowed_paths.clone());
                     prepare_worktree_task_files(&params.workdir, &contract)?;
+                    worker_delivery = contract.delivery;
                 }
                 if ts.status == TaskStatus::Assigned {
                     should_start_assigned_task = true;
@@ -1605,6 +1607,18 @@ impl SessionService {
                 let _ = cleanup(&plan, &spec);
                 let _ = fs::remove_dir_all(&session_dir);
                 return Err(SessionError::SpawnFailed(error));
+            }
+        }
+        // Filtros Git podem adiar o checkout até a preparação do sandbox.
+        // Valide a árvore efetiva antes de confiar nela ou iniciar o PTY.
+        if let Some(delivery) = worker_delivery {
+            let result = self
+                .verify_delivery_checkout(&delivery.depends_on, &params.workdir)
+                .await;
+            if let Err(error) = result {
+                let _ = cleanup(&plan, &spec);
+                let _ = fs::remove_dir_all(&session_dir);
+                return Err(error);
             }
         }
         let sanitized_args: Vec<String> = plan
@@ -3506,7 +3520,6 @@ impl SessionService {
             .as_ref()
             .and_then(|name| config.run.routes.get(name))
             .filter(|r| !r.disabled);
-        let mut plan = None;
         let mut complex = false;
 
         let mut default_prompt: Option<String> = None;
@@ -3535,10 +3548,6 @@ impl SessionService {
                     return Err(SessionError::Forbidden(reason));
                 }
             }
-            plan = task_state
-                .contract
-                .as_ref()
-                .and_then(|t| t.delivery.clone());
             complex = task_state.contract.as_ref().is_some_and(|t| {
                 t.acceptance.len() >= 3 || t.checks.len() >= 3 || t.allowed_paths.len() >= 4
             });
@@ -3711,31 +3720,6 @@ impl SessionService {
                 (new_path, new_branch, Some(created))
             };
         let (created_worktree, base_commit) = created_worktree.unzip();
-        // O checkout pode não conter o guia visto na pasta do operador.
-        if let Some(plan) = &plan
-            && let Err(err) = self
-                .verify_dependencies(&plan.depends_on, &worktree_path)
-                .await
-        {
-            if let Some(repo_root) = created_worktree.as_deref() {
-                remove_failed_worktree(repo_root, &worktree_path, &branch, &self.inner.hook_lock);
-            }
-            return Err(err);
-        }
-        if plan.is_some()
-            && let Some(gap) = octryx_core::readiness::implementation(&worktree_path)
-                .into_iter()
-                .find(|c| c.estado == "bloqueado")
-        {
-            if let Some(repo_root) = created_worktree.as_deref() {
-                remove_failed_worktree(repo_root, &worktree_path, &branch, &self.inner.hook_lock);
-            }
-            return Err(SessionError::Forbidden(format!(
-                "Worktree sem {}. {} Confira se a referência está no commit base.",
-                gap.item, gap.proximo
-            )));
-        }
-
         let (cols, rows) = lead_entry.pty.get().map_or((120, 40), |pty| pty.size());
         let spawn_params = SessionSpawnParams {
             profile,
