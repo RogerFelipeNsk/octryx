@@ -36,11 +36,11 @@ R01 a R03 estão na versão atual do board. Consulte a [retomada da 0.9](ondas/0
 | R07 | 0.11 | Plano, dependências, simulação e reservas | Duas tarefas compatíveis avançam e uma conflitante espera |
 | R08 | 0.11 | Worktrees, execução, eventos e fluxo clicável | Pausa e recuperação mantêm escopo, orçamento e trabalho |
 | R09 | 0.11 | Revisão, provas e entrega | Revisão independente detecta falha e exige nova evidência após correção |
-| R10 | [0.12 alpha](ondas/0.12.md) → 1.0 | Integração, privacidade e pilotos | Completar o [ensaio de aceite](13-roadmap.md) e registrar limites conhecidos |
+| R10 | [0.12](ondas/0.12.md) → 1.0 | Integração, privacidade e pilotos | Completar o [ensaio de aceite](13-roadmap.md) e registrar limites conhecidos |
 
 ## Ondas de validação antes da 1.0
 
-R10 acompanha o aceite completo. Os itens abaixo dividem as pendências em entregas revisáveis. A ordem segue a [revisão de escopo](13-roadmap.md). As versões das próximas ondas serão definidas depois da validação da 0.12 alpha.
+R10 acompanha o aceite completo. Os itens abaixo dividem as pendências em entregas revisáveis. A ordem segue a [revisão de escopo](13-roadmap.md). As versões das próximas ondas serão definidas depois da validação da 0.12.
 
 | ID | Foco | Evidência de saída |
 |---|---|---|

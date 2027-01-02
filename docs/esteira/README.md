@@ -1,6 +1,6 @@
 # Octryx · Plano da esteira de entrega
 
-**[0.12.0-alpha.1 · Pilotos, privacidade e limites do aceite](ondas/0.12.md)**
+**[0.12 · Pilotos, privacidade e limites do aceite](ondas/0.12.md)**
 
 A primeira entrega é o **Octryx Desktop 0.8**. O operador abre uma janela, entende o que está acontecendo em vários projetos e resolve uma pendência sem procurar o terminal certo. A primeira versão completa da esteira, **1.0**, deverá conduzir uma tarefa real do pedido ao aceite, inclusive depois de uma interrupção.
 
