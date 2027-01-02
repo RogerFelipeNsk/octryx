@@ -10,14 +10,41 @@ import tempfile
 import time
 
 
-def reply(connection, method, result):
+def receive(connection):
     connection.settimeout(5)
     with connection.makefile("rb") as reader:
-        request = json.loads(reader.readline())
+        return json.loads(reader.readline())
+
+
+def reply(connection, method, result, request=None):
+    request = request or receive(connection)
     if request["method"] != method:
         raise RuntimeError(f"Esperado {method}, recebido {request['method']}")
     response = dict(jsonrpc="2.0", id=request["id"], result=result)
     connection.sendall((json.dumps(response) + "\n").encode())
+
+
+def accept(server, method, runs):
+    """Entrega a próxima conexão com o método esperado.
+
+    A Esteira abre o app e consulta o plano e a pasta em conexões próprias.
+    """
+    while True:
+        connection = server.accept()[0]
+        request = receive(connection)
+        if request["method"] == method:
+            return connection, request
+        with connection:
+            run = request["params"].get("run_id")
+            extra = {
+                "run.delivery": dict(
+                    run=run, delivery_id=None, status="ACTIVE", nodes=[]
+                ),
+                "run.list": runs,
+            }
+            if request["method"] not in extra:
+                raise RuntimeError(f"Esperado {method}, recebido {request['method']}")
+            reply(connection, request["method"], extra[request["method"]], request)
 
 
 def smoke(binary):
@@ -32,22 +59,21 @@ def smoke(binary):
         app = subprocess.Popen([binary], env=dict(os.environ, OCTRYX_DATA_DIR=data))
         try:
             for status in ("ACTIVE", "PAUSED"):
-                with server.accept()[0] as stream:
-                    reply(stream, "events.subscribe", {"subscribed": True})
-                    with server.accept()[0] as conn:
-                        reply(
-                            conn,
-                            "run.list",
-                            [
-                                dict(
-                                    run_id="run-01",
-                                    status=status,
-                                    workdir="/demo/Octryx",
-                                    sessions=["lead"],
-                                    lead_session_id="lead",
-                                )
-                            ],
-                        )
+                runs = [
+                    dict(
+                        run_id="run-01",
+                        status=status,
+                        workdir="/demo/Octryx",
+                        sessions=["lead"],
+                        lead_session_id="lead",
+                    )
+                ]
+                stream, request = accept(server, "events.subscribe", runs)
+                with stream:
+                    reply(stream, "events.subscribe", {"subscribed": True}, request)
+                    conn, request = accept(server, "run.list", runs)
+                    with conn:
+                        reply(conn, "run.list", runs, request)
                         if status == "ACTIVE":
                             reply(
                                 conn,

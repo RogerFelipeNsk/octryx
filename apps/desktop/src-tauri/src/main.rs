@@ -19,6 +19,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 
 mod actions;
 mod board;
+mod evidence;
 mod intake;
 mod native;
 mod settings;
@@ -124,6 +125,9 @@ fn application<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<
             intake::board_action,
             intake::board_handoff,
             intake::delivery,
+            evidence::evidence,
+            evidence::activity,
+            evidence::attach_command,
             intake::prerequisites,
             intake::board_projects,
             actions::decide,

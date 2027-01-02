@@ -168,6 +168,7 @@ try {
   };
   const project = page.getByRole("combobox", { name: "Projeto" });
   await push();
+  await tab("Fila").click();
   await page.getByText("Nenhuma intervenção pendente").waitFor();
   assert.deepEqual(await cliCounts(), [0, 1, 32]);
   await totals([0, 1, 32]);

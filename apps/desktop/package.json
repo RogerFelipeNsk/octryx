@@ -7,7 +7,7 @@
     "build": "tsc --noEmit && vite build",
     "desktop": "npm run build && cargo run --locked --manifest-path src-tauri/Cargo.toml",
     "tauri": "tauri",
-    "test": "npm run build && node tests/board.mjs && node tests/decisions.mjs && node tests/operations.mjs && node tests/intake.mjs"
+    "test": "npm run build && node tests/board.mjs && node tests/decisions.mjs && node tests/operations.mjs && node tests/intake.mjs && node tests/flow.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

@@ -164,6 +164,37 @@ try {
             ],
           };
         }
+        if (name === "evidence")
+          return {
+            commit: "cafe123",
+            subject: "Somar a fatura",
+            files: [],
+            hidden_files: 0,
+            rounds: [
+              {
+                round: 2,
+                passed: true,
+                tests: [
+                  {
+                    command: "cargo test",
+                    ok: true,
+                    code: 0,
+                    ms: 900,
+                    timed_out: false,
+                    output: "saída de " + args.run,
+                  },
+                ],
+                outside: [],
+                sensitive: [],
+                review: {
+                  by: "auditor",
+                  approved: true,
+                  summary: "Soma conferida",
+                  items: [],
+                },
+              },
+            ],
+          };
         if (name === "board_handoff") {
           const input = args.input;
           if (
@@ -266,53 +297,64 @@ try {
   assert.equal(await page.evaluate(() => window.writes), 1);
   await button("Esteira").click();
   await page.setViewportSize({ width: 1440, height: 930 });
-  await page.getByText(/Revisão comprovada/).waitFor();
+  await page.getByText("1 na fila e 1 pronta para integrar").waitFor();
   await page.getByText(/50 tokens sem cache/).waitFor();
   await page.getByText(/0,125 créditos/).waitFor();
   await page.getByText("1/2 sessões com tokens").waitFor();
   await page.locator("main").evaluate((el) => (el.scrollTop = 0));
   if (process.env.OCTRYX_SCREENSHOT)
     await page.screenshot({ path: process.env.OCTRYX_SCREENSHOT });
-  await page.locator(".launch button").first().click();
+  await button("Nova tarefa").click();
   await page
     .getByRole("textbox", { name: "Título", exact: true })
     .fill("Preservar rascunho");
-  await page.locator(".launch button").nth(1).click();
+  await button("Repositório").click();
   await page.getByText("instruções do agente · bloqueado").waitFor();
   await page.evaluate(() => (window.fixed = true));
   await button("Validar novamente").click();
   await page.getByText("instruções do agente · verificado").waitFor();
-  await page.locator(".launch button").first().click();
+  await button("Nova tarefa").click();
   assert.equal(
     await page
       .getByRole("textbox", { name: "Título", exact: true })
       .inputValue(),
     "Preservar rascunho",
   );
-  await page.locator(".launch button").last().click();
+  await button("Fluxo").click();
   await page.locator("main").evaluate((el) => (el.scrollTop = 0));
   if (process.env.OCTRYX_SCREENSHOT)
     await page.screenshot({
       path: process.env.OCTRYX_SCREENSHOT.replace(".png", "-ready.png"),
     });
+  const arm = (id) => page.locator(`.arm[data-task="${id}"]`);
+  const stage = (zone) => page.locator(`.stage[data-zone="${zone}"]`);
   await button("Abrir entrega fatura-7").click();
-  await page.getByText(/Execução de origem · run-primeira/).waitFor();
+  await arm("T-7").locator(".box").click();
+  await page.getByText("Execução de origem: run-primeira, encerrada").waitFor();
+  await button("Todas as tarefas").click();
   await button("Só esta execução").click();
   await page.getByLabel("Consultar entrega por ID").fill("fatura-7");
   await button("Ver entrega").click();
-  await page.getByText(/Execução de origem · run-primeira/).waitFor();
+  await arm("T-7").locator(".box").click();
+  // A prova vem da execução que fez a tarefa, e não da que está aberta.
+  await stage("test").locator("rect").click();
+  await page.getByText("saída de run-primeira").waitFor();
+  await button("Todas as tarefas").click();
   await button("Só esta execução").click();
-  await button("Verificação").click();
-  await page.getByText("2 checks aprovados · cafe123").waitFor();
-  await button("Revisão").click();
-  await page.getByText("Revisão aprovada por auditor").waitFor();
-  await page.locator(".diagram").getByText("Exportar resumo").click();
-  await page.getByText("Reserva de T-9 · db:total").waitFor();
+  await arm("T-7").locator(".box").click();
+  await stage("test").locator("rect").click();
+  await page.getByText("saída de run-fixture").waitFor();
+  await stage("review").locator("rect").click();
+  await page.getByText("auditor aprovou").waitFor();
+  await button("Todas as tarefas").click();
   assert.equal(await page.locator(".diagram path").count(), 1);
-  await button("Entrega").click();
-  await page.getByText(/Entrega pendente/).waitFor();
+  await page.locator(".diagram").getByText("Exportar resumo").click();
+  await page.getByRole("heading", { name: "Reserva de T-9 · db:total" }).waitFor();
+  assert.equal(await stage("ready").getAttribute("role"), null);
+  await button("Todas as tarefas").click();
   await page.getByLabel("Buscar").fill("T-7");
   assert.equal(await page.locator(".diagram button").count(), 1);
+  assert.equal(await page.locator(".arm").count(), 1);
   console.log(
     "R07–R09 · Dependência, reserva e evidência da revisão selecionada.",
   );

@@ -100,13 +100,16 @@ pub(super) async fn delivery<R: tauri::Runtime>(
 ) -> Result<serde_json::Value, String> {
     let dir = actions::operator(&window).map_err(|_| "operação restrita")?;
     let mut client = connect(&dir).await.map_err(|_| "daemon indisponível")?;
-    timeout(
+    let plan = timeout(
         LIMIT,
         octryx_client::delivery_plan(&mut client, &run, delivery_id.as_deref()),
     )
     .await
     .map_err(|_| "tempo excedido")?
-    .map_err(|_| "Não foi possível carregar a entrega".into())
+    .map_err(|_| "Não foi possível carregar a entrega")?;
+    // Sem resposta do Git, a tela mostra o plano e diz que a integração não foi verificada.
+    let marked = timeout(LIMIT, evidence::mark_integrated(&mut client, plan.clone())).await;
+    Ok(marked.ok().flatten().unwrap_or(plan))
 }
 
 #[cfg(test)]
