@@ -1485,15 +1485,9 @@ esac
         }
     }
 
-    #[tokio::test]
-    async fn resume_harness_id_is_rejected_before_daemon_connection() {
-        let err = run(
-            Some(PathBuf::from("/tmp/octryx-resume-test")),
-            vec!["claude".into(), "--resume".into(), "session-abc".into()],
-            false,
-        )
-        .await
-        .unwrap_err();
+    #[test]
+    fn validate_resume_id_rejects_harness_session_id() {
+        let err = validate_resume_id("claude", "session-abc").unwrap_err();
         let message = format!("{err:#}");
         assert!(
             message.contains("'session-abc' não é id de run do Octryx (run-…)"),

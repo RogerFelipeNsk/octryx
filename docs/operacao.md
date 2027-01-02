@@ -88,7 +88,7 @@ octryx doctor runtime
 octryx --json doctor --no-harness-exec runtime
 ```
 
-Ao sair do lead, o Octryx mostra o comando `octryx continue` daquela execução. Reabrir pelo ID de conversa do cliente, como em `octryx agy --conversation=ID` ou `octryx claude --resume ID`, retoma a execução desta pasta que é dona da conversa, em vez de criar outra. Se ela já estiver ativa, o Octryx indica `octryx attach`. Para ignorar essa conferência, coloque a opção depois de `--`.
+Ao sair do lead, o Octryx mostra o comando `octryx continue` daquela execução. Reabrir pelo ID de conversa do cliente, como em `octryx agy --conversation=ID` ou `octryx claude --resume ID`, retoma a execução desta pasta que é dona da conversa, em vez de criar outra. Se ela já estiver ativa, o Octryx indica `octryx attach`. Com `--resume` e um ID sem execução correspondente nesta pasta, o Octryx recusa em vez de abrir uma nova. Para ignorar essa conferência, coloque a opção depois de `--`.
 
 Se houver várias runs, escolha pelo número no terminal ou informe o ID antes de `--with`. Sem terminal, o ID é obrigatório nesse caso. Uma run ativa com o mesmo perfil e sem opções abre o lead existente. Durante a pausa ou retomada, o cliente acompanha a transição. Trocar de perfil ou fornecer opções em uma run ativa solicita uma pausa e reinicia a equipe pelo checkpoint. Se o novo cliente falhar, consulte o estado antes de repetir.
 

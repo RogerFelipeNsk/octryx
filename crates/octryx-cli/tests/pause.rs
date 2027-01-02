@@ -806,6 +806,67 @@ fn launcher_conversation_id_without_a_matching_run_opens_a_new_one() {
 }
 
 #[test]
+fn launcher_resume_unknown_conversation_id_is_rejected() {
+    let other = TempDir::new().unwrap();
+    for (case, args, id) in [
+        (
+            "desconhecida",
+            vec!["--resume", "session-abc"],
+            "session-abc",
+        ),
+        ("desconhecida =", vec!["--resume=conv-9"], "conv-9"),
+        ("encerrada", vec!["--resume", "conv-ended"], "conv-ended"),
+        ("outra pasta", vec!["--resume", "conv-far"], "conv-far"),
+    ] {
+        let cwd = TempDir::new().unwrap();
+        let path = cwd.path().canonicalize().unwrap();
+        let far = other.path().canonicalize().unwrap();
+        let daemon = FakeDaemon::start(move |method, _| match method {
+            METHOD_RUN_LIST => json!([
+                conversation_run("run-one", "PAUSED", &path, "2026-11-20T15:00:00Z", "conv-1"),
+                conversation_run(
+                    "run-end",
+                    "ENDED",
+                    &path,
+                    "2026-11-20T15:00:00Z",
+                    "conv-ended"
+                ),
+                conversation_run(
+                    "run-far",
+                    "PAUSED",
+                    &far,
+                    "2026-11-20T15:00:00Z",
+                    "conv-far"
+                ),
+            ]),
+            "session.list" => json!([]),
+            _ => json!({}),
+        });
+        let mut all = vec!["claude"];
+        all.extend(&args);
+        let out = run_octryx_in(daemon.data_dir(), &all, Some(cwd.path()));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{case}: {err}");
+        assert!(
+            err.contains(&format!("'{id}' não é id de run do Octryx (run-…)")),
+            "{case}: {err}"
+        );
+        assert!(err.contains("Veja `octryx runs`"), "{case}: {err}");
+        assert!(
+            err.contains(&format!("`claude --resume {id}`")),
+            "{case}: {err}"
+        );
+        assert!(
+            !daemon
+                .calls()
+                .iter()
+                .any(|(m, _)| m == METHOD_RUN_RESUME || m == "session.spawn"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn lead_exit_shows_how_to_continue_unless_the_run_ended() {
     for (status, shown) in [("PAUSING", true), ("PAUSED", true), ("ENDED", false)] {
         let cwd = TempDir::new().unwrap();
