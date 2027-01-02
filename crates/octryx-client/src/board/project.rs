@@ -2,7 +2,7 @@
 use super::digest;
 use octryx_core::project::{
     BindingStatus, ProjectError, ProjectRegistry, authorize_project, is_managed_worktree,
-    read_project_id, resolve_project,
+    read_project_id, registry_path, resolve_project,
 };
 use std::{
     fs,
@@ -37,9 +37,18 @@ fn confirmed(dir: &Path, data: &Path) -> Result<Option<(String, Vec<PathBuf>)>, 
         return Ok((found.status == BindingStatus::Linked).then_some((found.id, found.linked_dirs)));
     }
     let registry = ProjectRegistry::load(data)?;
-    Ok(registry
-        .project_for_dir(dir)
-        .map(|id| (id.to_owned(), registry.linked_dirs(id).to_vec())))
+    let mut ids = registry.projects_for_dir(dir);
+    match (ids.next(), ids.next()) {
+        (None, _) => Ok(None),
+        (Some(id), None) => Ok(Some((id.to_owned(), registry.linked_dirs(id).to_vec()))),
+        (Some(_), Some(_)) => Err(ProjectError::InvalidRegistry {
+            path: registry_path(data),
+            reason: format!(
+                "a pasta '{}' está vinculada a mais de um projeto; abra uma branch que tenha octryx/projeto.toml",
+                dir.display()
+            ),
+        }),
+    }
 }
 
 /// Outras pastas do mesmo ID. Só sai quem hoje declara outro projeto.

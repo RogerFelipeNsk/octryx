@@ -1026,12 +1026,40 @@ mod tests {
         let reg = data.join("projects.json");
         let bom = std::fs::read(&reg).unwrap();
         std::fs::write(&reg, "{quebrado").unwrap();
-        assert!(titulo().is_err());
+        let erro = titulo().unwrap_err().to_string();
+        assert!(
+            erro.contains("não foi possível conferir o vínculo"),
+            "{erro}"
+        );
+        assert!(erro.contains("projects.json"), "{erro}");
+        let b = b.canonicalize().unwrap();
+        assert!(!project::state_path(&b, &data, "local").exists());
         assert!(
             run_unchecked(&a, &data, local_req(None, Action::Show)).unwrap()["aviso"].is_string()
         );
         std::fs::write(&reg, bom).unwrap();
         assert_eq!(titulo().unwrap(), "De A");
+    }
+
+    #[test]
+    fn board_folder_linked_to_two_projects_reports_it_instead_of_opening_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (a, b) = (tmp.path().join("clone-a"), tmp.path().join("clone-b"));
+        init_project(&a, Some("proj-x"));
+        init_project(&b, Some("proj-x"));
+        save_draft(&a, &data, None, "De A");
+        octryx_core::project::bind_project_confirmed(&b, &data).unwrap();
+        let show = || run_unchecked(&b, &data, local_req(None, Action::Show));
+        // B passa por uma branch com um ID novo, que é vinculado sozinho.
+        std::fs::write(b.join("octryx/projeto.toml"), "id = \"proj-novo\"\n").unwrap();
+        show().unwrap();
+        std::fs::remove_file(b.join("octryx/projeto.toml")).unwrap();
+        let erro = show().unwrap_err().to_string();
+        assert!(erro.contains("mais de um projeto"), "{erro}");
+        std::fs::write(b.join("octryx/projeto.toml"), "id = \"proj-x\"\n").unwrap();
+        assert_eq!(show().unwrap()["drafts"][0]["fields"]["title"], "De A");
     }
 
     #[test]

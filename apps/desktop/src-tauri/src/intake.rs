@@ -22,6 +22,15 @@ pub(super) async fn board_action<R: tauri::Runtime>(
     .map_err(|_| "falha ao executar a operação".to_string())?
 }
 
+/// Com o registro de vínculos ilegível, a pasta vinculada some da lista. Mostra a causa.
+fn unknown_reason(dir: &Path, fallback: &str) -> String {
+    octryx_core::project::ProjectRegistry::load(dir)
+        .err()
+        .map_or(fallback.to_string(), |err| {
+            format!("não foi possível conferir o vínculo do projeto: {err}")
+        })
+}
+
 async fn validate_project(dir: &Path, folder: &Path) -> Result<(), String> {
     let known = board::projects(dir)
         .map_err(|_| "base indisponível")?
@@ -30,13 +39,13 @@ async fn validate_project(dir: &Path, folder: &Path) -> Result<(), String> {
     if !known {
         let mut client = connect(dir)
             .await
-            .map_err(|_| "abra o projeto na CLI com octryx board listar")?;
+            .map_err(|_| unknown_reason(dir, "abra o projeto na CLI com octryx board listar"))?;
         let runs = timeout(LIMIT, list_runs(&mut client))
             .await
             .map_err(|_| "tempo excedido")?
             .map_err(|_| "projeto indisponível")?;
         if !runs.iter().any(|r| r.workdir == folder) {
-            return Err("projeto desconhecido".into());
+            return Err(unknown_reason(dir, "projeto desconhecido"));
         }
     }
     if folder.canonicalize().ok().as_deref() != Some(folder) {
@@ -98,4 +107,22 @@ pub(super) async fn delivery<R: tauri::Runtime>(
     .await
     .map_err(|_| "tempo excedido")?
     .map_err(|_| "Não foi possível carregar a entrega".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_folder_reports_an_unreadable_link_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            unknown_reason(tmp.path(), "projeto desconhecido"),
+            "projeto desconhecido"
+        );
+        std::fs::write(tmp.path().join("projects.json"), "{quebrado").unwrap();
+        let erro = unknown_reason(tmp.path(), "projeto desconhecido");
+        assert!(erro.contains("conferir o vínculo"), "{erro}");
+        assert!(erro.contains("projects.json"), "{erro}");
+    }
 }
