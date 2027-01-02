@@ -347,7 +347,8 @@ pub(crate) fn launcher_help(profile: &str) -> String {
 Uso: octryx [--no-sandbox] {profile} [--resume [run]] [--no-sandbox] [-- args do harness…]\n\
 \n\
 Opções do launcher:\n\
-  --resume [run], --resume=<run>  retoma um run pausado (sem id, o mais recente desta pasta)\n\
+  --resume [id], --resume=<id>    retoma um run pausado, pelo id do run ou da conversa\n\
+                                  do cliente (sem id, o mais recente desta pasta)\n\
 {login}  --no-sandbox                    abre o lead sem o sandbox do sistema\n\
   -h, --help                      mostra esta ajuda e sai\n\
 \n\
@@ -426,6 +427,55 @@ fn validate_resume_id(profile: &str, id: &str) -> Result<RunId> {
         );
     }
     RunId::new(id.to_string()).with_context(|| format!("id de run inválido: {id}"))
+}
+
+/// Separa o ID de conversa do cliente (`--conversation`, `-r` ou `resume`) dos outros argumentos.
+/// O que vem depois de `--` não é interpretado.
+fn take_conversation(args: &[String]) -> Option<(String, Vec<String>)> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    for (i, arg) in args[..end].iter().enumerate() {
+        let (id, used) = if let Some(id) = arg.strip_prefix("--conversation=") {
+            (id, 1)
+        } else if matches!(arg.as_str(), "--conversation" | "-r" | "resume") && i + 1 < end {
+            (args[i + 1].as_str(), 2)
+        } else {
+            continue;
+        };
+        let mut rest = args.to_vec();
+        rest.drain(i..i + used);
+        return Some((id.to_string(), rest));
+    }
+    None
+}
+
+/// Run não encerrada desta pasta cujo lead é dono da conversa. Uma run viva vem antes das
+/// pausadas, para a mesma conversa não abrir duas vezes. Entre pausadas, vale a mais recente.
+async fn run_for_conversation(
+    control: &mut ControlClient,
+    cwd: &Path,
+    conversation: &str,
+) -> Result<Option<RunId>> {
+    let sessions = list_sessions(control).await?;
+    Ok(list_runs(control)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            same_workdir(&r.workdir, cwd)
+                && !matches!(r.status, RunStatus::Ending | RunStatus::Ended)
+        })
+        .filter(|r| {
+            let saved = r.manifest.as_ref().map(|m| &m.lead.native_session_id);
+            let live = sessions
+                .iter()
+                .find(|s| s.session_id == r.lead_session_id)
+                .map(|s| &s.native_session_id);
+            [saved, live]
+                .into_iter()
+                .flatten()
+                .any(|id| id.as_deref() == Some(conversation))
+        })
+        .max_by_key(|r| (r.status != RunStatus::Paused, paused_at(r)))
+        .map(|r| r.run_id))
 }
 
 fn paused_at(run: &RunInfo) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -643,9 +693,15 @@ pub async fn run(
             );
         }
     }
-    let resume_run = resume_run
-        .map(|id| validate_resume_id(profile, &id))
-        .transpose()?;
+    // `--resume ID` aceita a run ou a conversa do cliente.
+    let (conversation, lead_args) = match &resume_run {
+        Some(id) if !renew && !id.starts_with("run-") => (Some(id.clone()), extra_args.clone()),
+        None if !resume => match take_conversation(&extra_args) {
+            Some((id, rest)) => (Some(id), rest),
+            None => (None, extra_args.clone()),
+        },
+        _ => (None, extra_args.clone()),
+    };
     let workdir = std::env::current_dir().context("falha ao obter diretório atual")?;
     let workspace =
         octryx_core::workspace::Workspace::configured(&workdir).map_err(anyhow::Error::msg)?;
@@ -661,7 +717,22 @@ pub async fn run(
 
     let mut control = ControlClient::connect(&data_dir).await?;
     let (cols, rows) = term::size();
-    if resume {
+    let found = match &conversation {
+        Some(id) => run_for_conversation(&mut control, &workdir, id).await?,
+        None => None,
+    };
+    if let Some(run_id) = &found {
+        eprintln!(
+            "Esta conversa pertence à run {run_id}. Retomando a mesma run, com as tasks dela."
+        );
+    }
+    let resume_run = match &found {
+        Some(id) => Some(id.clone()),
+        None => resume_run
+            .map(|id| validate_resume_id(profile, &id))
+            .transpose()?,
+    };
+    if resume || found.is_some() {
         let run_id = match resume_run {
             Some(id) => {
                 if workspace.is_some()
@@ -692,9 +763,10 @@ pub async fn run(
         }
         let params = RunResumeParams {
             expected_paused_at: None,
-            lead_args: extra_args,
+            lead_args,
             run_id,
-            lead_profile: Some(profile.to_string()),
+            // A conversa só volta com o perfil gravado na run.
+            lead_profile: found.is_none().then(|| profile.to_string()),
             env: std::env::vars().collect(),
             cols,
             rows,
@@ -722,6 +794,10 @@ pub async fn run(
             &mut control,
             resumed.lead_session_id,
             resumed.run_id,
+            &continue_options(
+                found.is_none().then_some(profile.as_str()),
+                &params.lead_args,
+            ),
         )
         .await
     } else {
@@ -751,7 +827,50 @@ pub async fn run(
             eprintln!("aviso: {warning}");
         }
         let run_id = run_id_for_lead(&spawned.session_id)?;
-        mux(&data_dir, &mut control, spawned.session_id, run_id).await
+        let options = continue_options(Some(profile), &params.extra_args);
+        mux(
+            &data_dir,
+            &mut control,
+            spawned.session_id,
+            run_id,
+            &options,
+        )
+        .await
+    }
+}
+
+/// Opções para repetir em `octryx continue`. Só as de permissão: um pedido inicial não pode
+/// ser enviado de novo.
+pub(crate) fn continue_options(profile: Option<&str>, args: &[String]) -> String {
+    let flags: Vec<&str> = args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .map(String::as_str)
+        .filter(|a| matches!(*a, "--yolo" | "--dangerously-skip-permissions"))
+        .collect();
+    match profile {
+        Some(profile) if !flags.is_empty() => format!(" --with {profile} {}", flags.join(" ")),
+        _ => String::new(),
+    }
+}
+
+/// Depois que o lead sai, mostra como voltar para a mesma run. Silencioso se ela foi encerrada.
+async fn print_continue(control: &mut ControlClient, run_id: &RunId, options: &str) {
+    let Ok(run) = control
+        .call(
+            octryx_core::api::METHOD_RUN_GET,
+            serde_json::json!({"run_id":run_id}),
+        )
+        .await
+    else {
+        return;
+    };
+    if serde_json::from_value::<RunStatus>(run["status"].clone())
+        .is_ok_and(|s| !matches!(s, RunStatus::Ending | RunStatus::Ended))
+    {
+        eprintln!(
+            "Para voltar a esta run, com as tasks dela:\n  octryx continue {run_id}{options}"
+        );
     }
 }
 
@@ -760,6 +879,7 @@ pub(crate) async fn mux(
     control: &mut ControlClient,
     lead_id: SessionId,
     run_id: RunId,
+    options: &str,
 ) -> Result<()> {
     let mut current = lead_id.clone();
     let mut prefix = PrefixMachine::new(load_prefix_byte());
@@ -993,18 +1113,14 @@ pub(crate) async fn mux(
                 MuxEnd::Detached => return Ok(()),
                 MuxEnd::Paused => {
                     writeln_paused(&run_id)?;
+                    print_continue(control, &run_id, options).await;
                     return Ok(());
                 }
-                MuxEnd::LeadExited(Some(code)) => {
-                    writeln_exit(&lead_id, Some(code))?;
-                    if code != 0 {
-                        std::process::exit(code);
-                    }
-                    return Ok(());
-                }
-                MuxEnd::LeadExited(None) => {
-                    writeln_exit(&lead_id, None)?;
-                    return Ok(());
+                MuxEnd::LeadExited(code) => {
+                    writeln_exit(&lead_id, code)?;
+                    print_continue(control, &run_id, options).await;
+                    // A leitura pendente do teclado prenderia o processo até a próxima tecla.
+                    std::process::exit(code.unwrap_or(0));
                 }
             }
         }
@@ -1369,15 +1485,9 @@ esac
         }
     }
 
-    #[tokio::test]
-    async fn resume_harness_id_is_rejected_before_daemon_connection() {
-        let err = run(
-            Some(PathBuf::from("/tmp/octryx-resume-test")),
-            vec!["claude".into(), "--resume".into(), "session-abc".into()],
-            false,
-        )
-        .await
-        .unwrap_err();
+    #[test]
+    fn validate_resume_id_rejects_harness_session_id() {
+        let err = validate_resume_id("claude", "session-abc").unwrap_err();
         let message = format!("{err:#}");
         assert!(
             message.contains("'session-abc' não é id de run do Octryx (run-…)"),
