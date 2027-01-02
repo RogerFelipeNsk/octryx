@@ -7,9 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-01
+
 ### Fixed
 
-- Redesign the Desktop delivery view: the lead is an octopus, each arm is a task and each sucker is a stage. Open a task to see live activity, the run timeline, checks and review, answer approvals, and see which project or run is waiting for you.
 - Resume the owning run when a lead is reopened with the client's conversation ID (`--conversation`, `--resume` or `resume`) instead of silently creating another run. On exit, print the `octryx continue` command and return to the shell without waiting for a key press.
 - Require project readiness for lead-created tasks and verify approved dependencies against the worker checkout.
 - Require operator-supplied checks for board delegation and prevent empty results from counting as evidence.
@@ -28,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Redesign the Desktop delivery view: the lead is an octopus, each arm is a task and each sucker is a stage. Open a task to see live activity, the run timeline, checks and review, answer approvals, and see which project or run is waiting for you.
 - Disable raw terminal logging (`pty.raw.log`) by default. Opt in only via global `[daemon] raw_pty_log = true` or `OCTRYX_RAW_PTY_LOG`; project `octryx.toml` cannot enable it. Pre-existing raw logs stay on disk.
 - Update thiserror, uuid, tokio, ureq, toml_edit and the pinned installer used by the audit workflow.
 
@@ -362,7 +364,8 @@ This release includes the changes from the untagged 0.1.6 and 0.1.7 builds liste
 - OS sandbox for workers, review and checks using Seatbelt on macOS and Landlock (ABI 2+) on Linux.
 - Prebuilt release binaries for macOS (`aarch64`, `x86_64`) and Linux (`x86_64`, `aarch64`, glibc 2.36+), installer script (`scripts/install.sh`) and CI workflows.
 
-[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/RogerFelipeNsk/octryx/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.7.0...v0.11.0
 [0.7.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/RogerFelipeNsk/octryx/compare/v0.5.0...v0.6.0

@@ -42,13 +42,13 @@ Se um runner ficar indisponível, verifique a causa em Actions. Para repetir ape
 
 ## Verificar uma versão publicada
 
-Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa uma pasta temporária, o GitHub CLI autenticado e a versão 0.11.0. A troca de diretório acontece em um subshell.
+Execute na raiz do clone com a tag anotada disponível localmente. O exemplo usa uma pasta temporária, o GitHub CLI autenticado e a versão 0.12.0. A troca de diretório acontece em um subshell.
 
 ```sh
 (
   set -eu
   repo=RogerFelipeNsk/octryx
-  tag=v0.11.0
+  tag=v0.12.0
   sha=$(git rev-parse "$tag^{commit}")
   tmp=$(mktemp -d)
   gh release download "$tag" -R "$repo" --dir "$tmp"

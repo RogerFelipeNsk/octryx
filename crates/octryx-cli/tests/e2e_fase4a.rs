@@ -70,23 +70,29 @@ fn octryx_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_octryx"))
 }
 
+/// Compila o daemon uma vez por processo. No macOS, cada `cargo build` copia o binário de novo,
+/// e um teste paralelo podia iniciá-lo no meio da troca.
 fn octryxd_bin() -> PathBuf {
-    let sibling = octryx_bin().with_file_name("octryxd");
-    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("workspace");
-    let out = Command::new(env!("CARGO"))
-        .current_dir(&workspace)
-        .args(["build", "-p", "octryxd", "--bin", "octryxd"])
-        .output()
-        .expect("cargo build octryxd");
-    assert!(
-        out.status.success(),
-        "cargo build -p octryxd falhou: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    sibling
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let sibling = octryx_bin().with_file_name("octryxd");
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("workspace");
+        let out = Command::new(env!("CARGO"))
+            .current_dir(&workspace)
+            .args(["build", "-p", "octryxd", "--bin", "octryxd"])
+            .output()
+            .expect("cargo build octryxd");
+        assert!(
+            out.status.success(),
+            "cargo build -p octryxd falhou: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        sibling
+    })
+    .clone()
 }
 
 fn run_octryx(data_dir: &Path, cwd: &Path, args: &[&str]) -> std::process::Output {

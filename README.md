@@ -32,7 +32,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 
 ---
 
-**0.12.0-alpha.1 preview** — [Run the two-project acceptance tests](docs/esteira/ondas/0.12.md) and review project ID linking (`octryx projeto`), cross-clone delivery and board sharing, usage reporting, `pty.raw.log` disabled by default, disk usage with simulated cleanup, optional local draft encryption and board cache expiry.
+**0.12** — [Run the two-project acceptance tests](docs/esteira/ondas/0.12.md) and review project ID linking (`octryx projeto`), cross-clone delivery and board sharing, usage reporting, `pty.raw.log` disabled by default, disk usage with simulated cleanup, optional local draft encryption and board cache expiry.
 
 **0.11 Desktop** — Inspect dependencies, exclusive resources, worktrees and revision-bound review evidence from the Desktop or `octryx task plano RUN_ID`. See `docs/esteira/ondas/0.11.md`.
 
@@ -137,7 +137,7 @@ octryx --version
 octryxd --version
 ```
 
-The example assumes `command -v octryx` points to the executable in a writable directory. Keep the binaries together. To pin a release, add `OCTRYX_VERSION=0.11.0` alongside `OCTRYX_INSTALL_DIR`. The next lead launch starts the daemon. Check its version with `octryx status`.
+The example assumes `command -v octryx` points to the executable in a writable directory. Keep the binaries together. To pin a release, add `OCTRYX_VERSION=0.12.0` alongside `OCTRYX_INSTALL_DIR`. The next lead launch starts the daemon. Check its version with `octryx status`.
 
 The installer checks the downloaded checksum. For GitHub build attestations and manual package verification, see the [release guide](docs/releasing.md). macOS packages are not notarized.
 

@@ -6,14 +6,14 @@
 | 0.9 | Preparar um projeto com o orquestrador | Detectar uma lacuna, corrigir e revalidar somente o necessário | Diagnóstico falso e excesso de contexto |
 | 0.10 | Trazer e refinar uma tarefa local ou de um board via conector | Barrar card incompleto, completar critérios e reconciliar alteração externa | Permissões, conflitos e custo de sincronização |
 | [0.11](ondas/0.11.md) | Acompanhar uma entrega no grafo | Isolar alterações, coordenar duas tarefas, revisar e ligar provas à revisão | Concorrência e recuperação |
-| [0.12 alpha](ondas/0.12.md) | Validar a integração em ambiente de teste | Impedir prova vazia e conferir o checkout após uma pausa | Falso aceite |
+| [0.12](ondas/0.12.md) | Validar a integração em ambiente de teste | Impedir prova vazia e conferir o checkout após uma pausa | Falso aceite |
 | 1.0 | Concluir a jornada em projetos reais | Repetir a jornada abaixo no Octryx e em outro projeto | Lacunas entre componentes |
 
 Priorizar o que desbloqueia a próxima demonstração, reduz risco de perda ou evita operação repetitiva. Avaliar esforço e custo de manter testes antes de promover melhorias opcionais. Cada onda termina com uma versão demonstrável, instruções de uso, evidência de teste e lista de limitações. Dependências de segurança entram antes da capacidade que exige a proteção. Uma onda com falha crítica volta para correção.
 
 ## Revisão de escopo após a 0.11
 
-As versões 0.8 a 0.10 descrevem ondas de desenvolvimento incluídas na publicação 0.11. A [matriz da 0.12 alpha](ondas/0.12.md) registra ensaios automatizados. A lista de aceite real continua em aberto. As etapas abaixo são uma proposta de ordem de entrega para as [decisões da entrevista](02-decisoes-de-produto.md). Adiar uma decisão exige revisão explícita do plano.
+As versões 0.8 a 0.10 descrevem ondas de desenvolvimento incluídas na publicação 0.11. A [matriz da 0.12](ondas/0.12.md) registra ensaios automatizados. A lista de aceite real continua em aberto. As etapas abaixo são uma proposta de ordem de entrega para as [decisões da entrevista](02-decisoes-de-produto.md). Adiar uma decisão exige revisão explícita do plano.
 
 | Ordem | Entrega | Critério de saída |
 | --- | --- | --- |
