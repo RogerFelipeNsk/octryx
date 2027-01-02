@@ -389,6 +389,8 @@ A run can stop in the middle of a round without losing the worktree or pending i
 | Resume | `octryx claude --resume` (latest paused run in this directory) or `octryx claude --resume run-sess-lead` |
 | End | `octryx end run-sess-lead`, lead slash `/end`, or MCP `end_run` |
 
+Reopening with the client's own conversation ID (for example `octryx agy --conversation=ID` or `octryx claude --resume ID`) resumes the run that owns that conversation in this directory. If that run is already active, Octryx points to `octryx attach` instead of opening the conversation twice. Put the option after `--` to skip this check. When the lead exits, Octryx prints the `octryx continue` command for that run.
+
 From the project directory, run `octryx continue` to attach to the live lead or resume a paused run. Pick a run interactively if several match, or specify its ID before `--with`.
 
 ```sh

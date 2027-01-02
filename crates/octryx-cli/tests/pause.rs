@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use octryx_core::api::{METHOD_RUN_END, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME};
+use octryx_core::api::{
+    AttachFrame, METHOD_RUN_END, METHOD_RUN_LIST, METHOD_RUN_PAUSE, METHOD_RUN_RESUME,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
@@ -135,6 +137,23 @@ async fn handle_conn(
             return;
         }
         let _ = writer.flush().await;
+        // Fim do PTY: a sessão acabou e o daemon fecha a conexão.
+        if result["test_hangup"] == true {
+            let mut seen = Vec::new();
+            loop {
+                match AttachFrame::decode(&seen) {
+                    Ok(Some((AttachFrame::Focus, _))) | Err(_) => return,
+                    Ok(Some((_, used))) => {
+                        seen.drain(..used);
+                    }
+                    Ok(None) => {
+                        if reader.read_buf(&mut seen).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -636,6 +655,195 @@ fn continue_attaches_or_refuses_ambiguity_without_pausing() {
             .iter()
             .any(|(m, _)| m == METHOD_RUN_PAUSE || m == METHOD_RUN_RESUME)
     );
+}
+
+fn conversation_run(id: &str, status: &str, cwd: &Path, at: &str, conversation: &str) -> Value {
+    let mut run = run_json(id, status, cwd, Some(at));
+    run["manifest"]["lead"]["native_session_id"] = json!(conversation);
+    run["manifest"]["lead"]["profile"] = json!("agy");
+    run
+}
+
+fn spawn_result() -> Value {
+    json!({"session_id": "sess-lead", "pid": 7, "native_session_id": null, "warnings": []})
+}
+
+#[test]
+fn launcher_conversation_id_resumes_the_newest_paused_run() {
+    for (profile, args) in [
+        ("agy", vec!["--yolo", "--conversation=conv-1"]),
+        ("agy", vec!["--yolo", "--conversation", "conv-1"]),
+        ("agy", vec!["--yolo", "-r", "conv-1"]),
+        ("agy", vec!["--yolo", "--resume", "conv-1"]),
+        ("claude", vec!["--yolo", "--resume=conv-1"]),
+        ("codex", vec!["--yolo", "resume", "conv-1"]),
+    ] {
+        let cwd = TempDir::new().unwrap();
+        let path = cwd.path().canonicalize().unwrap();
+        let daemon = FakeDaemon::start(move |method, params| match method {
+            METHOD_RUN_LIST => json!([
+                conversation_run("run-old", "PAUSED", &path, "2026-11-20T15:00:00Z", "conv-1"),
+                conversation_run("run-new", "PAUSED", &path, "2026-11-20T16:00:00Z", "conv-1"),
+                conversation_run(
+                    "run-other",
+                    "PAUSED",
+                    &path,
+                    "2026-11-20T17:00:00Z",
+                    "conv-2"
+                ),
+            ]),
+            "session.list" => json!([]),
+            "run.get" => json!({"status": "PAUSED"}),
+            METHOD_RUN_RESUME => resume_result(params["run_id"].as_str().unwrap()),
+            "session.attach" => sample_session("sess-lead-new"),
+            _ => json!({}),
+        });
+        let mut all = vec![profile];
+        all.extend(&args);
+        let out = run_octryx_in(daemon.data_dir(), &all, Some(cwd.path()));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        assert!(err.contains("run-new"), "{args:?}: {err}");
+        let calls = daemon.calls();
+        assert!(!calls.iter().any(|(m, _)| m == "session.spawn"), "{args:?}");
+        let resume = &calls
+            .iter()
+            .find(|(m, _)| m == METHOD_RUN_RESUME)
+            .expect("run.resume")
+            .1;
+        assert_eq!(resume["run_id"], "run-new", "{args:?}");
+        assert_eq!(resume["lead_args"], json!(["--yolo"]), "{args:?}");
+        // O perfil gravado na run é o que recupera a conversa.
+        assert!(resume["lead_profile"].is_null(), "{args:?}");
+    }
+}
+
+#[test]
+fn launcher_conversation_id_refuses_a_conversation_already_open() {
+    let cwd = TempDir::new().unwrap();
+    let path = cwd.path().canonicalize().unwrap();
+    let daemon = FakeDaemon::start(move |method, _| match method {
+        METHOD_RUN_LIST => json!([
+            conversation_run("run-old", "PAUSED", &path, "2026-11-20T15:00:00Z", "conv-1"),
+            run_json("run-live", "ACTIVE", &path, None),
+        ]),
+        "session.list" => {
+            let mut lead = sample_session("sess-lead");
+            lead["native_session_id"] = json!("conv-1");
+            json!([lead])
+        }
+        "run.get" => json!({"status": "ACTIVE"}),
+        _ => json!({}),
+    });
+    let out = run_octryx_in(
+        daemon.data_dir(),
+        &["agy", "--conversation=conv-1"],
+        Some(cwd.path()),
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("octryx attach --run run-live"), "{err}");
+    assert!(
+        !daemon
+            .calls()
+            .iter()
+            .any(|(m, _)| m == METHOD_RUN_RESUME || m == "session.spawn")
+    );
+}
+
+#[test]
+fn launcher_conversation_id_without_a_matching_run_opens_a_new_one() {
+    let other = TempDir::new().unwrap();
+    for (case, args) in [
+        ("desconhecida", vec!["--conversation=conv-9"]),
+        ("encerrada", vec!["--conversation=conv-ended"]),
+        ("outra pasta", vec!["--conversation=conv-far"]),
+        ("depois de --", vec!["--", "--conversation=conv-1"]),
+    ] {
+        let cwd = TempDir::new().unwrap();
+        let path = cwd.path().canonicalize().unwrap();
+        let far = other.path().canonicalize().unwrap();
+        let daemon = FakeDaemon::start(move |method, _| match method {
+            METHOD_RUN_LIST => json!([
+                conversation_run("run-one", "PAUSED", &path, "2026-11-20T15:00:00Z", "conv-1"),
+                conversation_run(
+                    "run-end",
+                    "ENDED",
+                    &path,
+                    "2026-11-20T15:00:00Z",
+                    "conv-ended"
+                ),
+                conversation_run(
+                    "run-far",
+                    "PAUSED",
+                    &far,
+                    "2026-11-20T15:00:00Z",
+                    "conv-far"
+                ),
+            ]),
+            "session.list" => json!([]),
+            "session.spawn" => spawn_result(),
+            "session.attach" => sample_session("sess-lead"),
+            _ => json!({}),
+        });
+        let mut all = vec!["agy"];
+        all.extend(&args);
+        let out = run_octryx_in(daemon.data_dir(), &all, Some(cwd.path()));
+        assert!(
+            out.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = daemon.calls();
+        assert!(!calls.iter().any(|(m, _)| m == METHOD_RUN_RESUME), "{case}");
+        let spawn = &calls
+            .iter()
+            .find(|(m, _)| m == "session.spawn")
+            .expect("session.spawn")
+            .1;
+        assert_eq!(spawn["extra_args"], json!(args), "{case}");
+    }
+}
+
+#[test]
+fn lead_exit_shows_how_to_continue_unless_the_run_ended() {
+    for (status, shown) in [("PAUSING", true), ("PAUSED", true), ("ENDED", false)] {
+        let cwd = TempDir::new().unwrap();
+        let daemon = FakeDaemon::start(move |method, _| match method {
+            METHOD_RUN_LIST | "session.list" => json!([]),
+            "session.spawn" => spawn_result(),
+            "session.attach" => {
+                let mut session = sample_session("sess-lead");
+                session["test_hangup"] = json!(true);
+                session
+            }
+            "run.get" => json!({"status": status}),
+            _ => json!({}),
+        });
+        let mut child = Command::new(octryx_bin())
+            .arg("--data-dir")
+            .arg(daemon.data_dir())
+            .args(["agy", "--dangerously-skip-permissions", "um pedido"])
+            .current_dir(cwd.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Teclado aberto: só o fim da sessão encerra o cliente.
+        let keyboard = child.stdin.take();
+        let out = wait_output(child, Duration::from_secs(10));
+        drop(keyboard);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("sessão sess-lead encerrada"), "{err}");
+        assert_eq!(
+            err.contains(
+                "octryx continue run-sess-lead --with agy --dangerously-skip-permissions\n"
+            ),
+            shown,
+            "{status}: {err}"
+        );
+    }
 }
 
 #[test]

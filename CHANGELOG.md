@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Resume the owning run when a lead is reopened with the client's conversation ID (`--conversation`, `--resume` or `resume`) instead of silently creating another run. On exit, print the `octryx continue` command and return to the shell without waiting for a key press.
 - Require project readiness for lead-created tasks and verify approved dependencies against the worker checkout.
 - Require operator-supplied checks for board delegation and prevent empty results from counting as evidence.
 - Report invalid context budgets without a Python traceback and run Desktop Rust tests in CI.
