@@ -53,7 +53,7 @@ Para uma entrega coordenada, confira `pr`, `head` e `target` de cada projeto na 
 
 ### Vincular clones do mesmo projeto
 
-Quando um repositório versiona `octryx/projeto.toml` (neste repositório, `id = "octryx-450246a6d620"`), a pasta `octryx/` fica protegida contra escrita por workers. Consulte e confirme o vínculo pela CLI em um terminal humano fora de sessões e do sandbox (`require_human()`).
+Quando um repositório versiona `octryx/projeto.toml` (neste repositório, `id = "octryx-450246a6d620"`), a pasta `octryx/` fica protegida contra escrita por workers. Consulte o estado com `octryx projeto status` (não exige terminal humano). Para confirmar o vínculo, use `octryx projeto vincular [--confirmar]` em um terminal humano fora de sessões e do sandbox (`require_human()`).
 
 ```sh
 octryx projeto status
@@ -61,8 +61,8 @@ octryx projeto vincular
 octryx projeto vincular --confirmar
 ```
 
-- **Sem `octryx/projeto.toml`:** vale o comportamento por pasta.
-- **Clones com vínculo confirmado:** compartilham entregas no daemon e o board local (rascunhos, cards e delegação) sem migrar nem apagar dados existentes.
+- **Pasta nunca vinculada sem `octryx/projeto.toml`:** vale o comportamento por pasta.
+- **Clones com vínculo confirmado:** compartilham entregas no daemon e o board local (rascunhos, cards e delegação) sem migrar nem apagar dados existentes. No board local, a pasta já vinculada continua no board compartilhado mesmo em uma branch sem `octryx/projeto.toml` (só deixa de participar se passar a declarar outro ID). Se o registro `projects.json` não puder ser lido, a pasta sem estado próprio recebe erro com o motivo sem criar um novo estado, e a pasta com estado próprio continua abrindo o seu com `aviso`. Entregas no daemon continuam dependendo de `octryx/projeto.toml`.
 - **Clone sem vínculo confirmado:** permanece isolado e recebe `aviso` orientando rodar `octryx projeto vincular`.
 - **Dois clones que já tinham `state.v1`:** cada um continua vendo o seu e recebe `aviso` dizendo que o board não está compartilhado (nenhum estado é apagado, movido ou reescrito). A credencial do board continua sendo de cada pasta.
 - **Limites atuais:** o vínculo existe apenas na CLI, ainda não há comando para desfazer um vínculo e ele vale somente nesta máquina.

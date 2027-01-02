@@ -508,7 +508,7 @@ fn run_with_target(
     if matches!(req.operation, Action::Start { .. }) {
         require_ready(&checks)?;
     }
-    let target = project::resolve(root, data, &req.provider);
+    let target = project::resolve(root, data, &req.provider)?;
     let mut view = disk::run(&target.address, root, data, req)?;
     if let Some(warning) = &target.warning {
         view["aviso"] = serde_json::Value::String(warning.clone());
@@ -991,6 +991,47 @@ mod tests {
         )
         .unwrap();
         started["version"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn board_link_survives_branch_change_and_unreadable_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (a, b) = (tmp.path().join("zzz-a"), tmp.path().join("aaa-b"));
+        init_project(&a, Some("proj-x"));
+        init_project(&b, Some("proj-x"));
+        save_draft(&a, &data, None, "De A");
+        octryx_core::project::bind_project_confirmed(&b, &data).unwrap();
+        let titulo = || {
+            run_unchecked(&b, &data, local_req(None, Action::Show))
+                .map(|v| v["drafts"][0]["fields"]["title"].clone())
+        };
+        std::fs::rename(a.join("octryx"), a.join("guardado")).unwrap();
+        assert_eq!(titulo().unwrap(), "De A");
+        assert!(
+            projects_unchecked(&data)
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p.ends_with("aaa-b"))
+        );
+        // B em outra branch: continua no board compartilhado.
+        std::fs::rename(b.join("octryx"), b.join("guardado")).unwrap();
+        assert_eq!(titulo().unwrap(), "De A");
+        std::fs::rename(b.join("guardado"), b.join("octryx")).unwrap();
+        std::fs::rename(a.join("guardado"), a.join("octryx")).unwrap();
+        std::fs::write(a.join("octryx/projeto.toml"), "id = \"outro\"\n").unwrap();
+        assert!(titulo().unwrap().is_null());
+        std::fs::write(a.join("octryx/projeto.toml"), "id = \"proj-x\"\n").unwrap();
+        let reg = data.join("projects.json");
+        let bom = std::fs::read(&reg).unwrap();
+        std::fs::write(&reg, "{quebrado").unwrap();
+        assert!(titulo().is_err());
+        assert!(
+            run_unchecked(&a, &data, local_req(None, Action::Show)).unwrap()["aviso"].is_string()
+        );
+        std::fs::write(&reg, bom).unwrap();
+        assert_eq!(titulo().unwrap(), "De A");
     }
 
     #[test]

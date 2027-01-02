@@ -343,6 +343,17 @@ impl ProjectRegistry {
         self.entries.get(project_id).map_or(&[], Vec::as_slice)
     }
 
+    /// ID ao qual a pasta canônica `dir` está vinculada, quando é exatamente um.
+    #[must_use]
+    pub fn project_for_dir(&self, dir: &Path) -> Option<&str> {
+        let mut ids = self
+            .entries
+            .iter()
+            .filter(|(_, dirs)| dirs.iter().any(|d| d == dir))
+            .map(|(id, _)| id.as_str());
+        ids.next().filter(|_| ids.next().is_none())
+    }
+
     /// Consulta (sem alterar o registro) o estado de vínculo de `workdir` para `project_id`.
     pub fn status_for(
         &self,
