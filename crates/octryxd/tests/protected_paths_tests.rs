@@ -520,6 +520,22 @@ async fn hook_do_worker_nega_escrita_em_config_com_o_motivo() {
         )
         .await;
     assert_eq!(result["decision"]["action"], "allow");
+    // Pasta `octryx/` (incluindo `octryx/projeto.toml`) também é negada após o reset de negações.
+    let result = env
+        .rpc
+        .call(
+            "hook.report",
+            json!({"token":token,"harness":"claude-code","event":"PreToolUse",
+                "payload":{"tool_name":"Write","tool_input":{"file_path":"octryx/projeto.toml"}}}),
+        )
+        .await;
+    assert_eq!(result["decision"]["action"], "deny", "{result}");
+    assert!(
+        result["decision"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("configuração de agente é protegida; descreva a mudança ao lead")
+    );
     // O lead não é afetado.
     let lead = env.lead.clone();
     let result = env
@@ -531,6 +547,19 @@ async fn hook_do_worker_nega_escrita_em_config_com_o_motivo() {
         )
         .await;
     assert_ne!(result["decision"]["action"], "deny");
+}
+
+#[tokio::test]
+async fn entrega_com_octryx_projeto_toml_espera_o_humano() {
+    let mut env = Env::new().await;
+    let commit = env.commit(&[("octryx/projeto.toml", "id = \"proj-teste\"\n")]);
+    env.submit(&commit).await;
+    let req = env.wait_request().await;
+    assert_eq!(req.task_id.as_ref().unwrap().as_str(), "TASK-A");
+    assert_eq!(req.targets, vec!["octryx/projeto.toml".to_string()]);
+    assert!(!env.types().await.contains(&"checking".to_string()));
+    env.decide(&req.approval_id, false, "negado").await;
+    env.wait_type("returned", 1).await;
 }
 
 #[tokio::test]

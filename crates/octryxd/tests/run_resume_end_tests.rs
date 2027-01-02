@@ -1955,3 +1955,677 @@ env_allow = ["PATH", "LEAD_TOK_OUT"]
     assert!(view["result"]["nodes"][0]["wait"].is_null(), "{view}");
     daemon.shutdown().await.unwrap();
 }
+
+async fn init_project_repo(dir: &Path, toml_contents: &str, project_id: Option<&str>) {
+    init_git_repo_with_commit(dir, toml_contents).await;
+    if let Some(id) = project_id {
+        let proj_dir = dir.join("octryx");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(proj_dir.join("projeto.toml"), format!("id = \"{id}\"\n")).unwrap();
+        git_in(dir, &["add", "octryx/projeto.toml"]).await;
+        git_in(dir, &["commit", "--quiet", "-m", "add project manifest"]).await;
+    }
+}
+
+fn delivery_test_config_toml(fake: &Path) -> String {
+    format!(
+        r#"
+[notify]
+command = []
+[policy]
+lead_sandbox = "none"
+worker_sandbox = "none"
+[agents.lead_fake]
+command = "{}"
+adapter = "pty-generic"
+env_allow = ["PATH", "LEAD_TOK_OUT"]
+"#,
+        fake.display()
+    )
+}
+
+#[tokio::test]
+async fn project_id_confirmed_clones_share_delivery_via_human_task_create() {
+    use octryx_core::project::bind_project_confirmed;
+    use serde_json::json;
+
+    let data = TempDir::new().unwrap();
+    let clone_a = TempDir::new().unwrap();
+    let clone_b = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let fake = out.path().join("lead.py");
+    write_fake_agent_script(&fake, "LEAD");
+    let toml = delivery_test_config_toml(&fake);
+
+    init_project_repo(clone_a.path(), &toml, Some("proj-shared")).await;
+    init_project_repo(clone_b.path(), &toml, Some("proj-shared")).await;
+    init_project_repo(other.path(), &toml, Some("proj-other")).await;
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data.path().into(),
+        rebuild_projections: true,
+    })
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let a = delivery_lead(&mut rpc, clone_a.path(), "first", out.path()).await;
+    let b = delivery_lead(&mut rpc, clone_b.path(), "second", out.path()).await;
+    delivery_lead(&mut rpc, other.path(), "outside", out.path()).await;
+
+    let task = |id: &str, run: &str, delivery: &str, deps: &[&str]| {
+        json!({"task":{
+            "run_id":run,"id":id,"goal":"Compartilhar entrega","acceptance":["OK"],
+            "allowed_paths":[format!("src/{id}/**")],
+            "delivery":{"id":delivery,"resources":["db:orders"],"depends_on":deps}
+        }})
+    };
+    let first = rpc
+        .call("task.create", task("A", "run-first", "orders", &[]))
+        .await;
+    assert!(first.get("error").is_none(), "{first}");
+    bind_project_confirmed(clone_b.path(), data.path()).unwrap();
+
+    let active = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            json!({"token":a,"profile":"lead_fake","task_id":"A"}),
+        )
+        .await;
+    assert!(active.get("error").is_none(), "{active}");
+
+    let view = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-second","delivery_id":"orders"}),
+        )
+        .await;
+    let nodes = view["result"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "{view}");
+    assert_eq!(nodes[0]["id"], "A");
+
+    let denied_outside = rpc
+        .call("task.create", task("X", "run-outside", "orders", &["A"]))
+        .await;
+    assert_eq!(denied_outside["error"]["code"], -32002, "{denied_outside}");
+    let denied_wrong_delivery = rpc
+        .call("task.create", task("Y", "run-second", "another", &["A"]))
+        .await;
+    assert_eq!(
+        denied_wrong_delivery["error"]["code"], -32002,
+        "{denied_wrong_delivery}"
+    );
+
+    let second = rpc
+        .call("task.create", task("B", "run-second", "orders", &["A"]))
+        .await;
+    assert!(second.get("error").is_none(), "{second}");
+
+    let conflict = rpc
+        .call("task.create", task("C", "run-second", "other", &[]))
+        .await;
+    assert!(conflict.get("error").is_none(), "{conflict}");
+    let blocked = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            json!({"token":b,"profile":"lead_fake","task_id":"C"}),
+        )
+        .await;
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("Reserva de A")),
+        "{blocked}"
+    );
+
+    let outside_view = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-outside","delivery_id":"orders"}),
+        )
+        .await;
+    assert_eq!(outside_view["result"]["nodes"], json!([]), "{outside_view}");
+
+    let end = rpc
+        .call(METHOD_RUN_END, json!({"run_id":"run-first"}))
+        .await;
+    assert!(end.get("error").is_none(), "{end}");
+    let after_end = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-second","delivery_id":"orders"}),
+        )
+        .await;
+    let nodes = after_end["result"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2, "{after_end}");
+    assert_eq!(nodes[0]["id"], "A");
+    assert_eq!(nodes[0]["run_status"], "ENDED");
+    assert_eq!(nodes[0]["reserved"], true);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_id_confirmed_clones_share_delivery_via_lead_task_create() {
+    use octryx_core::project::bind_project_confirmed;
+    use serde_json::json;
+
+    let data = TempDir::new().unwrap();
+    let clone_a = TempDir::new().unwrap();
+    let clone_b = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let fake = out.path().join("lead.py");
+    write_fake_agent_script(&fake, "LEAD");
+    let toml = delivery_test_config_toml(&fake);
+
+    init_project_repo(clone_a.path(), &toml, Some("proj-lead")).await;
+    init_project_repo(clone_b.path(), &toml, Some("proj-lead")).await;
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data.path().into(),
+        rebuild_projections: true,
+    })
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let a = delivery_lead(&mut rpc, clone_a.path(), "lead-a", out.path()).await;
+    let b = delivery_lead(&mut rpc, clone_b.path(), "lead-b", out.path()).await;
+
+    let agent_task = |token: &str, id: &str, delivery: &str, deps: &[&str]| {
+        json!({
+            "token": token,
+            "task": {
+                "id": id,
+                "goal": "Entrega via lead",
+                "acceptance": ["OK"],
+                "allowed_paths": [format!("src/{id}/**")],
+                "delivery": {"id": delivery, "resources": ["db:orders"], "depends_on": deps}
+            }
+        })
+    };
+
+    let created_a = rpc
+        .call(
+            METHOD_AGENT_TASK_CREATE,
+            agent_task(&a, "LA", "orders", &[]),
+        )
+        .await;
+    assert!(created_a.get("error").is_none(), "{created_a}");
+    bind_project_confirmed(clone_b.path(), data.path()).unwrap();
+
+    let active = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            json!({"token":a,"profile":"lead_fake","task_id":"LA"}),
+        )
+        .await;
+    assert!(active.get("error").is_none(), "{active}");
+
+    let created_b = rpc
+        .call(
+            METHOD_AGENT_TASK_CREATE,
+            agent_task(&b, "LB", "orders", &["LA"]),
+        )
+        .await;
+    assert!(created_b.get("error").is_none(), "{created_b}");
+
+    let created_c = rpc
+        .call(METHOD_AGENT_TASK_CREATE, agent_task(&b, "LC", "other", &[]))
+        .await;
+    assert!(created_c.get("error").is_none(), "{created_c}");
+    let blocked = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            json!({"token":b,"profile":"lead_fake","task_id":"LC"}),
+        )
+        .await;
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("Reserva de LA")),
+        "{blocked}"
+    );
+
+    let view = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-lead-b","delivery_id":"orders"}),
+        )
+        .await;
+    let nodes = view["result"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2, "{view}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_id_late_binding_visible_without_reopening_run() {
+    use octryx_core::project::bind_project_confirmed;
+    use serde_json::json;
+
+    let data = TempDir::new().unwrap();
+    let clone_a = TempDir::new().unwrap();
+    let clone_b = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let fake = out.path().join("lead.py");
+    write_fake_agent_script(&fake, "LEAD");
+    let toml = delivery_test_config_toml(&fake);
+
+    init_project_repo(clone_a.path(), &toml, Some("proj-late")).await;
+    init_project_repo(clone_b.path(), &toml, Some("proj-late")).await;
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data.path().into(),
+        rebuild_projections: true,
+    })
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    delivery_lead(&mut rpc, clone_a.path(), "late-a", out.path()).await;
+    let b = delivery_lead(&mut rpc, clone_b.path(), "late-b", out.path()).await;
+
+    let first = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-late-a","id":"T-LATE-A","goal":"Primeira","acceptance":["OK"],
+                "allowed_paths":["src/a/**"],
+                "delivery":{"id":"orders","resources":["db:late"],"depends_on":[]}
+            }}),
+        )
+        .await;
+    assert!(first.get("error").is_none(), "{first}");
+
+    // Antes do vínculo humano da segunda pasta: isolada.
+    let before = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-late-b","delivery_id":"orders"}),
+        )
+        .await;
+    assert_eq!(before["result"]["nodes"], json!([]), "{before}");
+    let denied = rpc
+        .call(
+            METHOD_AGENT_TASK_CREATE,
+            json!({
+                "token": b,
+                "task": {
+                    "id": "T-LATE-B", "goal": "Segunda", "acceptance": ["OK"],
+                    "allowed_paths": ["src/b/**"],
+                    "delivery": {"id": "orders", "resources": [], "depends_on": ["T-LATE-A"]}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(denied["error"]["code"], -32002, "{denied}");
+
+    // Confirma o vínculo sem reabrir run-late-b.
+    bind_project_confirmed(clone_b.path(), data.path()).unwrap();
+
+    let after = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-late-b","delivery_id":"orders"}),
+        )
+        .await;
+    let nodes = after["result"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "{after}");
+    assert_eq!(nodes[0]["id"], "T-LATE-A");
+
+    let allowed = rpc
+        .call(
+            METHOD_AGENT_TASK_CREATE,
+            json!({
+                "token": b,
+                "task": {
+                    "id": "T-LATE-B", "goal": "Segunda", "acceptance": ["OK"],
+                    "allowed_paths": ["src/b/**"],
+                    "delivery": {"id": "orders", "resources": [], "depends_on": ["T-LATE-A"]}
+                }
+            }),
+        )
+        .await;
+    assert!(allowed.get("error").is_none(), "{allowed}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_id_unconfirmed_clone_remains_isolated() {
+    use serde_json::json;
+
+    let data = TempDir::new().unwrap();
+    let clone_a = TempDir::new().unwrap();
+    let clone_b = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let fake = out.path().join("lead.py");
+    write_fake_agent_script(&fake, "LEAD");
+    let toml = delivery_test_config_toml(&fake);
+
+    init_project_repo(clone_a.path(), &toml, Some("proj-unconf")).await;
+    init_project_repo(clone_b.path(), &toml, Some("proj-unconf")).await;
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data.path().into(),
+        rebuild_projections: true,
+    })
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let a = delivery_lead(&mut rpc, clone_a.path(), "unc-a", out.path()).await;
+    let b = delivery_lead(&mut rpc, clone_b.path(), "unc-b", out.path()).await;
+
+    let first = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-unc-a","id":"T-UNC-A","goal":"Primeira","acceptance":["OK"],
+                "allowed_paths":["src/a/**"],
+                "delivery":{"id":"orders","resources":["db:unc"],"depends_on":[]}
+            }}),
+        )
+        .await;
+    assert!(first.get("error").is_none(), "{first}");
+    let active = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            json!({"token":a,"profile":"lead_fake","task_id":"T-UNC-A"}),
+        )
+        .await;
+    assert!(active.get("error").is_none(), "{active}");
+
+    let view = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-unc-b","delivery_id":"orders"}),
+        )
+        .await;
+    assert_eq!(view["result"]["nodes"], json!([]), "{view}");
+
+    let denied = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-unc-b","id":"T-UNC-B","goal":"Depende","acceptance":["OK"],
+                "allowed_paths":["src/b/**"],
+                "delivery":{"id":"orders","resources":[],"depends_on":["T-UNC-A"]}
+            }}),
+        )
+        .await;
+    assert_eq!(denied["error"]["code"], -32002, "{denied}");
+
+    // Sem confirmação, clone_b não enxerga a reserva de T-UNC-A.
+    let unrelated = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-unc-b","id":"T-UNC-C","goal":"Independente","acceptance":["OK"],
+                "allowed_paths":["src/c/**"],
+                "delivery":{"id":"other","resources":["db:unc"],"depends_on":[]}
+            }}),
+        )
+        .await;
+    assert!(unrelated.get("error").is_none(), "{unrelated}");
+    let spawn_b = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            json!({"token":b,"profile":"lead_fake","task_id":"T-UNC-C"}),
+        )
+        .await;
+    assert!(spawn_b.get("error").is_none(), "{spawn_b}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_id_worker_worktree_manifest_cannot_override_run_project() {
+    use octryx_core::project::{ProjectError, bind_project_confirmed};
+    use serde_json::json;
+
+    let data = TempDir::new().unwrap();
+    let clone_a = TempDir::new().unwrap();
+    let clone_b = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let fake = out.path().join("lead.py");
+    write_fake_agent_script(&fake, "LEAD");
+    let toml = delivery_test_config_toml(&fake);
+
+    init_project_repo(clone_a.path(), &toml, Some("proj-alpha")).await;
+    init_project_repo(clone_b.path(), &toml, Some("proj-beta")).await;
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data.path().into(),
+        rebuild_projections: true,
+    })
+    .await
+    .unwrap();
+    let mut rpc = RpcClient::connect(daemon.socket_path()).await;
+    let a = delivery_lead(&mut rpc, clone_a.path(), "wt-a", out.path()).await;
+    delivery_lead(&mut rpc, clone_b.path(), "wt-b", out.path()).await;
+
+    let first = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-wt-a","id":"T-WT-A","goal":"Origem alpha","acceptance":["OK"],
+                "allowed_paths":["src/a/**"],
+                "delivery":{"id":"orders","resources":["db:wt"],"depends_on":[]}
+            }}),
+        )
+        .await;
+    assert!(first.get("error").is_none(), "{first}");
+    let spawned = rpc
+        .call(
+            METHOD_AGENT_SPAWN,
+            json!({"token":a,"profile":"lead_fake","task_id":"T-WT-A"}),
+        )
+        .await;
+    assert!(spawned.get("error").is_none(), "{spawned}");
+    let wt_path = PathBuf::from(spawned["result"]["worktree"].as_str().unwrap());
+
+    // Altera o manifesto dentro do worktree do worker para o ID do outro projeto.
+    let wt_manifest = wt_path.join("octryx/projeto.toml");
+    fs::write(&wt_manifest, "id = \"proj-beta\"\n").unwrap();
+    assert!(matches!(
+        bind_project_confirmed(&wt_path, data.path()),
+        Err(ProjectError::ManagedWorktree { .. })
+    ));
+
+    // O acesso continua seguindo a pasta da execução (clone_a), nunca o worktree.
+    let view_b = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-wt-b","delivery_id":"orders"}),
+        )
+        .await;
+    assert_eq!(view_b["result"]["nodes"], json!([]), "{view_b}");
+
+    let denied_b = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-wt-b","id":"T-WT-B","goal":"Tentar cruzar","acceptance":["OK"],
+                "allowed_paths":["src/b/**"],
+                "delivery":{"id":"orders","resources":[],"depends_on":["T-WT-A"]}
+            }}),
+        )
+        .await;
+    assert_eq!(denied_b["error"]["code"], -32002, "{denied_b}");
+
+    let allowed_a = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-wt-a","id":"T-WT-A2","goal":"Mesmo projeto","acceptance":["OK"],
+                "allowed_paths":["src/a2/**"],
+                "delivery":{"id":"orders","resources":[],"depends_on":["T-WT-A"]}
+            }}),
+        )
+        .await;
+    assert!(allowed_a.get("error").is_none(), "{allowed_a}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_id_fallbacks_without_manifest_and_on_lock_timeout() {
+    use octryx_core::project::{bind_project_confirmed, registry_lock_path};
+    use serde_json::json;
+
+    let data = TempDir::new().unwrap();
+    let plain_a = TempDir::new().unwrap();
+    let plain_b = TempDir::new().unwrap();
+    let lock_a = TempDir::new().unwrap();
+    let lock_b = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let fake = out.path().join("lead.py");
+    write_fake_agent_script(&fake, "LEAD");
+    let toml = delivery_test_config_toml(&fake);
+
+    init_project_repo(plain_a.path(), &toml, None).await;
+    init_project_repo(plain_b.path(), &toml, None).await;
+    init_project_repo(lock_a.path(), &toml, Some("proj-timeout")).await;
+    init_project_repo(lock_b.path(), &toml, Some("proj-timeout")).await;
+
+    let daemon = start_daemon(DaemonConfig {
+        data_dir: data.path().into(),
+        rebuild_projections: true,
+    })
+    .await
+    .unwrap();
+    let sock = daemon.socket_path().to_path_buf();
+    let mut rpc = RpcClient::connect(&sock).await;
+
+    // Parte A: sem octryx/projeto.toml, vale comparação exclusiva por pasta.
+    delivery_lead(&mut rpc, plain_a.path(), "plain-1", out.path()).await;
+    delivery_lead(&mut rpc, plain_a.path(), "plain-2", out.path()).await;
+    delivery_lead(&mut rpc, plain_b.path(), "plain-3", out.path()).await;
+
+    let p1 = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-plain-1","id":"T-PLAIN-1","goal":"Base","acceptance":["OK"],
+                "allowed_paths":["src/p1/**"],
+                "delivery":{"id":"orders","resources":[],"depends_on":[]}
+            }}),
+        )
+        .await;
+    assert!(p1.get("error").is_none(), "{p1}");
+    let p2 = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-plain-2","id":"T-PLAIN-2","goal":"Mesma pasta","acceptance":["OK"],
+                "allowed_paths":["src/p2/**"],
+                "delivery":{"id":"orders","resources":[],"depends_on":["T-PLAIN-1"]}
+            }}),
+        )
+        .await;
+    assert!(p2.get("error").is_none(), "{p2}");
+    let p3_denied = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-plain-3","id":"T-PLAIN-3","goal":"Outra pasta","acceptance":["OK"],
+                "allowed_paths":["src/p3/**"],
+                "delivery":{"id":"orders","resources":[],"depends_on":["T-PLAIN-1"]}
+            }}),
+        )
+        .await;
+    assert_eq!(p3_denied["error"]["code"], -32002, "{p3_denied}");
+
+    // Parte B: clones confirmados, porém projects.lock ocupado (timeout da trava).
+    delivery_lead(&mut rpc, lock_a.path(), "lock-1", out.path()).await;
+    delivery_lead(&mut rpc, lock_a.path(), "lock-2", out.path()).await;
+    delivery_lead(&mut rpc, lock_b.path(), "lock-3", out.path()).await;
+
+    let l1 = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-lock-1","id":"T-LOCK-1","goal":"Base lock","acceptance":["OK"],
+                "allowed_paths":["src/l1/**"],
+                "delivery":{"id":"orders","resources":[],"depends_on":[]}
+            }}),
+        )
+        .await;
+    assert!(l1.get("error").is_none(), "{l1}");
+    bind_project_confirmed(lock_b.path(), data.path()).unwrap();
+
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(registry_lock_path(data.path()))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    // Durante espera de até 2s na trava, o executor Tokio deve seguir respondendo rápido.
+    let mut ping_rpc = RpcClient::connect(&sock).await;
+    let create_req = rpc.call(
+        "task.create",
+        json!({"task":{
+            "run_id":"run-lock-2","id":"T-LOCK-SAME","goal":"Mesma pasta sob timeout",
+            "acceptance":["OK"],"allowed_paths":["src/l2/**"],
+            "delivery":{"id":"orders","resources":[],"depends_on":["T-LOCK-1"]}
+        }}),
+    );
+    let ping_req = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        let resp = ping_rpc.call("system.ping", json!({})).await;
+        assert!(resp.get("error").is_none(), "{resp}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "executor Tokio ficou bloqueado durante espera da trava: {:?}",
+            started.elapsed()
+        );
+    };
+    let (l_same, ()) = tokio::join!(create_req, ping_req);
+    assert!(
+        l_same.get("error").is_none(),
+        "criação na mesma pasta não pode falhar em timeout da trava: {l_same}"
+    );
+
+    // Em outra pasta, com timeout da trava, cai para comparação por pasta (não compartilha).
+    let l_cross = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-lock-3","id":"T-LOCK-CROSS","goal":"Outra pasta sob timeout",
+                "acceptance":["OK"],"allowed_paths":["src/l3/**"],
+                "delivery":{"id":"orders","resources":[],"depends_on":["T-LOCK-1"]}
+            }}),
+        )
+        .await;
+    assert_eq!(l_cross["error"]["code"], -32002, "{l_cross}");
+
+    // Tarefa sem dependência entre pastas continua sendo criada normalmente mesmo com trava presa.
+    let l_local = rpc
+        .call(
+            "task.create",
+            json!({"task":{
+                "run_id":"run-lock-3","id":"T-LOCK-LOCAL","goal":"Local sob timeout",
+                "acceptance":["OK"],"allowed_paths":["src/l3-local/**"],
+                "delivery":{"id":"orders","resources":[],"depends_on":[]}
+            }}),
+        )
+        .await;
+    assert!(
+        l_local.get("error").is_none(),
+        "criação de tarefa não pode falhar em timeout da trava: {l_local}"
+    );
+
+    drop(lock_file);
+
+    // Liberada a trava, os clones confirmados voltam a compartilhar normalmente.
+    let view = rpc
+        .call(
+            "delivery.get",
+            json!({"run_id":"run-lock-3","delivery_id":"orders"}),
+        )
+        .await;
+    let nodes = view["result"]["nodes"].as_array().unwrap();
+    assert!(
+        nodes.iter().any(|n| n["id"] == "T-LOCK-1"),
+        "esperava ver T-LOCK-1 após liberar trava: {view}"
+    );
+    daemon.shutdown().await.unwrap();
+}

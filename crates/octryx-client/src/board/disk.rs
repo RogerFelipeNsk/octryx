@@ -44,7 +44,12 @@ fn open(buf: &mut [u8], key: &[u8], scope: &str) -> Result<State> {
     Ok(serde_json::from_slice(bytes)?)
 }
 
-pub(super) fn run(root: &Path, data: &Path, req: Request) -> Result<serde_json::Value> {
+pub(super) fn run(
+    address: &Path,
+    current: &Path,
+    data: &Path,
+    req: Request,
+) -> Result<serde_json::Value> {
     let provider = req.provider.clone();
     ensure!(
         provider != "local" || !matches!(req.operation, Action::Connect { .. }),
@@ -54,7 +59,7 @@ pub(super) fn run(root: &Path, data: &Path, req: Request) -> Result<serde_json::
         valid_provider(&provider),
         "identificador de conector inválido"
     );
-    let scope = digest(&(root.as_os_str().as_encoded_bytes(), &provider));
+    let scope = digest(&(address.as_os_str().as_encoded_bytes(), &provider));
     let dir = data.join("boards").join(&scope);
     fs::DirBuilder::new()
         .recursive(true)
@@ -80,7 +85,7 @@ pub(super) fn run(root: &Path, data: &Path, req: Request) -> Result<serde_json::
     let mut state = if file.try_exists()? {
         let mut buf = Zeroizing::new(fs::read(&file)?);
         if buf.starts_with(b"ENC1") {
-            let secret = crate::credentials::cache_key(root, &namespace, false)?;
+            let secret = crate::credentials::cache_key(address, &namespace, false)?;
             let state = open(&mut buf[4..], &secret, &scope)?;
             key = Some(secret);
             state
@@ -100,7 +105,7 @@ pub(super) fn run(root: &Path, data: &Path, req: Request) -> Result<serde_json::
         && key.is_none()
         && req.version == Some(state.version)
     {
-        key = Some(crate::credentials::cache_key(root, &namespace, true)?);
+        key = Some(crate::credentials::cache_key(address, &namespace, true)?);
     }
     let save = |s: &State| -> Result<()> {
         let plain = Zeroizing::new(serde_json::to_vec(s)?);
@@ -122,10 +127,10 @@ pub(super) fn run(root: &Path, data: &Path, req: Request) -> Result<serde_json::
     let marker = dir.join("project.json");
     if !marker.try_exists()? {
         let mut f = tempfile::NamedTempFile::new_in(&dir)?;
-        f.write_all(&serde_json::to_vec(&(root, &provider))?)?;
+        f.write_all(&serde_json::to_vec(&(address, &provider))?)?;
         f.persist_noclobber(&marker)?;
     }
-    let mut api = connector::Provider::new(&provider, root, data);
+    let mut api = connector::Provider::new(&provider, current, data);
     let before = state.version;
     let remote = matches!(
         req.operation,

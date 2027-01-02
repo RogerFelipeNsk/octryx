@@ -3108,6 +3108,8 @@ mod protected_paths_tests {
     #[test]
     fn automation_paths_are_component_scoped() {
         for path in [
+            "octryx",
+            "octryx/projeto.toml",
             ".github/workflows/ci.yml",
             ".github/actions/x/action.yml",
             "ci/run",

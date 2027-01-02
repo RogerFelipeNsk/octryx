@@ -51,6 +51,22 @@ A simulação permite conferir o acesso antes de alterar o manifesto. Para restr
 
 Para uma entrega coordenada, confira `pr`, `head` e `target` de cada projeto na ordem de dependências. Depois de uma interrupção, valide os remotos e atualize as referências locais antes de repetir uma operação. O [guia de workspaces](workspaces.md#coordinating-delivery) explica as condições para merge, tag e publicação.
 
+### Vincular clones do mesmo projeto
+
+Quando um repositório versiona `octryx/projeto.toml` (neste repositório, `id = "octryx-450246a6d620"`), a pasta `octryx/` fica protegida contra escrita por workers. Consulte o estado com `octryx projeto status` (não exige terminal humano). Para confirmar o vínculo, use `octryx projeto vincular [--confirmar]` em um terminal humano fora de sessões e do sandbox (`require_human()`).
+
+```sh
+octryx projeto status
+octryx projeto vincular
+octryx projeto vincular --confirmar
+```
+
+- **Pasta nunca vinculada sem `octryx/projeto.toml`:** vale o comportamento por pasta.
+- **Clones com vínculo confirmado:** compartilham entregas no daemon e o board local (rascunhos, cards e delegação) sem migrar nem apagar dados existentes. No board local, a pasta já vinculada continua no board compartilhado mesmo em uma branch sem `octryx/projeto.toml` (só deixa de participar se passar a declarar outro ID). Se o registro `projects.json` não puder ser lido, a pasta sem estado próprio recebe erro com o motivo sem criar um novo estado, e a pasta com estado próprio continua abrindo o seu com `aviso`. Entregas no daemon continuam dependendo de `octryx/projeto.toml`.
+- **Clone sem vínculo confirmado:** permanece isolado e recebe `aviso` orientando rodar `octryx projeto vincular`.
+- **Dois clones que já tinham `state.v1`:** cada um continua vendo o seu e recebe `aviso` dizendo que o board não está compartilhado (nenhum estado é apagado, movido ou reescrito). A credencial do board continua sendo de cada pasta.
+- **Limites atuais:** o vínculo existe apenas na CLI, ainda não há comando para desfazer um vínculo e ele vale somente nesta máquina.
+
 ## Diagnosticar permissões
 
 Desde a versão 0.6.0, execute `octryx doctor permissions` ou `octryx --json doctor permissions` com o daemon correspondente ativo. O relatório conta sinais nas últimas 2.000 posições do log global. Um pedido pode aparecer em mais de uma etapa. Um erro nos checks pode indicar falta de acesso ao Git ou ao sistema de arquivos. Confirme a causa antes de alterar o sandbox.
@@ -71,6 +87,8 @@ octryx runs inspect ID_DA_RUN
 octryx doctor runtime
 octryx --json doctor --no-harness-exec runtime
 ```
+
+Ao sair do lead, o Octryx mostra o comando `octryx continue` daquela execução. Reabrir pelo ID de conversa do cliente, como em `octryx agy --conversation=ID` ou `octryx claude --resume ID`, retoma a execução desta pasta que é dona da conversa, em vez de criar outra. Se ela já estiver ativa, o Octryx indica `octryx attach`. Com `--resume` e um ID sem execução correspondente nesta pasta, o Octryx recusa em vez de abrir uma nova. Para ignorar essa conferência, coloque a opção depois de `--`.
 
 Se houver várias runs, escolha pelo número no terminal ou informe o ID antes de `--with`. Sem terminal, o ID é obrigatório nesse caso. Uma run ativa com o mesmo perfil e sem opções abre o lead existente. Durante a pausa ou retomada, o cliente acompanha a transição. Trocar de perfil ou fornecer opções em uma run ativa solicita uma pausa e reinicia a equipe pelo checkpoint. Se o novo cliente falhar, consulte o estado antes de repetir.
 
@@ -180,7 +198,9 @@ O daemon registra a retomada e transfere as mensagens pendentes na mesma transa�
 
 Use `octryx end RUN_ID` quando o trabalho terminar. O encerramento avalia a remoção das worktrees da execução. A limpeza automática exige entrega aprovada, worker original encerrado e commit já integrado à base principal. Arquivos locais, inclusive artefatos ignorados, podem impedir a remoção.
 
-Antes de uma limpeza manual, atualize as referências Git do projeto e consulte `octryx clean --json`. Revise os motivos de retenção e execute `octryx clean --apply` para confirmar a remoção dos itens elegíveis. Um squash pode impedir a comprovação de ancestralidade. Consulte as [regras de limpeza](../README.md#cleaning-old-worktrees).
+Antes de uma limpeza manual, atualize as referências Git do projeto e consulte `octryx clean`, `octryx clean --dry-run` ou `octryx clean --json`. Sem `--apply`, `--dry-run` é o padrão e nada é removido; informar `--dry-run` e `--apply` juntos é recusado. A resposta de `clean.list` e a seção somente leitura **Uso de disco e limpeza simulada** em Configurações no Desktop mostram o uso de disco de `<data_dir>` por categoria (`worktrees`, `sessions`, `database`, `boards`, `runs`, `sandbox`, `other`) e o espaço liberável simulado, preservando todo trabalho não integrado. Revise os motivos de retenção e execute `octryx clean --apply` para confirmar a remoção dos itens elegíveis. Um squash pode impedir a comprovação de ancestralidade. Consulte as [regras de limpeza](../README.md#cleaning-old-worktrees).
+
+O log bruto de terminal (`pty.raw.log`) fica desligado por padrão. Para diagnóstico, habilite-o apenas na configuração global (`[daemon] raw_pty_log = true`) ou com `OCTRYX_RAW_PTY_LOG`. O `octryx.toml` do projeto não pode habilitá-lo. Logs brutos gravados antes dessa mudança permanecem no disco.
 
 ## Interrupções e notificações
 

@@ -97,15 +97,21 @@ fn run_octryx(data_dir: &Path, cwd: &Path, args: &[&str]) -> std::process::Outpu
 }
 
 fn spawn_daemon(data_dir: &Path) -> ChildGuard {
+    spawn_daemon_with_env(data_dir, &[])
+}
+
+fn spawn_daemon_with_env(data_dir: &Path, envs: &[(&str, &str)]) -> ChildGuard {
     let log = fs::File::create(data_dir.join("octryxd.log")).unwrap();
-    let child = Command::new(octryxd_bin())
-        .arg("--data-dir")
+    let mut cmd = Command::new(octryxd_bin());
+    cmd.arg("--data-dir")
         .arg(data_dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .expect("octryxd");
+        .stderr(log);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().expect("octryxd");
     let guard = ChildGuard::new(child);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -825,7 +831,8 @@ fn real_claude_lead_dispatches_agy_worker_ask_reply_flow() {
         let cwd = linked_worktree(base.path());
         octryx_init(&cwd);
 
-        let mut daemon = spawn_daemon(data_dir);
+        // Opt-in explícito: este teste real lê pty.raw.log para observar o modal MCP.
+        let mut daemon = spawn_daemon_with_env(data_dir, &[("OCTRYX_RAW_PTY_LOG", "1")]);
         let daemon_pid = daemon.pid();
 
         // Sobe Claude Code como lead com permissões normais (liberando apenas as tools MCP de

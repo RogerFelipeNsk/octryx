@@ -127,3 +127,64 @@ fn routes_require_human_owned_profiles_and_preserve_review_roles() {
         assert!(preview(&format!("workflow='entrega'\n{override_text}")).is_err());
     }
 }
+
+#[test]
+fn raw_pty_log_defaults_false_and_cannot_be_enabled_by_project() {
+    let default_cfg = OctryxConfig::default();
+    assert!(!default_cfg.daemon.raw_pty_log);
+
+    let absent_cfg = OctryxConfig::from_toml_str("[daemon]\nidle_shutdown_minutes = 15\n").unwrap();
+    assert!(!absent_cfg.daemon.raw_pty_log);
+
+    let root = std::path::Path::new(".");
+    let (empty_cfg, _) = OctryxConfig::preview(root, root, Some(""), Some("")).unwrap();
+    assert!(!empty_cfg.daemon.raw_pty_log);
+
+    // Global `raw_pty_log = true` é aceito.
+    let (global_on, sources) =
+        OctryxConfig::preview(root, root, Some("[daemon]\nraw_pty_log = true\n"), Some(""))
+            .unwrap();
+    assert!(global_on.daemon.raw_pty_log);
+    assert_eq!(sources["daemon.raw_pty_log"], "global");
+
+    // Com global habilitado, projeto pode manter true ou desligar com false.
+    let (still_on, _) = OctryxConfig::preview(
+        root,
+        root,
+        Some("[daemon]\nraw_pty_log = true\n"),
+        Some("[daemon]\nraw_pty_log = true\n"),
+    )
+    .unwrap();
+    assert!(still_on.daemon.raw_pty_log);
+
+    let (turned_off, _) = OctryxConfig::preview(
+        root,
+        root,
+        Some("[daemon]\nraw_pty_log = true\n"),
+        Some("[daemon]\nraw_pty_log = false\n"),
+    )
+    .unwrap();
+    assert!(!turned_off.daemon.raw_pty_log);
+
+    // Projeto tentando ativar quando global é ausente ou false é recusado com erro claro.
+    for global in ["", "[daemon]\nraw_pty_log = false\n"] {
+        let err = OctryxConfig::preview(
+            root,
+            root,
+            Some(global),
+            Some("[daemon]\nraw_pty_log = true\n"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("daemon.raw_pty_log") && err.contains("octryx.toml"),
+            "erro inesperado para global={global:?}: {err}"
+        );
+    }
+
+    // Template gerado por `octryx init` mantém o padrão desligado.
+    let template = OctryxConfig::default_template_toml();
+    let parsed_template = OctryxConfig::from_toml_str(&template).unwrap();
+    assert!(!parsed_template.daemon.raw_pty_log);
+    let (from_template, _) = OctryxConfig::preview(root, root, Some(""), Some(&template)).unwrap();
+    assert!(!from_template.daemon.raw_pty_log);
+}

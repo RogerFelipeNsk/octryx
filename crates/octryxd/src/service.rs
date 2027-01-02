@@ -1,5 +1,6 @@
 //! Serviço determinístico do Core (único escritor de estado).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -19,6 +20,7 @@ use crate::error::CoreServiceError;
 pub struct CoreService {
     bus: Arc<dyn EventBus>,
     clock: Arc<dyn Clock>,
+    data_dir: Option<PathBuf>,
 }
 
 impl CoreService {
@@ -31,11 +33,27 @@ impl CoreService {
     /// Cria um `CoreService` com `Clock` explícito.
     #[must_use]
     pub fn with_clock(bus: Arc<dyn EventBus>, clock: Arc<dyn Clock>) -> Self {
-        Self { bus, clock }
+        Self {
+            bus,
+            clock,
+            data_dir: None,
+        }
+    }
+
+    /// Define `data_dir` opcional para resolver a identidade de projeto autorizada.
+    #[must_use]
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
     }
 
     // Use a origem gravada pelo daemon, nunca um caminho fornecido na tarefa.
-    async fn delivery_project(&self, id: &RunId) -> Result<std::path::PathBuf, CoreServiceError> {
+    async fn delivery_project(
+        &self,
+        id: &RunId,
+        data_dir: Option<PathBuf>,
+        authorize: bool,
+    ) -> Result<crate::delivery::ProjectIdentity, CoreServiceError> {
         let filter = SubjectFilter::parse(&format!("runs.{id}.started"))
             .map_err(|e| octryx_bus::BusError::InvalidEvent(e.to_string()))?;
         let events = self.bus.list(&filter, Some(1), 2).await?;
@@ -46,7 +64,12 @@ impl CoreService {
                 serde_json::from_value::<crate::runs::RunStartedPayload>(item.event.payload.clone())
             && &start.run_id == id
         {
-            return Ok(start.workdir);
+            return Ok(crate::delivery::resolve_project_identity(
+                start.workdir,
+                data_dir,
+                authorize,
+            )
+            .await);
         }
         Err(CoreServiceError::Config(format!(
             "projeto da execução {id} indisponível"
@@ -60,7 +83,10 @@ impl CoreService {
             return Ok(());
         };
         let project = match &plan.id {
-            Some(_) => Some(self.delivery_project(run).await?),
+            Some(_) => Some(
+                self.delivery_project(run, self.data_dir.clone(), true)
+                    .await?,
+            ),
             None => None,
         };
         let mut checked = std::collections::HashSet::new();
@@ -80,11 +106,18 @@ impl CoreService {
             {
                 return Err(incompatible());
             }
-            if owner != run
-                && checked.insert(owner.clone())
-                && project.as_ref() != Some(&self.delivery_project(owner).await?)
-            {
-                return Err(incompatible());
+            if owner != run && checked.insert(owner.clone()) {
+                let dep_data_dir = project
+                    .as_ref()
+                    .filter(|p| p.linked_id.is_some())
+                    .and_then(|_| self.data_dir.clone());
+                let dep_project = self.delivery_project(owner, dep_data_dir, false).await?;
+                if !project
+                    .as_ref()
+                    .is_some_and(|current| crate::delivery::same_project(current, &dep_project))
+                {
+                    return Err(incompatible());
+                }
             }
         }
         Ok(())

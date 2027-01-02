@@ -1577,6 +1577,20 @@ pub struct CleanWorktreeEntry {
     pub reasons: Vec<String>,
 }
 
+/// Resumo de uso de disco de uma categoria em `<data_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskUsageCategory {
+    /// Nome da categoria (`worktrees`, `sessions`, `database`, `boards`, `runs`, `sandbox`, `other`).
+    pub category: String,
+    /// Tamanho alocado em disco (bytes), sem seguir links simbólicos.
+    pub bytes: u64,
+    /// Quantidade de itens contabilizados na categoria.
+    pub items: usize,
+    /// Espaço estimado liberável com segurança (bytes).
+    #[serde(default)]
+    pub removable_bytes: u64,
+}
+
 /// Resultado de `clean.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanListResult {
@@ -1591,6 +1605,12 @@ pub struct CleanListResult {
     /// Avisos gerais da varredura (ex.: raiz de worktrees é symlink).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Tamanho total alocado em `<data_dir>` (bytes), sem seguir links simbólicos.
+    #[serde(default)]
+    pub data_dir_total_bytes: u64,
+    /// Uso de disco quebrado por categoria em `<data_dir>`.
+    #[serde(default)]
+    pub categories: Vec<DiskUsageCategory>,
 }
 
 /// Registro de um worktree removido por `clean.apply`.
@@ -1747,5 +1767,37 @@ mod signal_result_compat_tests {
                 .get("already_received")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn clean_list_result_aceita_json_legado_e_categorias() {
+        let legado = serde_json::json!({
+            "worktrees_dir": "/tmp/data/worktrees",
+            "total_bytes": 1024,
+            "removable_bytes": 512,
+            "entries": [],
+        });
+        let decoded: super::CleanListResult = serde_json::from_value(legado).unwrap();
+        assert_eq!(decoded.data_dir_total_bytes, 0);
+        assert!(decoded.categories.is_empty());
+        assert!(decoded.warnings.is_empty());
+
+        let com_categorias = super::CleanListResult {
+            worktrees_dir: std::path::PathBuf::from("/tmp/data/worktrees"),
+            total_bytes: 1024,
+            removable_bytes: 512,
+            entries: Vec::new(),
+            warnings: vec!["aviso".to_string()],
+            data_dir_total_bytes: 4096,
+            categories: vec![super::DiskUsageCategory {
+                category: "worktrees".to_string(),
+                bytes: 1024,
+                items: 1,
+                removable_bytes: 512,
+            }],
+        };
+        let encoded = serde_json::to_value(&com_categorias).unwrap();
+        let roundtrip: super::CleanListResult = serde_json::from_value(encoded).unwrap();
+        assert_eq!(roundtrip, com_categorias);
     }
 }

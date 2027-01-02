@@ -53,6 +53,7 @@ type View = {
   encrypted?: boolean;
   retention_days?: number;
   readiness?: Check[];
+  aviso?: string;
   version: number;
   connection?: {
     name: string;
@@ -253,6 +254,7 @@ function Workspace({
       </div>
       {view && (
         <>
+          {view.aviso && <section role="status">{view.aviso}</section>}
           <details>
             <summary>
               Privacidade ·{" "}

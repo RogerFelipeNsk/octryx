@@ -11,25 +11,31 @@ use octryx_core::api::{
 use crate::client::ControlClient;
 use crate::doctor::format_bytes;
 
-pub async fn run(client: &mut ControlClient, apply: bool, yes: bool, json: bool) -> Result<()> {
+pub async fn run(
+    client: &mut ControlClient,
+    dry_run: bool,
+    apply: bool,
+    yes: bool,
+    json: bool,
+) -> Result<()> {
     let raw = client
         .call(METHOD_CLEAN_LIST, serde_json::json!({}))
         .await?;
     let list: CleanListResult = serde_json::from_value(raw)?;
 
-    if !apply {
+    if dry_run || !apply {
         if json {
             println!("{}", serde_json::to_string_pretty(&list)?);
         } else {
-            print!("{}", format_list(&list));
+            print!("{}", format_list(&list, true));
         }
         return Ok(());
     }
 
     if !json {
-        print!("{}", format_list(&list));
+        print!("{}", format_list(&list, false));
     } else if !yes {
-        eprint!("{}", format_list(&list));
+        eprint!("{}", format_list(&list, false));
     }
 
     let candidates: Vec<String> = list
@@ -142,29 +148,59 @@ fn format_entry(entry: &CleanWorktreeEntry) -> String {
     )
 }
 
-fn format_list(list: &CleanListResult) -> String {
+fn format_list(list: &CleanListResult, simulation: bool) -> String {
     let mut out = String::new();
     for w in &list.warnings {
         out.push_str(&format!("aviso: {w}\n"));
+    }
+    if !list.categories.is_empty() {
+        let data_dir = list.worktrees_dir.parent().unwrap_or(&list.worktrees_dir);
+        out.push_str(&format!(
+            "uso de disco em {}: {}\n",
+            data_dir.display(),
+            format_bytes(list.data_dir_total_bytes)
+        ));
+        for cat in &list.categories {
+            let suffix = if cat.category == "worktrees" || cat.removable_bytes > 0 {
+                format!(", liberável: {}", format_bytes(cat.removable_bytes))
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "  - {}: {} ({} item(ns){})\n",
+                cat.category,
+                format_bytes(cat.bytes),
+                cat.items,
+                suffix
+            ));
+        }
     }
     if list.entries.is_empty() {
         out.push_str(&format!(
             "nenhum worktree em {}\n",
             list.worktrees_dir.display()
         ));
+        if simulation {
+            out.push_str("simulação (dry-run): nenhum arquivo ou worktree foi removido.\n");
+        }
         return out;
     }
     for entry in &list.entries {
         out.push_str(&format_entry(entry));
     }
     let removable_count = list.entries.iter().filter(|e| e.removable).count();
+    let kept_count = list.entries.len().saturating_sub(removable_count);
     out.push_str(&format!(
-        "total: {} worktree(s), {} ({} liberado(s), {})\n",
+        "total: {} worktree(s), {} ({} liberado(s), {}; {} mantido(s))\n",
         list.entries.len(),
         format_bytes(list.total_bytes),
         removable_count,
-        format_bytes(list.removable_bytes)
+        format_bytes(list.removable_bytes),
+        kept_count
     ));
+    if simulation {
+        out.push_str("simulação (dry-run): nenhum arquivo ou worktree foi removido.\n");
+    }
     out
 }
 

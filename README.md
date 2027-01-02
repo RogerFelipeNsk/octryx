@@ -32,7 +32,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`SECURITY.md`](SECURIT
 
 ---
 
-**0.12.0-alpha.1 preview** — [Run the two-project acceptance tests](docs/esteira/ondas/0.12.md) and review usage reporting, optional local draft encryption and board cache expiry.
+**0.12.0-alpha.1 preview** — [Run the two-project acceptance tests](docs/esteira/ondas/0.12.md) and review project ID linking (`octryx projeto`), cross-clone delivery and board sharing, usage reporting, `pty.raw.log` disabled by default, disk usage with simulated cleanup, optional local draft encryption and board cache expiry.
 
 **0.11 Desktop** — Inspect dependencies, exclusive resources, worktrees and revision-bound review evidence from the Desktop or `octryx task plano RUN_ID`. See `docs/esteira/ondas/0.11.md`.
 
@@ -322,6 +322,19 @@ With a default worker, use `/dispatch <task>` or omit `profile` in the MCP tool 
 
 The configuration parser also accepts `ui.open_workers`, `ui.status_line` and `daemon.idle_shutdown_minutes`. The current runtime does not use these settings to open windows, render a status line or shut down an idle daemon.
 
+Raw terminal logging (`pty.raw.log`) is disabled by default. Enable it only in the global config (`[daemon] raw_pty_log = true`) or with `OCTRYX_RAW_PTY_LOG`. Project `octryx.toml` cannot enable it. Raw logs created before this version remain on disk.
+
+### Project ID and linked clones
+
+Version `octryx/projeto.toml` (in this repository: `id = "octryx-450246a6d620"`) to share a stable project identity across local clones. The `octryx/` folder is protected from worker writes.
+
+```sh
+octryx projeto status
+octryx projeto vincular [--confirmar]
+```
+
+`octryx projeto status` does not require a human terminal. Only `octryx projeto vincular [--confirmar]` requires human confirmation outside agent sessions and the OS sandbox (`require_human()`). Per-directory behavior applies to directories that were never linked and have no `octryx/projeto.toml`. Confirmed clones share daemon deliveries and local board state (drafts, cards and delegation) without migrating or deleting existing data. For the local board, an already-linked directory stays on the shared board even on a branch without `octryx/projeto.toml` (leaving only if it declares another project ID); if `projects.json` cannot be read, a directory without its own state receives an error without creating a new state, while a directory with its own state keeps opening it with a warning. Daemon deliveries continue to depend on `octryx/projeto.toml`. An unconfirmed clone stays isolated with a warning pointing to `octryx projeto vincular`. If both confirmed clones already have their own board state (`state.v1`), each keeps seeing its own and shows a warning that the board is not shared (nothing is deleted, moved or rewritten). Board credentials remain per directory. Linking currently exists only in the CLI, has no unlink command yet and applies only to this machine.
+
 ### Model and effort per profile
 
 Set `model` and `effort` on a profile to open that harness with a specific model. Define several profiles for the same harness to choose per task:
@@ -375,6 +388,8 @@ A run can stop in the middle of a round without losing the worktree or pending i
 | Pause | `octryx pause` (optional run id), `Ctrl-] p`, lead slash `/pause`, or MCP `pause_run` |
 | Resume | `octryx claude --resume` (latest paused run in this directory) or `octryx claude --resume run-sess-lead` |
 | End | `octryx end run-sess-lead`, lead slash `/end`, or MCP `end_run` |
+
+Reopening with the client's own conversation ID (for example `octryx agy --conversation=ID` or `octryx claude --resume ID`) resumes the run that owns that conversation in this directory. If that run is already active, Octryx points to `octryx attach` instead of opening the conversation twice. If `--resume` is given an ID with no matching run in this directory, Octryx refuses it instead of creating a new run. Put the option after `--` to skip this check. When the lead exits, Octryx prints the `octryx continue` command for that run.
 
 From the project directory, run `octryx continue` to attach to the live lead or resume a paused run. Pick a run interactively if several match, or specify its ID before `--with`.
 
@@ -584,10 +599,12 @@ Run `octryx doctor` before a run to check harness versions and duplicate binarie
 
 ## Cleaning old worktrees
 
-Run `octryx clean` to inspect every entry under `<data_dir>/worktrees` with its size, repository, branch, owning session, task, task status, run state and whether it can be removed safely (or why it is kept). Without `--apply`, nothing is changed. Add `--json` for structured output.
+Run `octryx clean` to inspect every entry under `<data_dir>/worktrees` with its size, repository, branch, owning session, task, task status, run state and whether it can be removed safely (or why it is kept). `--dry-run` is the default when `--apply` is omitted, and nothing is changed. Passing `--dry-run` and `--apply` together is refused. Add `--json` for structured output.
+
+`clean.list`, `octryx clean` / `octryx clean --dry-run` and the read-only **Uso de disco e limpeza simulada** section in Desktop Settings also report `<data_dir>` disk usage by category (`worktrees`, `sessions`, `database`, `boards`, `runs`, `sandbox`, `other`) and simulated removable space, preserving all unintegrated work.
 
 ```bash
-octryx clean [--json]
+octryx clean [--dry-run] [--json]
 octryx clean --apply [--yes] [--json]
 ```
 

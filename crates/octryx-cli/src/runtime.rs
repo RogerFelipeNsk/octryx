@@ -170,7 +170,7 @@ pub(crate) async fn resume(
                     .find(|s| s.session_id == run.lead_session_id)
                     .context("lead encerrando. Confira octryx runs")?;
                 if with.is_empty() && profile.as_ref().is_none_or(|p| p == &lead.profile) {
-                    return launcher::mux(&dir, &mut client, run.lead_session_id, id).await;
+                    return launcher::mux(&dir, &mut client, run.lead_session_id, id, "").await;
                 }
                 ensure!(
                     !joining && !paused_here,
@@ -207,6 +207,7 @@ pub(crate) async fn resume(
                     warn_auth(name).await;
                 }
                 let (cols, rows) = term::size();
+                let options = launcher::continue_options(profile.as_deref(), &with);
                 let params = RunResumeParams {
                     expected_paused_at: None,
                     run_id: id.clone(),
@@ -230,8 +231,14 @@ pub(crate) async fn resume(
                 for warning in result.divergences {
                     eprintln!("divergência: {warning}");
                 }
-                return launcher::mux(&dir, &mut client, result.lead_session_id, result.run_id)
-                    .await;
+                return launcher::mux(
+                    &dir,
+                    &mut client,
+                    result.lead_session_id,
+                    result.run_id,
+                    &options,
+                )
+                .await;
             }
             RunStatus::Resuming | RunStatus::Pausing => {
                 joining |= run.status == RunStatus::Resuming;

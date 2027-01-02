@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, path::Path};
 mod connector;
 mod disk;
 mod monday;
+mod project;
 use connector::{Api, Page};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -488,14 +489,32 @@ impl State {
 }
 pub fn run(root: &Path, data: &Path, req: Request) -> Result<serde_json::Value> {
     crate::settings::require_human()?;
+    run_unchecked(root, data, req)
+}
+pub(super) fn run_unchecked(root: &Path, data: &Path, req: Request) -> Result<serde_json::Value> {
     let root = root.canonicalize()?;
-    let checks = crate::readiness::implementation(&root);
+    Ok(run_with_target(&root, data, req)?.1)
+}
+fn run_with_target(
+    root: &Path,
+    data: &Path,
+    req: Request,
+) -> Result<(project::BoardTarget, serde_json::Value)> {
+    ensure!(
+        valid_provider(&req.provider),
+        "identificador de conector inválido"
+    );
+    let checks = crate::readiness::implementation(root);
     if matches!(req.operation, Action::Start { .. }) {
         require_ready(&checks)?;
     }
-    let mut view = disk::run(&root, data, req)?;
+    let target = project::resolve(root, data, &req.provider)?;
+    let mut view = disk::run(&target.address, root, data, req)?;
+    if let Some(warning) = &target.warning {
+        view["aviso"] = serde_json::Value::String(warning.clone());
+    }
     view["readiness"] = serde_json::to_value(checks)?;
-    Ok(view)
+    Ok((target, view))
 }
 fn require_ready(checks: &[crate::readiness::Check]) -> Result<()> {
     if let Some(c) = checks.iter().find(|c| c.estado == "bloqueado") {
@@ -510,9 +529,38 @@ fn valid_provider(name: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
 }
+fn valid_allowed_path(p: &str) -> bool {
+    if p.is_empty() || p.contains(['\\', ':']) {
+        return false;
+    }
+    let mut components = Path::new(p).components();
+    let Some(first) = components.next() else {
+        return false;
+    };
+    let std::path::Component::Normal(first_part) = first else {
+        return false;
+    };
+    let first_lossy = first_part.to_string_lossy();
+    if first_lossy.eq_ignore_ascii_case("octryx")
+        || octryx_core::access::private_component(&first_lossy)
+    {
+        return false;
+    }
+    components.all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(part)
+                if !octryx_core::access::private_component(&part.to_string_lossy())
+        )
+    })
+}
 pub fn projects(data: &Path) -> Result<Vec<(std::path::PathBuf, String)>> {
     crate::settings::require_human()?;
+    projects_unchecked(data)
+}
+pub(super) fn projects_unchecked(data: &Path) -> Result<Vec<(std::path::PathBuf, String)>> {
     let mut result = vec![];
+    let mut seen = std::collections::HashSet::new();
     let base = data.join("boards");
     if !base.try_exists()? {
         return Ok(result);
@@ -532,7 +580,17 @@ pub fn projects(data: &Path) -> Result<Vec<(std::path::PathBuf, String)>> {
             && digest(&(root.as_os_str().as_encoded_bytes(), &provider))
                 == e.file_name().to_string_lossy()
         {
-            result.push((root, provider));
+            let aliases = project::shared_aliases(&root, data, &provider);
+            let pair = (root, provider.clone());
+            if seen.insert(pair.clone()) {
+                result.push(pair);
+            }
+            for alias in aliases {
+                let alias_pair = (alias, provider.clone());
+                if seen.insert(alias_pair.clone()) {
+                    result.push(alias_pair);
+                }
+            }
         }
     }
     Ok(result)
@@ -559,9 +617,18 @@ pub struct Handoff {
 }
 /// Cria uma tarefa na run selecionada. Conteúdo do provedor nunca vira comando ou permissão.
 pub async fn handoff(root: &Path, data: &Path, input: Handoff) -> Result<serde_json::Value> {
+    crate::settings::require_human()?;
+    handoff_unchecked(root, data, input).await
+}
+pub(super) async fn handoff_unchecked(
+    root: &Path,
+    data: &Path,
+    input: Handoff,
+) -> Result<serde_json::Value> {
     use serde_json::json;
-    let view = run(
-        root,
+    let root = root.canonicalize()?;
+    let (target, view) = run_with_target(
+        &root,
         data,
         Request {
             provider: input.provider.clone(),
@@ -583,7 +650,7 @@ pub async fn handoff(root: &Path, data: &Path, input: Handoff) -> Result<serde_j
         d["stage"] == "iniciada",
         "valide e inicie o rascunho antes de delegar"
     );
-    let checks = crate::readiness::implementation(root);
+    let checks = crate::readiness::implementation(&root);
     require_ready(&checks)?;
     let instructions = checks
         .iter()
@@ -595,22 +662,25 @@ pub async fn handoff(root: &Path, data: &Path, input: Handoff) -> Result<serde_j
     ensure!(
         runs.iter().any(|r| r.run_id.as_str() == input.run
             && r.status == octryx_core::api::RunStatus::Active
-            && r.workdir.canonicalize().ok().as_deref() == Some(root)),
+            && project::run_belongs_to_project(&root, &r.workdir, data)),
         "execução ativa não pertence ao projeto"
     );
     let repo = if let Some(ws) =
-        octryx_core::workspace::Workspace::configured(root).map_err(anyhow::Error::msg)?
+        octryx_core::workspace::Workspace::configured(&root).map_err(anyhow::Error::msg)?
     {
         ws.current().map_err(anyhow::Error::msg)?.id.clone()
     } else {
         ".".to_owned()
     };
-    ensure!(input.paths.iter().all(|p|!p.is_empty()&&!p.contains(['\\',':'])&&Path::new(p).components().all(|c|matches!(c,std::path::Component::Normal(part) if !octryx_core::access::private_component(&part.to_string_lossy())))),"use caminhos relativos permitidos");
+    ensure!(
+        input.paths.iter().all(|p| valid_allowed_path(p)),
+        "use caminhos relativos permitidos"
+    );
     // Uma tarefa importada integra a mesma entrega mesmo se o operador trocar de execução.
     let scope = match &input.delivery_id {
         Some(id) => digest(&(
             "delivery",
-            root.canonicalize()?.as_os_str().as_encoded_bytes(),
+            target.address.as_os_str().as_encoded_bytes(),
             &repo,
             id,
         )),
@@ -858,5 +928,500 @@ mod tests {
         map.board = "different".into();
         assert!(invoke(&mut s, &mut m, Action::Connect { mapping: map }).is_err());
         assert_eq!(s.connection.unwrap().map.board, "a");
+    }
+
+    fn init_project(dir: &Path, id: Option<&str>) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("README.md"), "Projeto de exemplo\ncargo test").unwrap();
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "Modifique apenas o componente solicitado.",
+        )
+        .unwrap();
+        if let Some(id) = id {
+            let octryx = dir.join("octryx");
+            std::fs::create_dir_all(&octryx).unwrap();
+            std::fs::write(octryx.join("projeto.toml"), format!("id = \"{id}\"\n")).unwrap();
+        }
+    }
+
+    fn local_req(version: Option<u64>, operation: Action) -> Request {
+        Request {
+            provider: "local".to_owned(),
+            version,
+            operation,
+        }
+    }
+
+    fn complete_fields(title: &str) -> Fields {
+        Fields {
+            title: title.into(),
+            objective: "Compartilhar estado".into(),
+            acceptance: "Ambos os clones veem o mesmo rascunho".into(),
+            scope: "board".into(),
+            validation: "cargo test".into(),
+            owner: "dev".into(),
+        }
+    }
+
+    fn save_draft(root: &Path, data: &Path, id: Option<String>, title: &str) -> serde_json::Value {
+        let cur = run_unchecked(root, data, local_req(None, Action::Show)).unwrap();
+        let version = cur["version"].as_u64();
+        run_unchecked(
+            root,
+            data,
+            local_req(
+                version,
+                Action::Save {
+                    id,
+                    fields: complete_fields(title),
+                },
+            ),
+        )
+        .unwrap()
+    }
+
+    fn start_draft(root: &Path, data: &Path, id: &str) -> u64 {
+        let cur = run_unchecked(root, data, local_req(None, Action::Show)).unwrap();
+        let version = cur["version"].as_u64();
+        let started = run_unchecked(
+            root,
+            data,
+            local_req(version, Action::Start { id: id.to_owned() }),
+        )
+        .unwrap();
+        started["version"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn board_link_survives_branch_change_and_unreadable_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (a, b) = (tmp.path().join("zzz-a"), tmp.path().join("aaa-b"));
+        init_project(&a, Some("proj-x"));
+        init_project(&b, Some("proj-x"));
+        save_draft(&a, &data, None, "De A");
+        octryx_core::project::bind_project_confirmed(&b, &data).unwrap();
+        let titulo = || {
+            run_unchecked(&b, &data, local_req(None, Action::Show))
+                .map(|v| v["drafts"][0]["fields"]["title"].clone())
+        };
+        std::fs::rename(a.join("octryx"), a.join("guardado")).unwrap();
+        assert_eq!(titulo().unwrap(), "De A");
+        assert!(
+            projects_unchecked(&data)
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p.ends_with("aaa-b"))
+        );
+        // B em outra branch: continua no board compartilhado.
+        std::fs::rename(b.join("octryx"), b.join("guardado")).unwrap();
+        assert_eq!(titulo().unwrap(), "De A");
+        std::fs::rename(b.join("guardado"), b.join("octryx")).unwrap();
+        std::fs::rename(a.join("guardado"), a.join("octryx")).unwrap();
+        std::fs::write(a.join("octryx/projeto.toml"), "id = \"outro\"\n").unwrap();
+        assert!(titulo().unwrap().is_null());
+        std::fs::write(a.join("octryx/projeto.toml"), "id = \"proj-x\"\n").unwrap();
+        let reg = data.join("projects.json");
+        let bom = std::fs::read(&reg).unwrap();
+        std::fs::write(&reg, "{quebrado").unwrap();
+        let erro = titulo().unwrap_err().to_string();
+        assert!(
+            erro.contains("não foi possível conferir o vínculo"),
+            "{erro}"
+        );
+        assert!(erro.contains("projects.json"), "{erro}");
+        let b = b.canonicalize().unwrap();
+        assert!(!project::state_path(&b, &data, "local").exists());
+        assert!(
+            run_unchecked(&a, &data, local_req(None, Action::Show)).unwrap()["aviso"].is_string()
+        );
+        std::fs::write(&reg, bom).unwrap();
+        assert_eq!(titulo().unwrap(), "De A");
+    }
+
+    #[test]
+    fn board_folder_linked_to_two_projects_reports_it_instead_of_opening_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (a, b) = (tmp.path().join("clone-a"), tmp.path().join("clone-b"));
+        init_project(&a, Some("proj-x"));
+        init_project(&b, Some("proj-x"));
+        save_draft(&a, &data, None, "De A");
+        octryx_core::project::bind_project_confirmed(&b, &data).unwrap();
+        let show = || run_unchecked(&b, &data, local_req(None, Action::Show));
+        // B passa por uma branch com um ID novo, que é vinculado sozinho.
+        std::fs::write(b.join("octryx/projeto.toml"), "id = \"proj-novo\"\n").unwrap();
+        show().unwrap();
+        std::fs::remove_file(b.join("octryx/projeto.toml")).unwrap();
+        let erro = show().unwrap_err().to_string();
+        assert!(erro.contains("mais de um projeto"), "{erro}");
+        std::fs::write(b.join("octryx/projeto.toml"), "id = \"proj-x\"\n").unwrap();
+        assert_eq!(show().unwrap()["drafts"][0]["fields"]["title"], "De A");
+    }
+
+    #[test]
+    fn board_shared_draft_between_confirmed_clones_regardless_of_alpha_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let clone_a = tmp.path().join("zzz-a");
+        let clone_b = tmp.path().join("aaa-b");
+        init_project(&clone_a, Some("proj-shared"));
+        init_project(&clone_b, Some("proj-shared"));
+        let clone_a = clone_a.canonicalize().unwrap();
+        let clone_b = clone_b.canonicalize().unwrap();
+
+        let saved = save_draft(&clone_a, &data, None, "Rascunho em A");
+        let draft_id = saved["selected"].as_str().unwrap().to_owned();
+        octryx_core::project::bind_project_confirmed(&clone_b, &data).unwrap();
+
+        let view_b = run_unchecked(&clone_b, &data, local_req(None, Action::Show)).unwrap();
+        assert!(view_b.get("aviso").is_none());
+        assert_eq!(view_b["drafts"].as_array().unwrap().len(), 1);
+        assert_eq!(view_b["drafts"][0]["id"], draft_id);
+        assert_eq!(view_b["drafts"][0]["fields"]["title"], "Rascunho em A");
+
+        let listed = projects_unchecked(&data).unwrap();
+        assert!(listed.contains(&(clone_a.clone(), "local".to_owned())));
+        assert!(listed.contains(&(clone_b.clone(), "local".to_owned())));
+
+        save_draft(&clone_b, &data, Some(draft_id.clone()), "Editado em B");
+        let view_a = run_unchecked(&clone_a, &data, local_req(None, Action::Show)).unwrap();
+        assert!(view_a.get("aviso").is_none());
+        assert_eq!(view_a["drafts"][0]["id"], draft_id);
+        assert_eq!(view_a["drafts"][0]["fields"]["title"], "Editado em B");
+        assert!(!project::state_path(&clone_b, &data, "local").exists());
+    }
+
+    #[test]
+    fn board_unconfirmed_worktree_and_no_manifest_stay_isolated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let clone_a = tmp.path().join("clone-a");
+        let unconfirmed = tmp.path().join("clone-unconfirmed");
+        let worktree = data.join("worktrees").join("wt-1");
+        let plain = tmp.path().join("plain");
+        init_project(&clone_a, Some("proj-iso"));
+        init_project(&unconfirmed, Some("proj-iso"));
+        init_project(&worktree, Some("proj-iso"));
+        init_project(&plain, None);
+
+        save_draft(&clone_a, &data, None, "Apenas em A");
+
+        let view_unconf =
+            run_unchecked(&unconfirmed, &data, local_req(None, Action::Show)).unwrap();
+        assert!(view_unconf["drafts"].as_array().unwrap().is_empty());
+        assert!(
+            view_unconf["aviso"]
+                .as_str()
+                .unwrap()
+                .contains("octryx projeto vincular")
+        );
+        save_draft(&unconfirmed, &data, None, "Apenas em não confirmado");
+
+        let view_wt = run_unchecked(&worktree, &data, local_req(None, Action::Show)).unwrap();
+        assert!(view_wt["drafts"].as_array().unwrap().is_empty());
+        assert!(view_wt.get("aviso").is_none());
+        save_draft(&worktree, &data, None, "Apenas em worktree");
+
+        let view_plain = run_unchecked(&plain, &data, local_req(None, Action::Show)).unwrap();
+        assert!(view_plain["drafts"].as_array().unwrap().is_empty());
+        assert!(view_plain.get("aviso").is_none());
+        save_draft(&plain, &data, None, "Apenas em plain");
+
+        let view_a = run_unchecked(&clone_a, &data, local_req(None, Action::Show)).unwrap();
+        assert_eq!(view_a["drafts"].as_array().unwrap().len(), 1);
+        assert_eq!(view_a["drafts"][0]["fields"]["title"], "Apenas em A");
+        assert!(view_a.get("aviso").is_none());
+    }
+
+    #[test]
+    fn board_both_clones_with_own_state_stay_separate_with_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let clone_a = tmp.path().join("aaa-a");
+        let clone_b = tmp.path().join("zzz-b");
+        let clone_c = tmp.path().join("mmm-c");
+        init_project(&clone_a, Some("proj-split"));
+        init_project(&clone_b, Some("proj-split"));
+        init_project(&clone_c, Some("proj-split"));
+        let clone_a = clone_a.canonicalize().unwrap();
+        let clone_b = clone_b.canonicalize().unwrap();
+        let clone_c = clone_c.canonicalize().unwrap();
+
+        save_draft(&clone_a, &data, None, "Estado de A");
+        save_draft(&clone_b, &data, None, "Estado de B");
+        let path_a = project::state_path(&clone_a, &data, "local");
+        let path_b = project::state_path(&clone_b, &data, "local");
+        let bytes_a = std::fs::read(&path_a).unwrap();
+        let bytes_b = std::fs::read(&path_b).unwrap();
+
+        octryx_core::project::bind_project_confirmed(&clone_b, &data).unwrap();
+        octryx_core::project::bind_project_confirmed(&clone_c, &data).unwrap();
+
+        let view_a = run_unchecked(&clone_a, &data, local_req(None, Action::Show)).unwrap();
+        assert_eq!(view_a["drafts"][0]["fields"]["title"], "Estado de A");
+        assert!(
+            view_a["aviso"]
+                .as_str()
+                .unwrap()
+                .contains("não está compartilhado")
+        );
+
+        let view_b = run_unchecked(&clone_b, &data, local_req(None, Action::Show)).unwrap();
+        assert_eq!(view_b["drafts"][0]["fields"]["title"], "Estado de B");
+        assert!(
+            view_b["aviso"]
+                .as_str()
+                .unwrap()
+                .contains("não está compartilhado")
+        );
+
+        // Terceiro clone sem estado próprio escolhe o primeiro em ordem alfabética (clone_a).
+        let view_c = run_unchecked(&clone_c, &data, local_req(None, Action::Show)).unwrap();
+        assert_eq!(view_c["drafts"][0]["fields"]["title"], "Estado de A");
+        assert!(!project::state_path(&clone_c, &data, "local").exists());
+
+        assert_eq!(std::fs::read(&path_a).unwrap(), bytes_a);
+        assert_eq!(std::fs::read(&path_b).unwrap(), bytes_b);
+    }
+
+    async fn spawn_mock_daemon(
+        data: &Path,
+        runs: serde_json::Value,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::UnixListener::bind(data.join("octryxd.sock")).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let runs = runs.clone();
+                tokio::spawn(async move {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&mut stream);
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let method = req["method"].as_str().unwrap_or_default();
+                        let result = match method {
+                            "run.list" => runs.clone(),
+                            "delivery.get" | "run.delivery" => json!({"nodes": []}),
+                            "task.create" => req["params"]["task"].clone(),
+                            _ => serde_json::Value::Null,
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+                        reader
+                            .get_mut()
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        line.clear();
+                    }
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn board_handoff_accepts_confirmed_clone_run_matches_task_id_and_rejects_unconfirmed() {
+        let tmp = tempfile::Builder::new()
+            .prefix("ob")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let data = tmp.path().join("d");
+        std::fs::create_dir_all(&data).unwrap();
+        let clone_a = tmp.path().join("zzz-a");
+        let clone_b = tmp.path().join("aaa-b");
+        let clone_c = tmp.path().join("ccc-unconf");
+        let plain = tmp.path().join("plain");
+        init_project(&clone_a, Some("proj-handoff"));
+        init_project(&clone_b, Some("proj-handoff"));
+        init_project(&clone_c, Some("proj-handoff"));
+        init_project(&plain, None);
+        let clone_a = clone_a.canonicalize().unwrap();
+        let clone_b = clone_b.canonicalize().unwrap();
+        let clone_c = clone_c.canonicalize().unwrap();
+        let plain = plain.canonicalize().unwrap();
+
+        let saved = save_draft(&clone_a, &data, None, "Entrega compartilhada");
+        let draft_id = saved["selected"].as_str().unwrap().to_owned();
+        let version = start_draft(&clone_a, &data, &draft_id);
+        octryx_core::project::bind_project_confirmed(&clone_b, &data).unwrap();
+
+        let plain_saved = save_draft(&plain, &data, None, "Entrega isolada");
+        let plain_draft_id = plain_saved["selected"].as_str().unwrap().to_owned();
+        let plain_version = start_draft(&plain, &data, &plain_draft_id);
+
+        let daemon = spawn_mock_daemon(
+            &data,
+            json!([
+                {"run_id": "run-a", "status": "ACTIVE", "workdir": clone_a, "lead_session_id": "s1", "sessions": []},
+                {"run_id": "run-b", "status": "ACTIVE", "workdir": clone_b, "lead_session_id": "s2", "sessions": []},
+                {"run_id": "run-c", "status": "ACTIVE", "workdir": clone_c, "lead_session_id": "s3", "sessions": []},
+                {"run_id": "run-p", "status": "ACTIVE", "workdir": plain, "lead_session_id": "s4", "sessions": []},
+            ]),
+        )
+        .await;
+
+        let make_input = |run: &str, id: &str, version: u64, delivery: &str| Handoff {
+            provider: "local".into(),
+            id: id.into(),
+            run: run.into(),
+            paths: vec!["src/**".into()],
+            delivery_id: Some(delivery.into()),
+            depends_on: vec![],
+            resources: vec![],
+            checks: vec!["cargo test".into()],
+            version: Some(version),
+            confirmation: None,
+        };
+
+        let out_a = handoff_unchecked(
+            &clone_a,
+            &data,
+            make_input("run-b", &draft_id, version, "ent-1"),
+        )
+        .await
+        .unwrap();
+        let out_b = handoff_unchecked(
+            &clone_b,
+            &data,
+            make_input("run-a", &draft_id, version, "ent-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_a["task"]["id"], out_b["task"]["id"]);
+
+        let err_unconf = handoff_unchecked(
+            &clone_a,
+            &data,
+            make_input("run-c", &draft_id, version, "ent-1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_unconf.to_string().contains("não pertence ao projeto"));
+
+        let c_saved = save_draft(&clone_c, &data, None, "Não confirmado");
+        let c_id = c_saved["selected"].as_str().unwrap().to_owned();
+        let c_ver = start_draft(&clone_c, &data, &c_id);
+        let err_from_c =
+            handoff_unchecked(&clone_c, &data, make_input("run-a", &c_id, c_ver, "ent-1"))
+                .await
+                .unwrap_err();
+        assert!(err_from_c.to_string().contains("não pertence ao projeto"));
+
+        // Pasta sem ID gera exatamente o mesmo ID de tarefa de hoje.
+        let out_plain = handoff_unchecked(
+            &plain,
+            &data,
+            make_input("run-p", &plain_draft_id, plain_version, "ent-1"),
+        )
+        .await
+        .unwrap();
+        let expected_scope = digest(&(
+            "delivery",
+            plain.as_os_str().as_encoded_bytes(),
+            ".",
+            "ent-1",
+        ));
+        let expected_key = digest(&(
+            "local",
+            &expected_scope,
+            &plain_draft_id,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ));
+        assert_eq!(
+            out_plain["task"]["id"],
+            format!("board-{}", &expected_key[..24])
+        );
+
+        daemon.abort();
+    }
+
+    #[tokio::test]
+    async fn board_handoff_rejects_octryx_first_component_and_allows_glob() {
+        let tmp = tempfile::Builder::new()
+            .prefix("op")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let data = tmp.path().join("d");
+        std::fs::create_dir_all(&data).unwrap();
+        let repo = tmp.path().join("repo");
+        init_project(&repo, None);
+        let repo = repo.canonicalize().unwrap();
+        let saved = save_draft(&repo, &data, None, "Checar caminhos");
+        let draft_id = saved["selected"].as_str().unwrap().to_owned();
+        let version = start_draft(&repo, &data, &draft_id);
+
+        let daemon = spawn_mock_daemon(
+            &data,
+            json!([
+                {"run_id": "run-r", "status": "ACTIVE", "workdir": repo, "lead_session_id": "s1", "sessions": []},
+            ]),
+        )
+        .await;
+
+        for bad in [
+            "octryx",
+            "octryx/projeto.toml",
+            "Octryx/projeto.toml",
+            "OCTRYX/**",
+            "./octryx/projeto.toml",
+        ] {
+            let err = handoff_unchecked(
+                &repo,
+                &data,
+                Handoff {
+                    provider: "local".into(),
+                    id: draft_id.clone(),
+                    run: "run-r".into(),
+                    paths: vec![bad.into()],
+                    delivery_id: None,
+                    depends_on: vec![],
+                    resources: vec![],
+                    checks: vec!["cargo test".into()],
+                    version: Some(version),
+                    confirmation: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("caminhos relativos permitidos"),
+                "deveria recusar '{bad}': {err}"
+            );
+        }
+
+        for good in [
+            "**",
+            "src/**",
+            "src/octryx/foo.rs",
+            "octryx-cli/src/board.rs",
+        ] {
+            let out = handoff_unchecked(
+                &repo,
+                &data,
+                Handoff {
+                    provider: "local".into(),
+                    id: draft_id.clone(),
+                    run: "run-r".into(),
+                    paths: vec![good.into()],
+                    delivery_id: None,
+                    depends_on: vec![],
+                    resources: vec![],
+                    checks: vec!["cargo test".into()],
+                    version: Some(version),
+                    confirmation: None,
+                },
+            )
+            .await;
+            assert!(out.is_ok(), "deveria aceitar '{good}': {:?}", out.err());
+        }
+
+        daemon.abort();
     }
 }

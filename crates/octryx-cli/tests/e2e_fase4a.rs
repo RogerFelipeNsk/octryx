@@ -117,15 +117,21 @@ fn run_octryx_with_env(
 }
 
 fn spawn_daemon(data_dir: &Path) -> ChildGuard {
+    spawn_daemon_with_env(data_dir, &[])
+}
+
+fn spawn_daemon_with_env(data_dir: &Path, envs: &[(&str, &str)]) -> ChildGuard {
     let log = fs::File::create(data_dir.join("octryxd.log")).unwrap();
-    let child = Command::new(octryxd_bin())
-        .arg("--data-dir")
+    let mut cmd = Command::new(octryxd_bin());
+    cmd.arg("--data-dir")
         .arg(data_dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .expect("octryxd");
+        .stderr(log);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().expect("octryxd");
     let guard = ChildGuard::new(child);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1470,7 +1476,8 @@ fn real_codex_worker_and_claude_reviewer_full_cycle() {
             &cfg,
         );
 
-        let mut daemon = spawn_daemon(data_dir);
+        // Opt-in explícito: este teste real lê pty.raw.log para confirmar o commit do Codex.
+        let mut daemon = spawn_daemon_with_env(data_dir, &[("OCTRYX_RAW_PTY_LOG", "1")]);
         let daemon_pid = daemon.pid();
 
         let (lead_id, lead_token) = spawn_fake_lead(data_dir, &cwd, &token_dir);

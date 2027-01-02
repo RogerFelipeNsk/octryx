@@ -33,6 +33,7 @@ const HOME_BEHAVIOR_PATHS: &[&str] = &[
 /// caminho e tudo abaixo dele. Nenhum adapter precisa gravar aqui durante a sessão: o daemon
 /// materializa os arquivos antes, fora do sandbox.
 pub const PROTECTED_WORKTREE_PATHS: &[&str] = &[
+    "octryx",
     "octryx.toml",
     "octryx-playbook.md",
     ".mcp.json",
@@ -2263,6 +2264,10 @@ mod tests {
     #[test]
     fn protected_path_matcher_covers_children_parents_case_and_traversal() {
         for yes in [
+            "octryx",
+            "octryx/projeto.toml",
+            "OCTRYX/PROJETO.TOML",
+            "src/../octryx/projeto.toml",
             "octryx.toml",
             "./octryx.toml",
             "OCTRYX.toml",

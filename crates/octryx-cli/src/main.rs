@@ -10,6 +10,7 @@ mod mcp;
 mod monitor;
 mod prefix;
 mod prepare;
+mod project;
 mod raw;
 mod runtime;
 mod sandbox_setup;
@@ -92,6 +93,11 @@ enum Commands {
         #[command(subcommand)]
         action: workspace::Action,
     },
+    /// Consulta ou vincula a identidade do projeto em `octryx/projeto.toml`.
+    Projeto {
+        #[command(subcommand)]
+        action: project::Action,
+    },
     /// Consulta ou instala a última versão estável verificada.
     Update {
         /// Consulta a versão sem instalar.
@@ -151,6 +157,9 @@ enum Commands {
     },
     /// Lista ou remove worktrees gerenciados antigos com segurança.
     Clean {
+        /// Simula a limpeza sem remover nada (padrão quando `--apply` não é informado).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
         /// Remove apenas os worktrees liberados após confirmação.
         #[arg(long)]
         apply: bool,
@@ -521,6 +530,9 @@ async fn main() -> Result<()> {
         Commands::Workspace { action } => {
             return workspace::run(action, cli.data_dir.as_deref(), cli.json);
         }
+        Commands::Projeto { action } => {
+            return project::run(action, cli.data_dir, cli.json);
+        }
         Commands::Update { check } => {
             return update::run(cli.data_dir, cli.json, check, false).await;
         }
@@ -590,6 +602,7 @@ async fn main() -> Result<()> {
         Commands::Monitor { .. }
         | Commands::Continue { .. }
         | Commands::Workspace { .. }
+        | Commands::Projeto { .. }
         | Commands::Update { .. }
         | Commands::Rollback
         | Commands::Board(_)
@@ -675,8 +688,12 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Clean { apply, yes } => {
-            crate::clean::run(&mut client, apply, yes, cli.json).await?;
+        Commands::Clean {
+            dry_run,
+            apply,
+            yes,
+        } => {
+            crate::clean::run(&mut client, dry_run, apply, yes, cli.json).await?;
         }
         Commands::Status => {
             let res = client.call("system.ping", Value::Null).await?;

@@ -90,6 +90,7 @@ const DEFAULT_RING_CAPACITY: usize = 64 * 1024;
 const DEFAULT_GENERIC_PROMPT: &str = r"(?m)[$#>❯]\s*$";
 const DEFAULT_GENERIC_PERMISSION: &str = GenericAdapter::DEFAULT_PERMISSION;
 const DATA_DIR_ENV: &str = "OCTRYX_DATA_DIR";
+const RAW_PTY_LOG_ENV: &str = "OCTRYX_RAW_PTY_LOG";
 const DEFAULT_INBOX_ACK_WAIT: Duration = Duration::from_secs(30);
 const DEFAULT_INBOX_MAX_DELIVER: u32 = 10;
 const DEFAULT_INBOX_READ_MAX: usize = 20;
@@ -1650,6 +1651,8 @@ impl SessionService {
             )));
         }
 
+        let raw_log = (config.daemon.raw_pty_log || raw_pty_log_env_enabled())
+            .then(|| session_dir.join("pty.raw.log"));
         let pty_spec = SpawnSpec {
             program: plan.program.clone(),
             args: plan.args.clone(),
@@ -1657,7 +1660,7 @@ impl SessionService {
             env: env_map.into_iter().collect(),
             cols: params.cols,
             rows: params.rows,
-            raw_log: Some(session_dir.join("pty.raw.log")),
+            raw_log,
             ring_capacity: DEFAULT_RING_CAPACITY,
         };
 
@@ -3335,7 +3338,8 @@ impl SessionService {
 
         let requester = Participant::Agent(entry.id.as_str().to_string());
         let core =
-            CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock));
+            CoreService::with_clock(Arc::clone(&self.inner.bus), Arc::clone(&self.inner.clock))
+                .with_data_dir(self.inner.data_dir.clone());
         let (task_id, seq) = core.create_task_from(task, requester).await?;
         let unread = self
             .report_unread_with_piggyback(&entry, &inbox_consumer_name(&entry.id))
@@ -7186,6 +7190,17 @@ pub(crate) fn load_session_config(
         return crate::workspace::policy(&ws);
     }
     OctryxConfig::load_project(dir).map_err(SessionError::SpawnFailed)
+}
+
+fn raw_pty_log_env_enabled() -> bool {
+    std::env::var(RAW_PTY_LOG_ENV)
+        .ok()
+        .is_some_and(|value| raw_pty_log_value_enabled(&value))
+}
+
+fn raw_pty_log_value_enabled(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
 }
 
 fn build_inherited_env(requested_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
