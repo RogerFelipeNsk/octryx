@@ -81,6 +81,7 @@ try {
     const item = { ...request, ...change };
     await page.goto("http://octryx.test/");
     await page.waitForFunction(() => window.watches === 1);
+    await page.locator("nav button").filter({ hasText: "Fila" }).click();
     await push([item]);
     await page.locator("summary").press("Enter");
     await page.getByRole("button", { name: "Revisar decisão" }).click();

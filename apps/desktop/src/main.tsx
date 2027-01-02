@@ -103,7 +103,7 @@ function useRuns(notifications: boolean) {
 import { Settings } from "./settings";
 import { Intake } from "./intake";
 import { Delivery } from "./delivery";
-import { Settings2, ClipboardList, Workflow } from "lucide-react";
+import { Settings2, ClipboardList, Workflow, Moon, Sun } from "lucide-react";
 const groups = [
   { title: "Fila", icon: Inbox },
   { title: "Equipe", icon: Activity },
@@ -113,6 +113,10 @@ const groups = [
   { title: "Tarefas", icon: ClipboardList },
   { title: "Esteira", icon: Workflow },
 ];
+// A Esteira abre o app e vem primeiro. Os índices identificam cada tela.
+const order = [6, 5, 0, 1, 2, 3, 4];
+const light = localStorage.getItem("octryx-theme") !== "dark";
+document.documentElement.dataset.theme = light ? "light" : "dark";
 import { Confirmation, PauseInfo, expired, type Review } from "./actions";
 function RunDetails({
   run: r,
@@ -185,7 +189,13 @@ function App() {
       );
     retry();
   }
-  const [tab, setTab] = useState(0);
+  const [tab, setTab] = useState(6);
+  const [dark, setDark] = useState(!light);
+  useEffect(() => {
+    const theme = dark ? "dark" : "light";
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("octryx-theme", theme);
+  }, [dark]);
   const [query, setQuery] = useState("");
   const [folder, setFolder] = useState("");
   const [known, setKnown] = useState<[string, string][]>([]);
@@ -206,6 +216,8 @@ function App() {
     window.addEventListener("octryx-queue", show);
     return () => window.removeEventListener("octryx-queue", show);
   }, [retry]);
+  // Trocar de projeto remonta a Esteira, e a execução escolhida precisa continuar.
+  const [rid, pick] = useState("");
   const all = rows || { runs: [], approvals: [] };
   const pending = alerts(all);
   const paths = [
@@ -243,42 +255,56 @@ function App() {
   );
   return (
     <div className="shell">
-      <aside>
-        <div className="art" />
-        <div className="brand">Octryx</div>
+      <div className="topbar">
+        <div className="brand" title={"Octryx Desktop " + version}>
+          <div className="art" />
+          Octryx
+        </div>
         <nav aria-label="Central">
-          {groups.map(({ title, icon: Icon }, i) => (
-            <button
-              key={title}
-              aria-pressed={tab === i}
-              onClick={() => {
-                setTab(i);
-                setQuery("");
-              }}
-            >
-              <Icon size={18} />
-              {title}
-              {i < 4 && (
-                <span>
-                  {rows ? (i === 0 ? queue.length : lists[i].length) : "—"}
-                </span>
-              )}
-            </button>
-          ))}
+          {order.map((i) => {
+            const { title, icon: Icon } = groups[i];
+            const total = i === 0 ? queue.length : i < 4 ? lists[i].length : 0;
+            return (
+              <button
+                key={title}
+                aria-pressed={tab === i}
+                onClick={() => {
+                  setTab(i);
+                  setQuery("");
+                }}
+              >
+                <Icon size={16} />
+                {title}
+                {i < 4 && (
+                  <span data-alert={i === 0 && total > 0}>
+                    {rows ? total : "—"}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </nav>
-        <footer>Desktop {version} · Local</footer>
-      </aside>
+        <span className={connected ? "live" : "link"} role="status">
+          <Radio size={16} />
+          {connected ? "Conectado" : error ? "Sem conexão" : "Conectando…"}
+        </span>
+        <button className="refresh" aria-label="Reconectar" onClick={retry}>
+          <RefreshCw size={16} />
+        </button>
+        <button
+          className="refresh"
+          aria-label={dark ? "Usar tema claro" : "Usar tema escuro"}
+          onClick={() => setDark(!dark)}
+        >
+          {dark ? <Sun size={16} /> : <Moon size={16} />}
+        </button>
+      </div>
       <main>
-        <header>
-          <h1>{groups[tab].title}</h1>
-          <span className={connected ? "live" : ""} role="status">
-            <Radio size={16} />
-            {connected ? "Conectado" : error ? "Sem conexão" : "Conectando…"}
-          </span>
-          <button className="refresh" aria-label="Reconectar" onClick={retry}>
-            <RefreshCw size={16} />
-          </button>
-        </header>
+        {tab !== 6 && (
+          <header>
+            <h1>{groups[tab].title}</h1>
+          </header>
+        )}
         {error && (
           <section role="alert">
             <strong>
@@ -312,6 +338,7 @@ function App() {
             ))}
           </>
         )}
+        {tab !== 6 && (
         <div className="filters">
           <select
             aria-label="Projeto"
@@ -338,10 +365,21 @@ function App() {
             </label>
           )}
         </div>
+        )}
         {tab === 6 ? (
           <Delivery
             key={folder}
             folder={folder || (paths.length === 1 ? paths[0] : "")}
+            setFolder={setFolder}
+            paths={paths}
+            setQuery={setQuery}
+            openQueue={() => {
+              setTab(0);
+              setQuery("");
+            }}
+            decide={(request) => open({ request, late: expired(request) })}
+            rid={rid}
+            pick={pick}
             known={known}
             runs={runs}
             query={query}
